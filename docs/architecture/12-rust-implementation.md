@@ -109,9 +109,10 @@ Reports are capped: repeats in a row become one line with a count, and only the 
 `browser_navigate` waits up to 20 s for a page to arrive and then 8 s for it to load.
 Only the second wait may end in a success, with a note. A URL without a scheme, a
 download, an empty answer or a silent server is an error, and the tab keeps its page.
-`browser_go_back` waits up to 5 s for the tab's next document instead of a load event,
-which a page from the back/forward cache never fires. It is an error if the URL policy
-refused where it led.
+`browser_go_back` has the same two waits and the same errors. It watches for the tab's next
+document instead of a load event, which a page from the back/forward cache never fires, and
+follows the page's request to know when none will come. It is also an error if the tab has no
+earlier page, or if the URL policy refused where it led.
 
 ## Links to other apps
 

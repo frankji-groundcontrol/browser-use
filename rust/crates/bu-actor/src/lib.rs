@@ -286,8 +286,8 @@ impl ActorHandle {
             .await
     }
 
-    /// Navigates back in the active page.
-    pub async fn go_back(&self) -> Result<()> {
+    /// Navigates back in the active page. `Ok(Some(status))` as in [`Self::navigate`].
+    pub async fn go_back(&self) -> Result<Option<String>> {
         self.request(|reply| Command::GoBack { reply }).await
     }
 
@@ -495,7 +495,7 @@ enum Command {
         reply: Reply<()>,
     },
     GoBack {
-        reply: Reply<()>,
+        reply: Reply<Option<String>>,
     },
     Screenshot {
         full_page: bool,
@@ -834,15 +834,15 @@ impl BrowserActor {
     }
 
     /// Navigates back and invalidates the selector cache (the document changed).
-    async fn go_back(&mut self) -> Result<()> {
+    async fn go_back(&mut self) -> Result<Option<String>> {
         let page = self.guard_active_url().await?;
         if let Some(url) = page.previous_url().await? {
             self.ensure_url_allowed(&url)?;
         }
-        page.go_back().await?;
+        let loading_status = page.go_back().await?;
         // The page may redirect as it comes back; reset it if so.
         self.guard_page_url(&page).await?;
-        Ok(())
+        Ok(loading_status)
     }
 
     /// Returns current page metadata, resetting a disallowed active page first.

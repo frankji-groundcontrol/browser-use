@@ -2,19 +2,24 @@
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use chromiumoxide::{
-    cdp::browser_protocol::page::{
-        EventFrameNavigated, EventNavigatedWithinDocument, GetNavigationHistoryParams,
-        GetNavigationHistoryReturns, StopLoadingParams,
+    cdp::browser_protocol::{
+        network::{EventLoadingFailed, EventRequestWillBeSent, RequestId, ResourceType},
+        page::{
+            EventFrameNavigated, EventNavigatedWithinDocument, GetNavigationHistoryParams,
+            GetNavigationHistoryReturns, NavigateToHistoryEntryParams, StopLoadingParams,
+        },
     },
     listeners::EventStream,
+    page::Page,
     Command, Method,
 };
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use serde::Serialize;
 use serde_json::Value;
 use url::{ParseError, Url};
@@ -24,8 +29,30 @@ use crate::BrowserPage;
 /// Upstream's budgets: for a page to arrive, and then for it to load.
 const COMMIT_BUDGET: Duration = Duration::from_secs(20);
 const READINESS_BUDGET: Duration = Duration::from_secs(8);
-const BACK_BUDGET: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
+/// Chrome's word for a navigation that ended without a page.
+const ABORTED: &str = "net::ERR_ABORTED";
+
+fn sent_no_page(url: &str) -> String {
+    format!(
+        "{url} sent no page within {}s; the tab still shows the one it had",
+        COMMIT_BUDGET.as_secs()
+    )
+}
+
+fn opened_no_page(url: &str) -> String {
+    format!(
+        "{url} opened no page ({ABORTED}: an empty answer, a download, or a kind of link this \
+         browser does not open); the tab still shows the one it had"
+    )
+}
+
+fn still_loading() -> String {
+    format!(
+        "page did not finish loading within {}s; the DOM is committed and usable but some subresources are still pending",
+        READINESS_BUDGET.as_secs()
+    )
+}
 
 /// `Page.navigate`. chromiumoxide 0.7's own type drops `isDownload` from the answer.
 #[derive(Debug, Serialize)]
@@ -109,44 +136,35 @@ impl BrowserPage {
         tokio::pin!(loaded);
         let answer = tokio::select! {
             answer = &mut loaded => answer,
-            () = committed => match tokio::time::timeout(READINESS_BUDGET, &mut loaded).await {
+            _ = committed => match tokio::time::timeout(READINESS_BUDGET, &mut loaded).await {
                 Ok(answer) => answer,
                 Err(_) => {
                     self.forget_sensitive_nodes();
                     let _ = self.page.execute(StopLoadingParams::default()).await;
-                    return Ok(Some(format!(
-                        "page did not finish loading within {}s; the DOM is committed and usable but some subresources are still pending",
-                        READINESS_BUDGET.as_secs()
-                    )));
+                    return Ok(Some(still_loading()));
                 }
             },
             () = tokio::time::sleep(COMMIT_BUDGET) => {
                 // Or a late answer would replace whatever the caller does next.
                 let _ = self.page.execute(StopLoadingParams::default()).await;
-                bail!(
-                    "{url} sent no page within {}s; the tab still shows the one it had",
-                    COMMIT_BUDGET.as_secs()
-                )
+                bail!(sent_no_page(url))
             }
         };
         let answer = answer
             .with_context(|| format!("failed to navigate to {url}"))?
             .result;
-        if answer["errorText"] == "net::ERR_ABORTED" {
+        if answer["errorText"] == ABORTED {
             let tab = self.page.target_id().inner();
             if let Some(refusal) = self.guard.take(tab, answer["loaderId"].as_str()) {
                 bail!("navigation blocked by security policy: {refusal}");
             }
         }
         match answer["errorText"].as_str() {
-            Some("net::ERR_ABORTED") if answer["isDownload"] == true => bail!(
+            Some(ABORTED) if answer["isDownload"] == true => bail!(
                 "{url} is a file, not a page: its download has started, and the tab still shows \
                  the page it had"
             ),
-            Some(error @ "net::ERR_ABORTED") => bail!(
-                "{url} opened no page ({error}: an empty answer, a download, or a kind of link \
-                 this browser does not open); the tab still shows the one it had"
-            ),
+            Some(ABORTED) => bail!(opened_no_page(url)),
             Some(error) => match self.stopped_app_link().await {
                 Some(why) => bail!("failed to navigate to {url}: {why}"),
                 None => bail!("failed to navigate to {url}: {error}"),
@@ -168,44 +186,77 @@ impl BrowserPage {
             .remove(self.page.target_id().inner());
     }
 
-    /// Navigates back in browser history. Without an earlier page it does nothing. An error if the
-    /// URL policy refused where it led.
-    pub async fn go_back(&self) -> Result<()> {
+    /// Navigates back in browser history. Returns what [`Self::navigate`] does, and an error as well
+    /// when there is no earlier page or the URL policy refused where it led.
+    pub async fn go_back(&self) -> Result<Option<String>> {
         let history = self.history().await?;
         let before = history.current_index;
-        let url = |at: i64| Some(&history.entries.get(usize::try_from(at).ok()?)?.url);
-        let Some(previous) = url(before - 1) else {
-            return Ok(());
+        let entry = |at: i64| history.entries.get(usize::try_from(at).ok()?);
+        let Some(target) = entry(before - 1) else {
+            bail!("this tab has no earlier page");
         };
+        let previous = target.url.as_str();
         // Then it can be a frame that goes back, of which the page's own events do not tell.
-        let same_url = url(before) == Some(previous);
+        let same_url = entry(before).is_some_and(|entry| entry.url == previous);
         let committed = committed(self.page.event_listener().await?);
         let mut moved = self
             .page
             .event_listener::<EventNavigatedWithinDocument>()
             .await?;
-        let tab = self.page.target_id();
+        let mut requests = PageRequests::of(&self.page).await?;
+        let tab = self.page.target_id().inner();
         let began = Instant::now();
-        self.eval("window.history.back()")
+        // Not `history.back()`, which a page cannot run while it waits for another one, and which a
+        // blank page interrupts by taking its place at once.
+        self.page
+            .execute(NavigateToHistoryEntryParams::new(target.id))
             .await
             .context("failed to navigate back")?;
         // Not `load`, which a page from the back/forward cache does not fire. Chrome names the entry
         // it is still on its way to as the current one. A page may also refuse to go.
         let arrived = async {
             tokio::pin!(committed);
+            let mut went_back = false;
             loop {
                 tokio::select! {
-                    () = &mut committed => break,
-                    Some(event) = moved.next() => if event.frame_id.inner() == tab.inner() { break },
+                    error_page = &mut committed => return Ok(Some(error_page)),
+                    event = moved.next() => {
+                        if event.context("the tab has closed")?.frame_id.inner() == tab {
+                            return Ok(None);
+                        }
+                    }
                     () = tokio::time::sleep(POLL) => {}
                 }
-                if let Some(refusal) = self.guard.take_since(tab.inner(), began) {
+                requests.update(tab);
+                if let Some(refusal) = self.guard.take_since(tab, began) {
                     bail!("navigation blocked by security policy: {refusal}");
                 }
-                if same_url && self.history_index().await.unwrap_or(before) != before {
-                    break;
+                if requests.failure() == Some(ABORTED) {
+                    bail!(opened_no_page(previous));
                 }
+                if went_back && requests.last.is_none() {
+                    return Ok(None);
+                }
+                went_back = same_url && self.history_index().await.unwrap_or(before) != before;
             }
+        };
+        let Ok(arrived) = tokio::time::timeout(COMMIT_BUDGET, arrived).await else {
+            // Until it ends, the tab answers no script.
+            let _ = self.page.execute(StopLoadingParams::default()).await;
+            bail!(sent_no_page(previous));
+        };
+        let Some(error_page) = arrived? else {
+            return Ok(None);
+        };
+        if error_page {
+            let app_link = self.stopped_app_link().await;
+            tokio::time::sleep(POLL).await;
+            requests.update(tab);
+            let why = app_link.as_deref().or_else(|| requests.failure());
+            let why = why.unwrap_or("Chrome shows an error page");
+            bail!("failed to navigate to {previous}: {why}");
+        }
+        let loaded = async {
             while self
                 .eval("document.readyState")
                 .await
@@ -215,11 +266,16 @@ impl BrowserPage {
             {
                 tokio::time::sleep(POLL).await;
             }
-            self.catch_up().await;
-            Ok(())
         };
-        let arrived = tokio::time::timeout(BACK_BUDGET, arrived).await;
-        arrived.unwrap_or(Ok(()))
+        if tokio::time::timeout(READINESS_BUDGET, loaded)
+            .await
+            .is_err()
+        {
+            let _ = self.page.execute(StopLoadingParams::default()).await;
+            return Ok(Some(still_loading()));
+        }
+        self.catch_up().await;
+        Ok(None)
     }
 
     /// The page that going back leads to, if there is one.
@@ -241,14 +297,54 @@ impl BrowserPage {
     }
 }
 
-/// Waits for the tab's next document.
-async fn committed(mut navigated: EventStream<EventFrameNavigated>) {
+/// Waits for the tab's next document. Whether it is Chrome's error page.
+async fn committed(mut navigated: EventStream<EventFrameNavigated>) -> bool {
     while let Some(event) = navigated.next().await {
         if event.frame.parent_id.is_none() {
-            return;
+            return event.frame.unreachable_url.is_some();
         }
     }
     std::future::pending().await
+}
+
+/// What a tab asks servers for, to know what became of a page that never came.
+struct PageRequests {
+    sent: EventStream<EventRequestWillBeSent>,
+    failed: EventStream<EventLoadingFailed>,
+    /// The last one for the page itself. Chrome sends none for a page it has kept.
+    last: Option<RequestId>,
+    failures: HashMap<RequestId, String>,
+}
+
+impl PageRequests {
+    async fn of(page: &Page) -> Result<Self> {
+        Ok(Self {
+            sent: page.event_listener().await?,
+            failed: page.event_listener().await?,
+            last: None,
+            failures: HashMap::new(),
+        })
+    }
+
+    /// Takes in what has happened by now.
+    fn update(&mut self, tab: &str) {
+        while let Some(Some(event)) = self.sent.next().now_or_never() {
+            let frame = event.frame_id.as_ref().map(|frame| frame.inner().as_str());
+            if event.r#type == Some(ResourceType::Document) && frame == Some(tab) {
+                self.last = Some(event.request_id.clone());
+            }
+        }
+        while let Some(Some(event)) = self.failed.next().now_or_never() {
+            let id = event.request_id.clone();
+            self.failures.insert(id, event.error_text.clone());
+        }
+    }
+
+    /// Why there will be no page, once that is certain.
+    fn failure(&self) -> Option<&str> {
+        let failure = self.failures.get(self.last.as_ref()?);
+        failure.map(String::as_str)
+    }
 }
 
 #[cfg(test)]

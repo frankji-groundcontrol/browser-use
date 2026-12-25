@@ -35,7 +35,8 @@ pub(super) fn all_text(result: &CallToolResult) -> String {
         .join("\n")
 }
 
-/// Serves `routes` (path, extra headers, status, body) for as long as the runtime lives.
+/// Serves `routes` (path, extra headers, status, body) for as long as the runtime lives. Without a
+/// status there is never an answer.
 pub(super) async fn serve(routes: &'static [(&str, &str, &str, &str)]) -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -50,6 +51,9 @@ pub(super) async fn serve(routes: &'static [(&str, &str, &str, &str)]) -> anyhow
                     .iter()
                     .find(|route| route.0 == path)
                     .unwrap_or(&("", "", "404 Not Found", ""));
+                if status.is_empty() {
+                    std::future::pending::<()>().await;
+                }
                 let _ = stream
                     .write_all(
                         format!(
