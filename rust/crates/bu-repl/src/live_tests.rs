@@ -373,6 +373,31 @@ async fn frames_uploads_and_network_idle() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn idle_does_not_wait_for_requests_of_the_page_before() -> Result<()> {
+    let server = Server::start(|path| {
+        Some(match path {
+            "/busy" => html("<title>busy</title><script>fetch('/never')</script>"),
+            "/never" => html("done").after(Duration::from_secs(60)),
+            "/next" => html("<title>next</title>"),
+            _ => return None,
+        })
+    })
+    .await;
+    let actor = ActorHandle::spawn();
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    // Another site gets another process, and Chrome says nothing of what the old one had in flight.
+    let code = format!(
+        "new_tab({:?}); wait_for_load(); goto_url({:?}); wait_for_load(); print(js('document.title'), wait_for_network_idle(timeout=5))",
+        server.url("/busy"),
+        server.other_site("/next"),
+    );
+    let output = ok(&repl, &code).await;
+    assert!(output.ends_with("\nnext True\n"), "{output}");
+    actor.shutdown().await?;
+    Ok(())
+}
+
 fn png_size(path: &str) -> (u32, u32) {
     let data = std::fs::read(path).unwrap();
     assert_eq!(&data[..4], b"\x89PNG");
