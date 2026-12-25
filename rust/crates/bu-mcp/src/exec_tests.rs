@@ -10,6 +10,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHal
 
 use crate::BrowserUseMcpServer;
 
+/// For a cell that starts Python: a loaded machine can take seconds for that.
+const LONG: Duration = Duration::from_secs(30);
+
 pub(crate) fn server(budget: Duration) -> BrowserUseMcpServer {
     let mut server = BrowserUseMcpServer::new();
     server.exec.budget = budget;
@@ -131,11 +134,12 @@ async fn instructions_teach_the_tools_that_exist() {
 
 #[tokio::test]
 async fn replies_are_blocks_with_the_output_first() {
-    let server = server(Duration::from_millis(400));
+    let mut server = server(LONG);
     assert_eq!(
         run(&server, "import time; print('ok')").await,
         (vec!["ok\n".into()], false)
     );
+    server.exec.budget = Duration::from_millis(400);
     assert_eq!(
         run(&server, "x = 1").await,
         (vec!["(no output)".into()], false)
@@ -180,7 +184,7 @@ async fn replies_are_blocks_with_the_output_first() {
 
 #[tokio::test]
 async fn cells_and_agent_runs_exclude_each_other() {
-    let server = server(Duration::from_millis(300));
+    let mut server = server(Duration::from_millis(300));
     let agent = |server: BrowserUseMcpServer| async move {
         let request = CallToolRequestParams::new("retry_with_browser_use_agent")
             .with_arguments(json!({ "task": "t" }).as_object().unwrap().clone());
@@ -204,6 +208,7 @@ async fn cells_and_agent_runs_exclude_each_other() {
         "{blocks:?}"
     );
     drop(free);
+    server.exec.budget = LONG;
     assert_eq!(run(&server, "print('ran')").await.0[0], "ran\n");
 }
 
@@ -278,12 +283,24 @@ impl Client {
 
 #[tokio::test]
 async fn a_cancelled_call_lets_go_and_a_queued_one_never_runs() {
-    let mut client = Client::connect(server(Duration::from_secs(20))).await;
-    client.call(1, "browser_exec", json!({"code": "ran = ['hung']; print('first', flush=True); import time; time.sleep(3)"})).await;
+    let mut client = Client::connect(server(LONG)).await;
+    let runs = std::env::temp_dir().join(format!("bu-mcp-runs-{}", std::process::id()));
+    let _ = std::fs::remove_file(&runs);
+    let hung = format!("ran = ['hung']; print('first', flush=True); import time; open({runs:?}, 'w'); time.sleep(3)");
+    client
+        .call(1, "browser_exec", json!({ "code": hung }))
+        .await;
     client
         .call(2, "browser_exec", json!({"code": "ran.append('queued')"}))
         .await;
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    let started = async {
+        while !runs.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let started = tokio::time::timeout(LONG, started).await;
+    started.expect("the cell never ran");
+    std::fs::remove_file(runs).unwrap();
     client.cancel(2).await;
     client.cancel(1).await;
     client
