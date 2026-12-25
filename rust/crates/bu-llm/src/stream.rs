@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
 use anyhow::{anyhow, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::completion::{Completion, TokenUsage, ToolCall};
+use crate::completion::{parse_value, tool_call, Completion, TokenUsage};
 use crate::config::LlmApi;
+use crate::error::{LlmError, Sent};
+use crate::{anthropic, openai, responses};
 
 /// A provider-neutral piece of a streamed completion.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,19 +70,24 @@ struct PartialTool {
 
 pub(crate) struct StreamState {
     api: LlmApi,
+    sent: Sent,
     text: String,
     tools: BTreeMap<usize, PartialTool>,
+    /// The reply in the provider's own form, for [`Completion::replay`].
+    items: BTreeMap<usize, Value>,
     usage: Option<TokenUsage>,
     finish_reason: Option<String>,
     done: bool,
 }
 
 impl StreamState {
-    pub(crate) fn new(api: LlmApi) -> Self {
+    pub(crate) fn new(api: LlmApi, sent: Sent) -> Self {
         Self {
             api,
+            sent,
             text: String::new(),
             tools: BTreeMap::new(),
+            items: BTreeMap::new(),
             usage: None,
             finish_reason: None,
             done: false,
@@ -91,14 +98,15 @@ impl StreamState {
     }
 
     pub(crate) fn event(&mut self, data: &str, emit: &mut impl FnMut(StreamEvent)) -> Result<()> {
-        if data == "[DONE]" && self.api == LlmApi::OpenAiChat {
-            self.done = true;
+        if data == "[DONE]" {
+            // The other formats end with an event of their own.
+            self.done |= self.api == LlmApi::OpenAiChat;
             return Ok(());
         }
         let value: Value =
             serde_json::from_str(data).context("failed to parse LLM stream event")?;
-        if value.get("error").is_some() {
-            return Err(anyhow!("LLM stream returned a provider error"));
+        if let Some(error) = LlmError::inside_200(&value, self.sent) {
+            return Err(error.into());
         }
         match self.api {
             LlmApi::OpenAiChat => self.chat_event(&value, emit),
@@ -110,7 +118,7 @@ impl StreamState {
     }
 
     fn chat_event(&mut self, value: &Value, emit: &mut impl FnMut(StreamEvent)) -> Result<()> {
-        if let Some(usage) = value.get("usage").and_then(parse_openai_usage) {
+        if let Some(usage) = openai::usage(&value["usage"]) {
             self.usage = Some(usage.clone());
             emit(StreamEvent::Usage(usage));
         }
@@ -119,13 +127,19 @@ impl StreamState {
         };
         if let Some(reason) = choice["finish_reason"].as_str() {
             if reason == "length" || reason == "content_filter" {
-                return Err(anyhow!("LLM stream did not complete: {reason}"));
+                return Err(LlmError::incomplete(reason).into());
             }
             self.finish_reason = Some(reason.to_owned());
         }
         if let Some(text) = choice["delta"]["content"].as_str() {
             self.text.push_str(text);
             emit(StreamEvent::TextDelta(text.to_owned()));
+        }
+        for field in ["reasoning_content", "reasoning"] {
+            if let Some(text) = choice["delta"][field].as_str() {
+                self.items.entry(0).or_insert_with(|| json!({}));
+                self.append(0, field, text);
+            }
         }
         if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
             for call in calls {
@@ -188,71 +202,99 @@ impl StreamState {
                         .to_owned();
                 }
             }
+            "response.output_item.done" => {
+                let index = value["output_index"]
+                    .as_u64()
+                    .unwrap_or(self.items.len() as u64) as usize;
+                self.output_item(index, &value["item"], emit)?;
+            }
             "response.completed" => {
                 self.done = true;
-                if let Some(response) = value.get("response") {
-                    self.finish_reason = response["status"].as_str().map(ToOwned::to_owned);
-                    if let Some(usage) = response.get("usage").and_then(parse_responses_usage) {
-                        self.usage = Some(usage.clone());
-                        emit(StreamEvent::Usage(usage));
+                let response = &value["response"];
+                self.finish_reason = response["status"].as_str().map(ToOwned::to_owned);
+                if let Some(usage) = responses::usage(&response["usage"]) {
+                    self.usage = Some(usage.clone());
+                    emit(StreamEvent::Usage(usage));
+                }
+                // Some gateways leave this empty and send the items only one by one.
+                let output = response["output"].as_array().into_iter().flatten();
+                for (index, item) in output.enumerate() {
+                    if index == 0 {
+                        self.items.clear();
                     }
-                    if let Some(output) = response["output"].as_array() {
-                        for (output_index, item) in output
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, item)| item["type"] == "function_call")
-                        {
-                            let id = item["call_id"].as_str().unwrap_or_default().to_owned();
-                            let index = self
-                                .tools
-                                .iter()
-                                .find_map(|(index, tool)| (tool.id == id).then_some(*index))
-                                .unwrap_or(output_index);
-                            let tool = self.ensure_tool(index)?;
-                            tool.id = id;
-                            tool.name = item["name"].as_str().unwrap_or_default().to_owned();
-                            let arguments = item["arguments"].as_str().unwrap_or("{}");
-                            let remaining = arguments
-                                .strip_prefix(&tool.arguments)
-                                .ok_or_else(|| {
-                                    anyhow!("final tool arguments differ from streamed arguments")
-                                })?
-                                .to_owned();
-                            tool.arguments = arguments.to_owned();
-                            if !remaining.is_empty() {
-                                emit(StreamEvent::ToolCallDelta {
-                                    index,
-                                    id: Some(tool.id.clone()),
-                                    name: Some(tool.name.clone()),
-                                    arguments: remaining,
-                                });
-                            }
-                        }
-                    }
+                    self.output_item(index, item, emit)?;
                 }
             }
-            "response.failed" | "response.incomplete" | "error" => {
-                return Err(anyhow!("LLM response stream did not complete"))
+            "response.incomplete" => {
+                let reason = value["response"]["incomplete_details"]["reason"].as_str();
+                return Err(LlmError::incomplete(reason.unwrap_or("unknown")).into());
             }
             _ => {}
         }
         Ok(())
     }
 
+    /// Takes in a finished output item. A tool call in it is authoritative; what
+    /// its deltas have not delivered yet is emitted now.
+    fn output_item(
+        &mut self,
+        output_index: usize,
+        item: &Value,
+        emit: &mut impl FnMut(StreamEvent),
+    ) -> Result<()> {
+        self.items.insert(output_index, item.clone());
+        if item["type"] != "function_call" {
+            return Ok(());
+        }
+        let id = item["call_id"].as_str().unwrap_or_default().to_owned();
+        let index = self
+            .tools
+            .iter()
+            .find_map(|(index, tool)| (tool.id == id).then_some(*index))
+            .unwrap_or(output_index);
+        let tool = self.ensure_tool(index)?;
+        tool.id = id;
+        tool.name = item["name"].as_str().unwrap_or_default().to_owned();
+        let arguments = item["arguments"].as_str().unwrap_or("{}");
+        let remaining = arguments
+            .strip_prefix(&tool.arguments)
+            .unwrap_or_default()
+            .to_owned();
+        tool.arguments = arguments.to_owned();
+        if !remaining.is_empty() {
+            emit(StreamEvent::ToolCallDelta {
+                index,
+                id: Some(tool.id.clone()),
+                name: Some(tool.name.clone()),
+                arguments: remaining,
+            });
+        }
+        Ok(())
+    }
+
+    /// Extends one string of the provider's reply as its deltas arrive.
+    fn append(&mut self, index: usize, key: &str, piece: &str) {
+        let Some(item) = self.items.get_mut(&index) else {
+            return;
+        };
+        match &mut item[key] {
+            Value::String(text) => text.push_str(piece),
+            slot => *slot = json!(piece),
+        }
+    }
+
     fn anthropic_event(&mut self, value: &Value, emit: &mut impl FnMut(StreamEvent)) -> Result<()> {
         match value["type"].as_str().unwrap_or_default() {
             "message_start" => {
-                if let Some(usage) = value["message"]["usage"]
-                    .as_object()
-                    .and_then(parse_anthropic_usage)
-                {
+                if let Some(usage) = anthropic::usage(&value["message"]["usage"]) {
                     self.usage = Some(usage.clone());
                     emit(StreamEvent::Usage(usage));
                 }
             }
             "content_block_start" => {
+                let index = value["index"].as_u64().unwrap_or(self.items.len() as u64) as usize;
+                self.items.insert(index, value["content_block"].clone());
                 if value["content_block"]["type"] == "tool_use" {
-                    let index = value["index"].as_u64().unwrap_or(self.tools.len() as u64) as usize;
                     let tool = self.ensure_tool(index)?;
                     tool.id = value["content_block"]["id"]
                         .as_str()
@@ -266,6 +308,11 @@ impl StreamState {
             }
             "content_block_delta" => {
                 let index = value["index"].as_u64().unwrap_or(0) as usize;
+                for key in ["text", "thinking", "signature"] {
+                    if let Some(piece) = value["delta"][key].as_str() {
+                        self.append(index, key, piece);
+                    }
+                }
                 if value["delta"]["type"] == "text_delta" {
                     if let Some(text) = value["delta"]["text"].as_str() {
                         self.text.push_str(text);
@@ -285,16 +332,16 @@ impl StreamState {
             "message_delta" => {
                 if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                     self.finish_reason = Some(reason.to_owned());
-                    if reason == "max_tokens" {
-                        return Err(anyhow!("Anthropic stream truncated at max_tokens"));
+                    if matches!(reason, "max_tokens" | "model_context_window_exceeded") {
+                        return Err(LlmError::incomplete(reason).into());
                     }
                 }
                 if let Some(output_tokens) = value["usage"]["output_tokens"].as_u64() {
                     let previous = self.usage.clone().unwrap_or_default();
                     let usage = TokenUsage {
-                        input_tokens: previous.input_tokens,
                         output_tokens,
                         total_tokens: previous.input_tokens + output_tokens,
+                        ..previous
                     };
                     self.usage = Some(usage.clone());
                     emit(StreamEvent::Usage(usage));
@@ -313,73 +360,39 @@ impl StreamState {
         Ok(self.tools.entry(index).or_default())
     }
 
-    pub(crate) fn finish(self) -> Result<Completion> {
+    pub(crate) fn finish(mut self) -> Result<Completion> {
         if !self.done {
             return Err(anyhow!("LLM stream ended before a terminal event"));
         }
-        let tool_calls = self
-            .tools
-            .into_values()
-            .map(|tool| {
-                if tool.id.is_empty() || tool.name.is_empty() {
-                    return Err(anyhow!("tool call is missing its id or name"));
-                }
-                let arguments: Value = serde_json::from_str(&tool.arguments)
-                    .context("tool call arguments were not valid JSON")?;
-                if !arguments.is_object() {
-                    return Err(anyhow!("tool call arguments must be an object"));
-                }
-                Ok(ToolCall {
-                    id: tool.id,
-                    name: tool.name,
-                    arguments,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Completion {
+        let mut completion = Completion {
             text: self.text,
-            tool_calls,
             usage: self.usage,
             finish_reason: self.finish_reason,
-        })
+            ..Default::default()
+        };
+        if self.api == LlmApi::OpenAiResponses {
+            // The finished items outrank the deltas they were built from.
+            let items: Vec<Value> = std::mem::take(&mut self.items).into_values().collect();
+            let whole = parse_value(self.api, &json!({"output": items}))?;
+            completion.replay = whole.replay;
+            if !whole.text.is_empty() {
+                completion.text = whole.text;
+            }
+            if !whole.tool_calls.is_empty() {
+                completion.tool_calls = whole.tool_calls;
+                return Ok(completion);
+            }
+        }
+        for (index, tool) in self.tools {
+            let call = tool_call(&tool.id, &tool.name, &Value::String(tool.arguments))?;
+            if self.api == LlmApi::AnthropicMessages {
+                self.items.entry(index).and_modify(|block| {
+                    block["input"] = call.arguments.clone();
+                });
+            }
+            completion.tool_calls.push(call);
+        }
+        completion.replay.extend(self.items.into_values());
+        Ok(completion)
     }
-}
-
-fn parse_openai_usage(value: &Value) -> Option<TokenUsage> {
-    Some(TokenUsage {
-        input_tokens: value["prompt_tokens"].as_u64()?,
-        output_tokens: value["completion_tokens"].as_u64()?,
-        total_tokens: value["total_tokens"].as_u64().unwrap_or_else(|| {
-            value["prompt_tokens"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(value["completion_tokens"].as_u64().unwrap_or(0))
-        }),
-    })
-}
-fn parse_responses_usage(value: &Value) -> Option<TokenUsage> {
-    Some(TokenUsage {
-        input_tokens: value["input_tokens"].as_u64()?,
-        output_tokens: value["output_tokens"].as_u64()?,
-        total_tokens: value["total_tokens"].as_u64().unwrap_or_else(|| {
-            value["input_tokens"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_add(value["output_tokens"].as_u64().unwrap_or(0))
-        }),
-    })
-}
-fn parse_anthropic_usage(value: &serde_json::Map<String, Value>) -> Option<TokenUsage> {
-    Some(TokenUsage {
-        input_tokens: value.get("input_tokens")?.as_u64()?,
-        output_tokens: value
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        total_tokens: value.get("input_tokens")?.as_u64()?
-            + value
-                .get("output_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-    })
 }

@@ -20,7 +20,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`), `discovery.rs` (Chromium/env), `input.rs` (validated native date/time filling). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Perceive→decide→act loop: `action.rs` (multi-action + reasoning schema), `lib.rs` (loop + vision), `report.rs`. | [05](05-agent-control-loop.md) |
-| `bu-llm` | Provider-agnostic LLM: `message.rs` (multimodal), `openai.rs` (client + retry), `bedrock.rs` (feature-gated), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
+| `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
 | `bu-bus`, `bu-config`, `bu-session`, `bu-tools` | Reserved empty crates, not runtime implementations. Their proposed responsibilities currently live in `bu-actor`, `bu-cdp`, `bu-llm`, and `bu-mcp`; do not depend on them for functionality. | — |
 
@@ -81,8 +81,15 @@ matches Python's `retry_with_browser_use_agent` wording.
 `bu-llm::LlmProvider` uses explicit `BROWSER_USE_LLM_*` configuration for
 OpenAI chat, OpenAI Responses or Anthropic Messages, with Bedrock Converse
 behind the `bedrock` feature. Endpoint, API key, API kind and model are explicit;
-legacy provider variables do not select a backend. The HTTP client preserves
-protocol-specific tools/streaming/usage and retries transient failures.
+legacy provider variables do not select a backend. `chat`, `complete` and
+`stream` share one request path: a 429 gets 11 attempts and honours the
+provider's own wait up to 60 s, a server or connection error gets 6, and a reply
+that fails or breaks off after it started is repeated once. An exhausted quota is
+reported at once. A caller can set a deadline, which bounds both the waits and the
+answer. Failures downcast to `LlmError`, whose kind tells a caller what it can do;
+its text names the root cause and carries no key. Requests are stateless
+(`store: false`), so `Completion::replay` holds the reasoning the next request has
+to send back.
 
 Simple and typed Anthropic requests share image-source conversion: data schemes
 and MIME types are case-insensitive, payload bytes are preserved, and remote

@@ -1,158 +1,167 @@
-//! OpenAI-shaped request/response bodies (chat-completions and responses).
-//!
-//! Transport, retries, and route fallback live in [`crate::client`]; this module
-//! only knows what an OpenAI request looks like on the wire and how to read the
-//! assistant text back out.
+//! OpenAI **Chat Completions** (`POST {base}/chat/completions`), which most
+//! OpenAI-compatible servers implement.
 
-use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
 
+use crate::completion::{
+    mark_cached, openai_usage, tool_call, Completion, CompletionRequest, ConversationMessage,
+    TokenUsage, ToolChoice,
+};
 use crate::config::LlmConfig;
-use crate::message::ChatMessage;
-use crate::responses::ResponsesRequest;
+use crate::error::LlmError;
+use crate::message::{ContentPart, MessageContent};
 
-#[derive(Debug, Serialize, PartialEq)]
-pub(crate) struct ChatCompletionRequest {
-    model: String,
-    messages: Vec<ChatMessage>,
-    max_completion_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
-}
+/// Reasoning as compatible servers return it. DeepSeek and others refuse a
+/// tool-calling turn that comes back without it.
+const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
 
-/// Builds a `POST {base}/chat/completions` body.
-pub(crate) fn build_chat_request(
-    config: &LlmConfig,
-    messages: Vec<ChatMessage>,
-) -> ChatCompletionRequest {
-    ChatCompletionRequest {
-        model: config.model.clone(),
-        messages,
-        max_completion_tokens: config.max_tokens,
-        temperature: config.temperature,
+pub(crate) fn build(config: &LlmConfig, request: CompletionRequest) -> Value {
+    let cached = !request.tools.is_empty() && is_openrouter_claude(config);
+    let mut messages = Vec::new();
+    // A tool message holds text only, so its images follow the group of results.
+    let mut images = Vec::new();
+    for message in request.messages {
+        if !matches!(message, ConversationMessage::Tool { .. }) {
+            messages.extend(image_message(&mut images));
+        }
+        messages.push(match message {
+            ConversationMessage::Chat(chat) => json!(chat),
+            ConversationMessage::Assistant {
+                text,
+                tool_calls,
+                replay,
+            } => {
+                let content = (!text.is_empty() || tool_calls.is_empty()).then_some(text);
+                let mut turn = json!({"role": "assistant", "content": content});
+                for (field, value) in replay.iter().filter_map(Value::as_object).flatten() {
+                    turn[field] = value.clone();
+                }
+                if !tool_calls.is_empty() {
+                    turn["tool_calls"] = tool_calls
+                        .into_iter()
+                        .map(|call| json!({"type": "function", "id": call.id, "function": {"name": call.name, "arguments": call.arguments.to_string()}}))
+                        .collect();
+                }
+                turn
+            }
+            ConversationMessage::Tool { call_id, content } => {
+                let text = content.as_text();
+                if let MessageContent::Parts(parts) = content {
+                    images.extend(
+                        parts
+                            .into_iter()
+                            .filter(|part| matches!(part, ContentPart::ImageUrl { .. })),
+                    );
+                }
+                json!({"role": "tool", "tool_call_id": call_id, "content": text})
+            }
+        });
     }
-}
-
-/// Builds a `POST {base}/responses` body.
-pub(crate) fn build_responses_request(
-    config: &LlmConfig,
-    messages: Vec<ChatMessage>,
-) -> ResponsesRequest {
-    let mut request = ResponsesRequest::new(config.model.clone(), messages, config.temperature);
-    request.max_output_tokens = Some(config.max_tokens);
-    request
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatCompletionResponse {
-    choices: Vec<ChatChoice>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatChoice {
-    message: ChatChoiceMessage,
-    // "length" means the model hit its output cap mid-token, so `content` is a
-    // chopped prefix rather than an answer.
-    #[serde(default)]
-    finish_reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatChoiceMessage {
-    // Spec-valid responses (reasoning models, refusals, content filters, tool
-    // calls) can send `content: null` or omit it; coerce to empty like Python's
-    // `choice.message.content or ''` instead of failing to parse.
-    #[serde(default)]
-    content: Option<String>,
-}
-
-/// Extracts the assistant text from a successful chat-completions body. A
-/// `null`, missing, or empty `content` yields an empty string (matching Python's
-/// `content or ''`); only a genuinely empty `choices` array is an error.
-pub(crate) fn parse_chat_body(body: &str) -> Result<String> {
-    let parsed: ChatCompletionResponse =
-        serde_json::from_str(body).context("failed to parse LLM chat response")?;
-    let choice = parsed
-        .choices
+    messages.extend(image_message(&mut images));
+    let mut tools: Vec<Value> = request
+        .tools
         .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("LLM chat response contained no choices"))?;
-    let text = choice.message.content.unwrap_or_default();
-    if choice.finish_reason.as_deref() == Some("length") && text.is_empty() {
-        return Err(anyhow!(
-            "LLM response was cut off by the output limit before producing any content"
-        ));
+        .map(|tool| json!({"type": "function", "function": {"name": tool.name, "description": tool.description, "parameters": tool.parameters}}))
+        .collect();
+    if cached {
+        mark_cached(tools.last_mut());
+        mark_message(
+            messages
+                .iter_mut()
+                .rfind(|message| message["role"] == "system"),
+        );
+        mark_message(messages.last_mut());
     }
-    Ok(text)
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::LlmApi;
-    use crate::message::message;
-    use serde_json::json;
-
-    fn config(model: &str) -> LlmConfig {
-        LlmConfig {
-            api_key: "k".to_owned(),
-            base_url: "https://gw.example/v1".to_owned(),
-            model: model.to_owned(),
-            api: LlmApi::OpenAiChat,
-            temperature: Some(0.7),
-            max_tokens: 4096,
+    let mut body = json!({"model": config.model, "messages": messages});
+    if let Some(max_tokens) = config.max_tokens {
+        body["max_completion_tokens"] = json!(max_tokens);
+    }
+    if let Some(temperature) = config.temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(effort) = &config.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        if request.tool_choice == ToolChoice::Required {
+            body["tool_choice"] = json!("required");
         }
     }
+    body
+}
 
-    #[test]
-    fn chat_request_carries_model_messages_and_temperature() {
-        let request = build_chat_request(&config("m"), vec![message("user", "hi")]);
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["model"], "m");
-        // f32 -> JSON widens to 0.699999988079071, so compare with tolerance
-        // rather than against the literal.
-        let temperature = value["temperature"]
-            .as_f64()
-            .expect("temperature is a number");
-        assert!(
-            (temperature - 0.7).abs() < 1e-6,
-            "temperature should round-trip as ~0.7, got {temperature}"
-        );
-        assert_eq!(
-            value["messages"][0],
-            json!({"role": "user", "content": "hi"})
-        );
+fn image_message(images: &mut Vec<ContentPart>) -> Option<Value> {
+    if images.is_empty() {
+        return None;
     }
+    let mut parts = vec![ContentPart::Text {
+        text: "Images returned by the tool calls above:".to_owned(),
+    }];
+    parts.append(images);
+    Some(json!({"role": "user", "content": parts}))
+}
 
-    #[test]
-    fn temperature_is_omitted_when_unset() {
-        let mut config = config("m");
-        config.temperature = None;
-        let value = serde_json::to_value(build_chat_request(&config, vec![])).unwrap();
-        assert!(value.get("temperature").is_none());
-    }
+/// OpenRouter forwards cache marks to Claude; other servers may reject them.
+fn is_openrouter_claude(config: &LlmConfig) -> bool {
+    config.model.to_ascii_lowercase().contains("claude")
+        && reqwest::Url::parse(&config.base_url)
+            .is_ok_and(|url| url.host_str() == Some("openrouter.ai"))
+}
 
-    #[test]
-    fn chat_body_reads_the_first_choice() {
-        let body = r#"{"choices":[{"message":{"content":"hello"}}]}"#;
-        assert_eq!(parse_chat_body(body).unwrap(), "hello");
+fn mark_message(message: Option<&mut Value>) {
+    let Some(message) = message else { return };
+    if let Some(text) = message["content"].as_str() {
+        message["content"] = json!([{"type": "text", "text": text}]);
     }
+    mark_cached(
+        message["content"]
+            .as_array_mut()
+            .and_then(|parts| parts.last_mut()),
+    );
+}
 
-    #[test]
-    fn null_content_becomes_empty_string() {
-        let body = r#"{"choices":[{"message":{"content":null}}]}"#;
-        assert_eq!(parse_chat_body(body).unwrap(), "");
+pub(crate) fn parse(body: &Value) -> Result<Completion> {
+    let choice = &body["choices"][0];
+    if choice.is_null() {
+        return Err(anyhow!("LLM chat response contained no choices"));
     }
+    let finish_reason = choice["finish_reason"].as_str();
+    if finish_reason == Some("length") {
+        return Err(LlmError::incomplete("length").into());
+    }
+    let message = &choice["message"];
+    let reasoning: serde_json::Map<String, Value> = REASONING_FIELDS
+        .into_iter()
+        .filter(|field| !message[*field].is_null())
+        .map(|field| (field.to_owned(), message[field].clone()))
+        .collect();
+    Ok(Completion {
+        // Reasoning models, refusals and tool calls send a null content.
+        text: message["content"].as_str().unwrap_or_default().to_owned(),
+        tool_calls: message["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|call| {
+                tool_call(
+                    call["id"].as_str().unwrap_or_default(),
+                    call["function"]["name"].as_str().unwrap_or_default(),
+                    &call["function"]["arguments"],
+                )
+            })
+            .collect::<Result<_, _>>()?,
+        usage: usage(&body["usage"]),
+        finish_reason: finish_reason.map(str::to_owned),
+        replay: (!reasoning.is_empty())
+            .then_some(Value::Object(reasoning))
+            .into_iter()
+            .collect(),
+    })
+}
 
-    #[test]
-    fn no_choices_is_an_error() {
-        assert!(parse_chat_body(r#"{"choices":[]}"#).is_err());
-    }
-
-    #[test]
-    fn truncated_empty_response_names_the_output_limit() {
-        let body = r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#;
-        let error = parse_chat_body(body).unwrap_err().to_string();
-        assert!(error.contains("output limit"), "got: {error}");
-    }
+pub(crate) fn usage(usage: &Value) -> Option<TokenUsage> {
+    openai_usage(usage, "prompt_tokens", "completion_tokens")
 }

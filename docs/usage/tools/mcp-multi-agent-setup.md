@@ -105,8 +105,12 @@ which model the agent talks to.
 | `BROWSER_USE_LLM_API_KEY` | Credential. Sent as `Authorization: Bearer` (OpenAI) or `x-api-key` (Anthropic). |
 | `BROWSER_USE_LLM_API` | Wire format: `openai-responses` (default), `openai-chat`, `anthropic-messages`, or `bedrock` (needs the `bedrock` build). |
 | `BROWSER_USE_LLM_MODEL` | Model id. Required — there is no default. |
-| `BROWSER_USE_LLM_TEMPERATURE` | Optional; defaults to `0.7`. |
-| `BROWSER_USE_LLM_MAX_TOKENS` | Optional; defaults to `4096`. Required by Anthropic Messages, unused by the OpenAI formats. |
+| `BROWSER_USE_LLM_TEMPERATURE` | Optional; not sent unless set. Current Claude and OpenAI reasoning models reject it. |
+| `BROWSER_USE_LLM_MAX_TOKENS` | Optional output cap; not sent unless set, except on `anthropic-messages`, which requires one and gets `16384`. Reasoning tokens count against it. |
+| `BROWSER_USE_LLM_REASONING_EFFORT` | Optional; not sent unless set. Passed on as given (`low`, `medium`, `high`, …). Not supported with `bedrock`. |
+
+`openai-responses` requests are streamed and sent with `store: false`. Requests
+never follow a redirect, so the base URL has to be the final one.
 
 Route per format: `{base}/responses`, `{base}/chat/completions`, `{base}/messages`.
 

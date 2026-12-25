@@ -1,50 +1,119 @@
-//! HTTP LLM client: one retry/fallback loop, three wire formats.
+//! HTTP LLM client: one retry/fallback loop for every call and wire format.
 //!
-//! Transport concerns (timeouts, transient-failure backoff, wrong-route
-//! recovery) are identical across protocols, so they live here once. Only body
-//! construction, authentication, and response parsing vary by [`LlmApi`].
+//! Transport concerns (time limits, retries, wrong-route recovery, error text)
+//! are identical across protocols, so they live here once. Bodies are built and
+//! read in the protocol modules.
 
-use std::time::Duration;
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
+};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
+use reqwest::{header::HeaderMap, StatusCode};
+use serde_json::{json, Value};
+use tokio::time::timeout_at;
 
-use crate::anthropic::{build_request as build_anthropic, parse_messages_body, ANTHROPIC_VERSION};
+use crate::anthropic::ANTHROPIC_VERSION;
 use crate::completion::{self, Completion, CompletionRequest};
-use crate::config::{alternate_api_root, LlmApi, LlmConfig};
+use crate::config::{LlmApi, LlmConfig};
+use crate::error::{provider_message, LlmError, LlmErrorKind, Sent};
 use crate::message::ChatMessage;
-use crate::openai::{build_chat_request, build_responses_request, parse_chat_body};
-use crate::responses::parse_responses_body;
+use crate::responses;
+use crate::retry::{jitter, Budget, Retry, MAX_ATTEMPTS};
+use crate::scrub::scrub;
 use crate::stream::{SseDecoder, StreamEvent, StreamState};
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-/// Transient-failure retries, mirroring the OpenAI SDK's `max_retries=5`.
-const MAX_RETRIES: usize = 5;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one request may take to answer, or to start streaming its answer.
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a streamed answer may take in all while its events flow. Cutting one
+/// that is still arriving pays for it twice.
+pub(crate) const STREAM_TIMEOUT: Duration = Duration::from_secs(930);
 
 /// Asynchronous LLM client over an OpenAI or Anthropic HTTP API.
 #[derive(Debug, Clone)]
 pub struct LlmClient {
     http: reqwest::Client,
     config: LlmConfig,
+    answer_timeout: Duration,
+    stream_timeout: Duration,
+    /// Reasoning this provider could not read back, left out of later requests too.
+    unreadable: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Why one HTTP request brought no answer.
+enum Failure {
+    /// The endpoint has no such route: a 404, or an HTML landing page, which is how
+    /// gateways answer a wrong root.
+    NoRoute(String),
+    Failed(LlmError, HeaderMap),
+}
+
+impl From<LlmError> for Failure {
+    fn from(error: LlmError) -> Self {
+        Self::Failed(error, HeaderMap::new())
+    }
+}
+
+/// One request's time limits.
+pub(crate) struct Clock {
+    started: Instant,
+    deadline: Option<Instant>,
+}
+
+impl Clock {
+    pub(crate) fn start(deadline: Option<Instant>) -> Self {
+        Self {
+            started: Instant::now(),
+            deadline,
+        }
+    }
+
+    pub(crate) fn end_after(&self, limit: Duration) -> Instant {
+        let end = self.started + limit;
+        self.deadline.map_or(end, |deadline| end.min(deadline))
+    }
+
+    pub(crate) async fn until<T>(
+        &self,
+        end: Instant,
+        work: impl Future<Output = T>,
+    ) -> Result<T, LlmError> {
+        timeout_at(end.into(), work).await.map_err(|_| {
+            let waited = end.saturating_duration_since(self.started).as_secs_f64();
+            LlmError::new(
+                LlmErrorKind::Timeout,
+                format!("The model request got no answer within {waited:.1} s."),
+            )
+        })
+    }
 }
 
 impl LlmClient {
-    /// Creates a client from environment configuration.
-    pub fn from_env() -> Result<Self> {
-        Self::new(LlmConfig::from_env()?)
-    }
-
-    /// Creates a client from environment configuration with a model override.
-    pub fn from_env_with_model_override(model_override: Option<String>) -> Result<Self> {
-        Self::new(LlmConfig::from_env_with_model_override(model_override)?)
-    }
-
     /// Creates a client from explicit configuration.
     pub fn new(config: LlmConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
+            // Only `Authorization` is dropped on the way to another host, not
+            // `x-api-key`, and a 307 resends the page content too (GHSA-565j).
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("failed to build HTTP client")?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            config,
+            answer_timeout: ANSWER_TIMEOUT,
+            stream_timeout: STREAM_TIMEOUT,
+            unreadable: Arc::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_timeouts(&mut self, answer: Duration, stream: Duration) {
+        (self.answer_timeout, self.stream_timeout) = (answer, stream);
     }
 
     /// The configuration this client will use.
@@ -53,264 +122,236 @@ impl LlmClient {
     }
 
     /// Sends chat messages and returns the assistant text.
-    ///
-    /// Retries transient failures (HTTP 429/5xx, connect/timeout) with
-    /// exponential backoff honoring `Retry-After`.
-    ///
-    /// The configured base URL is used **exactly as given** first. Only if that
-    /// route is absent — HTTP 404, or a 200 whose body is an HTML landing page,
-    /// which is how gateways answer a wrong root — is the alternate root tried
-    /// once (bare gains `/v1`, versioned loses it).
     pub async fn chat(&self, messages: Vec<ChatMessage>) -> Result<String> {
-        let body = self.build_body(messages)?;
-
-        let mut base_override: Option<String> = None;
-        let mut first_url: Option<String> = None;
-        let mut tried_alternate_route = false;
-        let mut attempt = 0;
-        loop {
-            let url = match &base_override {
-                Some(base) => format!("{}/{}", base.trim_end_matches('/'), self.config.api.path()),
-                None => self.config.endpoint_url(),
-            };
-            first_url.get_or_insert_with(|| url.clone());
-
-            let request = self.authenticate(self.http.post(&url)).json(&body);
-            let response = match request.send().await {
-                Ok(response) => response,
-                Err(error) => {
-                    if attempt < MAX_RETRIES && (error.is_timeout() || error.is_connect()) {
-                        Self::backoff_sleep(attempt, None).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(anyhow::Error::new(error).context("LLM chat request failed"));
-                }
-            };
-
-            let status = response.status();
-            let html_body = status.is_success()
-                && response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|content_type| {
-                        content_type.to_ascii_lowercase().contains("text/html")
-                    });
-
-            if status.as_u16() == 404 || html_body {
-                if !tried_alternate_route {
-                    tried_alternate_route = true;
-                    let current_base = base_override
-                        .clone()
-                        .unwrap_or_else(|| self.config.base_url.clone());
-                    base_override = Some(alternate_api_root(&current_base));
-                    attempt += 1;
-                    continue;
-                }
-                let what = if html_body {
-                    "an HTML page instead of JSON"
-                } else {
-                    "HTTP 404"
-                };
-                let first = first_url.clone().unwrap_or_else(|| url.clone());
-                return Err(anyhow!(
-                    "no {} route: {what} at both {first} and {url}; check BROWSER_USE_LLM_BASE_URL and BROWSER_USE_LLM_API",
-                    self.config.api.label()
-                ));
-            }
-
-            if status.is_success() {
-                let text = response
-                    .text()
-                    .await
-                    .context("failed to read LLM response body")?;
-                return self.parse_body(&text);
-            }
-
-            // 429 (rate limit) and 5xx are transient; retry with backoff.
-            let retryable = status.as_u16() == 429 || status.is_server_error();
-            if retryable && attempt < MAX_RETRIES {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.trim().parse::<u64>().ok());
-                Self::backoff_sleep(attempt, retry_after).await;
-                attempt += 1;
-                continue;
-            }
-
-            let body = response.text().await.unwrap_or_default();
-            // A raw "HTTP 402" tells an operator nothing; when the endpoint has a
-            // known meaning for the status, lead with the fix.
-            return Err(match status_hint(&self.config.base_url, status.as_u16()) {
-                Some(hint) => anyhow!("{hint} (HTTP {status}: {body})"),
-                None => anyhow!("LLM chat request failed with HTTP {status}: {body}"),
-            });
-        }
+        Ok(self.complete(messages.into()).await?.text)
     }
 
     /// Sends a typed completion request, retaining tool calls and token usage.
+    ///
+    /// The configured base URL is used **exactly as given** first. Only if that
+    /// route is absent is the alternate root tried once (bare gains `/v1`,
+    /// versioned loses it).
     pub async fn complete(&self, request: CompletionRequest) -> Result<Completion> {
-        let body = completion::build_request(&self.config, request)?;
-        let text = self.send_json(body).await?;
-        completion::parse_completion(self.config.api, &text)
+        // Gateways cut a silent connection after some minutes, and a long reasoning
+        // turn is one. A server that answers with plain JSON instead is read as well.
+        let stream = self.config.api == LlmApi::OpenAiResponses;
+        self.run(request, stream, None::<fn(StreamEvent)>).await
     }
 
     /// Streams a completion's text, tool arguments, and usage via server-sent events.
     pub async fn stream(
         &self,
         request: CompletionRequest,
-        mut emit: impl FnMut(StreamEvent),
+        emit: impl FnMut(StreamEvent),
     ) -> Result<Completion> {
-        let mut body = completion::build_request(&self.config, request)?;
-        body["stream"] = serde_json::Value::Bool(true);
-        if self.config.api == LlmApi::OpenAiChat {
-            body["stream_options"] = serde_json::json!({"include_usage": true});
-        }
-        let mut url = self.config.endpoint_url();
-        let mut tried_fallback = false;
-        let response = {
-            let mut attempt = 0;
-            loop {
-                let result = self
-                    .authenticate(self.http.post(&url))
-                    .json(&body)
-                    .send()
-                    .await;
-                match result {
-                    Ok(response) if response.status().as_u16() == 404 && !tried_fallback => {
-                        if let Some(fallback) = self.config.fallback_url() {
-                            url = fallback;
-                            tried_fallback = true;
-                            continue;
-                        }
-                        break response;
-                    }
-                    Ok(response)
-                        if (response.status().as_u16() == 429
-                            || response.status().is_server_error())
-                            && attempt < MAX_RETRIES =>
-                    {
-                        let retry_after = response
-                            .headers()
-                            .get(reqwest::header::RETRY_AFTER)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse().ok());
-                        Self::backoff_sleep(attempt, retry_after).await;
-                        attempt += 1;
-                    }
-                    Ok(response) => break response,
-                    Err(error)
-                        if attempt < MAX_RETRIES && (error.is_timeout() || error.is_connect()) =>
-                    {
-                        Self::backoff_sleep(attempt, None).await;
-                        attempt += 1;
-                    }
-                    Err(error) => {
-                        return Err(anyhow::Error::new(error).context("LLM stream request failed"))
-                    }
-                }
-            }
-        };
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "LLM stream request failed with HTTP {status}: {body}"
-            ));
-        }
-        let mut response = response;
-        let mut decoder = SseDecoder::default();
-        let mut state = StreamState::new(self.config.api);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .context("failed reading LLM stream")?
-        {
-            for event in decoder.push(&chunk)? {
-                state.event(&event, &mut emit)?;
-                if state.is_done() {
-                    break;
-                }
-            }
-            if state.is_done() {
-                break;
-            }
-        }
-        state.finish()
+        self.run(request, true, Some(emit)).await
     }
 
-    async fn send_json(&self, body: serde_json::Value) -> Result<String> {
-        let mut url = self.config.endpoint_url();
-        let mut tried_fallback = false;
-        for attempt in 0..=MAX_RETRIES {
-            let response = self
-                .authenticate(self.http.post(&url))
-                .json(&body)
-                .send()
-                .await;
-            let response = match response {
-                Ok(response) => response,
-                Err(error)
-                    if attempt < MAX_RETRIES && (error.is_timeout() || error.is_connect()) =>
-                {
-                    Self::backoff_sleep(attempt, None).await;
-                    continue;
-                }
-                Err(error) => {
-                    return Err(anyhow::Error::new(error).context("LLM completion request failed"))
+    async fn run<E: FnMut(StreamEvent)>(
+        &self,
+        request: CompletionRequest,
+        stream: bool,
+        mut emit: Option<E>,
+    ) -> Result<Completion> {
+        let deadline = request.deadline;
+        let sent = Sent::from(&request);
+        let mut body = completion::build_request(&self.config, request)?;
+        responses::leave_out(&mut body, &self.unreadable.lock().unwrap());
+        if stream {
+            body["stream"] = json!(true);
+            if self.config.api == LlmApi::OpenAiChat {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+        }
+        let first_url = self.config.endpoint_url();
+        let mut url = first_url.clone();
+        let mut alternate = self.config.fallback_url();
+        let mut budget = Budget::default();
+        loop {
+            let failure = match self.attempt(&url, &body, sent, deadline, &mut emit).await {
+                Ok(completion) => return Ok(completion),
+                Err(failure) => failure,
+            };
+            let (error, headers) = match failure {
+                Failure::Failed(error, headers) => (error, headers),
+                Failure::NoRoute(what) => {
+                    if let Some(other) = alternate.take() {
+                        url = other;
+                        continue;
+                    }
+                    return Err(self.report(LlmError::new(
+                        LlmErrorKind::Other,
+                        format!(
+                            "no {} route at either {} or {}: check BROWSER_USE_LLM_BASE_URL and BROWSER_USE_LLM_API ({what})",
+                            self.config.api.label(),
+                            path_of(&first_url),
+                            path_of(&url),
+                        ),
+                    )));
                 }
             };
-            if response.status().is_success() {
-                return response
-                    .text()
-                    .await
-                    .context("failed to read LLM response body");
-            }
-            let status = response.status();
-            if status.as_u16() == 404 && !tried_fallback {
-                if let Some(fallback) = self.config.fallback_url() {
-                    url = fallback;
-                    tried_fallback = true;
-                    continue;
-                }
-            }
-            if (status.as_u16() == 429 || status.is_server_error()) && attempt < MAX_RETRIES {
-                let retry_after = response
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse().ok());
-                Self::backoff_sleep(attempt, retry_after).await;
+            let unreadable = responses::unreadable(&body, &error);
+            if !unreadable.is_empty() {
+                tracing::warn!(?unreadable, "the provider could not read back its reasoning; sending the request without it");
+                let mut known = self.unreadable.lock().unwrap();
+                known.extend(unreadable);
+                responses::leave_out(&mut body, &known);
                 continue;
             }
-            let body = response.text().await.unwrap_or_default();
-            return Err(anyhow!(
-                "LLM completion request failed with HTTP {status}: {body}"
-            ));
+            let delay = budget
+                .after_failure(error.retry, &headers, SystemTime::now(), jitter())
+                .filter(|delay| {
+                    let resumed = Instant::now() + *delay + Duration::from_secs(1);
+                    deadline.is_none_or(|deadline| resumed < deadline)
+                });
+            let Some(delay) = delay else {
+                return Err(self.report(error));
+            };
+            tracing::warn!(
+                kind = ?error.kind,
+                status = error.status,
+                "model request failed after {}/{MAX_ATTEMPTS} attempts, retrying in {:.1} s",
+                budget.attempts,
+                delay.as_secs_f64(),
+            );
+            // Also the way out for a gateway whose streaming is broken.
+            if error.kind == LlmErrorKind::Transport
+                && error.retry == Retry::Once
+                && emit.is_none()
+                && stream
+            {
+                body["stream"] = json!(false);
+            }
+            tokio::time::sleep(delay).await;
         }
-        Err(anyhow!("LLM completion request exhausted retries"))
     }
 
-    fn build_body(&self, messages: Vec<ChatMessage>) -> Result<serde_json::Value> {
-        let value = match self.config.api {
-            LlmApi::OpenAiResponses => {
-                serde_json::to_value(build_responses_request(&self.config, messages))
-            }
-            LlmApi::OpenAiChat => serde_json::to_value(build_chat_request(&self.config, messages)),
-            LlmApi::AnthropicMessages => {
-                serde_json::to_value(build_anthropic(&self.config, messages))
-            }
-            #[cfg(feature = "bedrock")]
-            LlmApi::Bedrock => {
-                return Err(anyhow!(
-                    "bedrock is not driven over HTTP; use BedrockChatClient"
-                ))
-            }
+    /// Sends the request once.
+    async fn attempt<E: FnMut(StreamEvent)>(
+        &self,
+        url: &str,
+        body: &Value,
+        sent: Sent,
+        deadline: Option<Instant>,
+        emit: &mut Option<E>,
+    ) -> Result<Completion, Failure> {
+        let clock = Clock::start(deadline);
+        let end = clock.end_after(self.answer_timeout);
+        let sending = self.authenticate(self.http.post(url)).json(body).send();
+        let mut response = clock
+            .until(end, sending)
+            .await?
+            .map_err(|error| broken(error, Retry::Transient))?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if status.is_success() && content_type.contains("text/html") {
+            return Err(Failure::NoRoute("an HTML page instead of JSON".to_owned()));
+        }
+
+        let streamed = content_type.contains("text/event-stream")
+            || body["stream"] == true && !content_type.contains("json");
+        if status.is_success() && streamed {
+            let mut emitted = false;
+            let read = self
+                .read_stream(&mut response, sent, &clock, &mut |event| {
+                    if let Some(emit) = emit {
+                        emitted = true;
+                        emit(event);
+                    }
+                })
+                .await;
+            return read.map_err(|error| match emitted {
+                // What the caller has seen cannot be taken back.
+                true => error.retrying(Retry::Never).into(),
+                false => Failure::Failed(error, headers),
+            });
+        }
+
+        let text = match clock.until(end, response.text()).await? {
+            Ok(text) => text,
+            Err(error) if status.is_success() => return Err(broken(error, Retry::Once).into()),
+            Err(_) => String::new(),
         };
-        value.context("failed to serialize LLM request")
+        if status.is_success() {
+            return completion::parse_completion(self.config.api, &text, sent)
+                .map_err(|error| Failure::Failed(error.into(), headers));
+        }
+        Err(self.rejection(status, headers, &text, sent))
+    }
+
+    async fn read_stream(
+        &self,
+        response: &mut reqwest::Response,
+        sent: Sent,
+        clock: &Clock,
+        emit: &mut impl FnMut(StreamEvent),
+    ) -> Result<Completion, LlmError> {
+        let mut decoder = SseDecoder::default();
+        let mut state = StreamState::new(self.config.api, sent);
+        let mut end = clock.end_after(self.answer_timeout);
+        while let Some(chunk) = clock
+            .until(end, response.chunk())
+            .await?
+            .map_err(|error| broken(error, Retry::Once))?
+        {
+            for event in decoder.push(&chunk)? {
+                end = clock.end_after(self.stream_timeout);
+                state.event(&event, emit)?;
+                if state.is_done() {
+                    return Ok(state.finish()?);
+                }
+            }
+        }
+        Err(LlmError::new(
+            LlmErrorKind::Transport,
+            "the response stream ended before the response did",
+        )
+        .retrying(Retry::Once))
+    }
+
+    /// Words an HTTP error so that the operator sees what to change.
+    fn rejection(&self, status: StatusCode, headers: HeaderMap, text: &str, sent: Sent) -> Failure {
+        let body: Value = serde_json::from_str(text).unwrap_or_else(|_| json!(text));
+        let error = LlmError::reported(Some(status.as_u16()), &body, sent);
+        let said = provider_message(&body);
+        // Anthropic names the model in a 404 without a code of its own, and a wrong
+        // route may answer with the same error type.
+        let unknown_model = error.code.as_deref() == Some("model_not_found")
+            || status == StatusCode::NOT_FOUND && said.contains(&self.config.model);
+        // OpenRouter also answers 404 when no provider takes the images or tools sent.
+        if status == StatusCode::NOT_FOUND && !unknown_model && error.kind == LlmErrorKind::Other {
+            return Failure::NoRoute(format!("HTTP {status}: {said}"));
+        }
+        let endpoint = self.config.api.label();
+        // Cut after it is scrubbed: half a key would no longer be recognised.
+        let said: String = scrub(&said, &self.config.api_key)
+            .chars()
+            .take(300)
+            .collect();
+        let message = if unknown_model {
+            format!(
+                "{:?} is not a model this {endpoint} endpoint offers (HTTP {status}: {said}); check BROWSER_USE_LLM_MODEL",
+                self.config.model
+            )
+        } else if let Some(hint) = status_hint(&self.config.base_url, status.as_u16()) {
+            format!("{hint} (HTTP {status}: {said})")
+        } else if error.kind == LlmErrorKind::Auth && status != StatusCode::FORBIDDEN {
+            format!("the {endpoint} endpoint rejected the API key (HTTP {status}: {said}); check BROWSER_USE_LLM_API_KEY")
+        } else {
+            format!("LLM request failed with HTTP {status}: {text}")
+        };
+        Failure::Failed(LlmError { message, ..error }, headers)
+    }
+
+    /// The error as callers get it. Providers quote the key they were sent.
+    fn report(&self, error: LlmError) -> anyhow::Error {
+        let message = scrub(&error.message, &self.config.api_key);
+        LlmError { message, ..error }.into()
     }
 
     /// Applies the protocol's authentication. Anthropic uses `x-api-key` plus a
@@ -323,34 +364,25 @@ impl LlmClient {
             _ => request.bearer_auth(&self.config.api_key),
         }
     }
+}
 
-    fn parse_body(&self, text: &str) -> Result<String> {
-        match self.config.api {
-            LlmApi::OpenAiResponses => parse_responses_body(text),
-            LlmApi::OpenAiChat => parse_chat_body(text),
-            LlmApi::AnthropicMessages => parse_messages_body(text),
-            #[cfg(feature = "bedrock")]
-            LlmApi::Bedrock => Err(anyhow!("bedrock responses are not parsed here")),
-        }
-    }
+/// A connection that failed, with its root cause and without the endpoint's URL.
+fn broken(error: reqwest::Error, retry: Retry) -> LlmError {
+    let retry = if error.is_builder() {
+        Retry::Never
+    } else {
+        retry
+    };
+    let cause = anyhow::Error::new(error.without_url());
+    LlmError::new(
+        LlmErrorKind::Transport,
+        format!("LLM request failed: {cause:#}"),
+    )
+    .retrying(retry)
+}
 
-    async fn backoff_sleep(attempt: usize, retry_after_secs: Option<u64>) {
-        let delay = match retry_after_secs {
-            Some(secs) => Duration::from_secs(secs.min(60)),
-            None => {
-                // 0.5s, 1s, 2s, 4s, 8s (capped) + small deterministic jitter.
-                let base = 500u64.saturating_mul(1u64 << (attempt.min(4) as u32));
-                let jitter = (attempt as u64 * 137) % 250;
-                Duration::from_millis((base + jitter).min(15_000))
-            }
-        };
-        tracing::debug!(
-            attempt,
-            ?delay,
-            "retrying LLM request after transient failure"
-        );
-        tokio::time::sleep(delay).await;
-    }
+fn path_of(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.path().to_owned())
 }
 
 /// Actionable guidance for a failing status, keyed off the endpoint host.

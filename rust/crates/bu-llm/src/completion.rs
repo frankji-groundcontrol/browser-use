@@ -1,11 +1,15 @@
+//! The provider-neutral request and reply, and what every wire format shares.
+
+use std::time::Instant;
+
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::anthropic::image_source;
 use crate::config::{LlmApi, LlmConfig};
-use crate::message::{ChatMessage, ContentPart, MessageContent};
-use crate::responses;
+use crate::error::{LlmError, LlmErrorKind, Sent};
+use crate::message::{ChatMessage, MessageContent};
+use crate::{anthropic, openai, responses};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Completion {
@@ -13,6 +17,10 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<TokenUsage>,
     pub finish_reason: Option<String>,
+    /// Provider data (reasoning, thinking signatures) that the next request has to
+    /// carry back unchanged. `ConversationMessage::from(completion)` keeps it.
+    #[serde(default)]
+    pub replay: Vec<Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolCall {
@@ -22,9 +30,14 @@ pub struct ToolCall {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TokenUsage {
+    /// All input, the cached part included.
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolDefinition {
@@ -32,22 +45,49 @@ pub struct ToolDefinition {
     pub description: String,
     pub parameters: Value,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    /// The model must call one of the tools. A model that refuses this fails with
+    /// [`LlmErrorKind::ToolChoiceRejected`].
+    Required,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ConversationMessage {
     Chat(ChatMessage),
     Assistant {
         text: String,
         tool_calls: Vec<ToolCall>,
+        /// [`Completion::replay`] of the reply this was; empty for one we wrote.
+        #[serde(default)]
+        replay: Vec<Value>,
     },
     Tool {
         call_id: String,
-        content: String,
+        /// Text, or text and images.
+        content: MessageContent,
     },
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct CompletionRequest {
     pub messages: Vec<ConversationMessage>,
     pub tools: Vec<ToolDefinition>,
+    #[serde(default)]
+    pub tool_choice: ToolChoice,
+    /// The call returns by this time, answered or not, and does not start a wait
+    /// that would reach it.
+    #[serde(skip)]
+    pub deadline: Option<Instant>,
+}
+impl From<Completion> for ConversationMessage {
+    fn from(completion: Completion) -> Self {
+        Self::Assistant {
+            text: completion.text,
+            tool_calls: completion.tool_calls,
+            replay: completion.replay,
+        }
+    }
 }
 impl From<Vec<ChatMessage>> for CompletionRequest {
     fn from(messages: Vec<ChatMessage>) -> Self {
@@ -56,7 +96,7 @@ impl From<Vec<ChatMessage>> for CompletionRequest {
                 .into_iter()
                 .map(ConversationMessage::Chat)
                 .collect(),
-            tools: vec![],
+            ..Default::default()
         }
     }
 }
@@ -94,341 +134,85 @@ pub(crate) fn validate(req: &CompletionRequest) -> Result<()> {
 pub(crate) fn build_request(config: &LlmConfig, request: CompletionRequest) -> Result<Value> {
     validate(&request)?;
     match config.api {
-        LlmApi::OpenAiChat => build_chat(config, request),
-        LlmApi::OpenAiResponses => build_responses(config, request),
-        LlmApi::AnthropicMessages => build_anthropic(config, request),
+        LlmApi::OpenAiChat => Ok(openai::build(config, request)),
+        LlmApi::OpenAiResponses => Ok(responses::build(config, request)),
+        LlmApi::AnthropicMessages => Ok(anthropic::build(config, request)),
         #[cfg(feature = "bedrock")]
-        LlmApi::Bedrock => Err(anyhow!("bedrock completions are not HTTP")),
+        LlmApi::Bedrock => Err(anyhow!(
+            "bedrock is not driven over HTTP; use BedrockChatClient"
+        )),
     }
 }
 
-fn chat_content(c: &ChatMessage) -> Value {
-    serde_json::to_value(c).unwrap_or_else(|_| json!(c.content.as_text()))
-}
-fn build_chat(config: &LlmConfig, req: CompletionRequest) -> Result<Value> {
-    let mut messages = Vec::new();
-    for m in req.messages {
-        match m {
-            ConversationMessage::Chat(c) => messages.push(chat_content(&c)),
-            ConversationMessage::Assistant { text, tool_calls } => {
-                let mut value = json!({"role":"assistant","content":text});
-                if !tool_calls.is_empty() {
-                    value["tool_calls"] = json!(tool_calls.iter().map(|c| json!({"id":c.id,"type":"function","function":{"name":c.name,"arguments":c.arguments.to_string()}})).collect::<Vec<_>>());
-                }
-                messages.push(value);
-            }
-            ConversationMessage::Tool { call_id, content } => {
-                messages.push(json!({"role":"tool","tool_call_id":call_id,"content":content}))
-            }
-        }
+pub(crate) fn parse_completion(api: LlmApi, body: &str, sent: Sent) -> Result<Completion> {
+    let value: Value = serde_json::from_str(body).context("failed to parse LLM response")?;
+    if let Some(error) = LlmError::inside_200(&value, sent) {
+        return Err(error.into());
     }
-    let mut out = json!({"model": config.model, "messages": messages, "max_completion_tokens": config.max_tokens});
-    if let Some(t) = config.temperature {
-        out["temperature"] = json!(t);
-    }
-    if !req.tools.is_empty() {
-        out["tools"] = json!(req.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>());
-    }
-    Ok(out)
-}
-fn response_input(m: ConversationMessage) -> Vec<Value> {
-    match m {
-        ConversationMessage::Chat(c) => vec![serde_json::to_value(
-            responses::ResponsesRequest::new("".into(), vec![c], None).input,
-        )
-        .unwrap_or_default()[0]
-            .clone()],
-        ConversationMessage::Assistant { text, tool_calls } => {
-            let mut out =
-                vec![json!({"role":"assistant","content":[{"type":"input_text","text":text}]})];
-            out.extend(tool_calls.into_iter().map(|c| json!({"type":"function_call","call_id":c.id,"name":c.name,"arguments":c.arguments.to_string()})));
-            out
-        }
-        ConversationMessage::Tool { call_id, content } => {
-            vec![json!({"type":"function_call_output","call_id":call_id,"output":content})]
-        }
-    }
-}
-fn build_responses(config: &LlmConfig, req: CompletionRequest) -> Result<Value> {
-    let input = req
-        .messages
-        .into_iter()
-        .flat_map(response_input)
-        .collect::<Vec<_>>();
-    let mut out =
-        json!({"model": config.model, "input": input, "max_output_tokens": config.max_tokens});
-    if let Some(t) = config.temperature {
-        out["temperature"] = json!(t);
-    }
-    if !req.tools.is_empty() {
-        out["tools"] = json!(req.tools.iter().map(|t| json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})).collect::<Vec<_>>());
-    }
-    Ok(out)
-}
-fn build_anthropic(config: &LlmConfig, req: CompletionRequest) -> Result<Value> {
-    let mut system = Vec::new();
-    let mut messages = Vec::new();
-    for m in req.messages {
-        match m {
-            ConversationMessage::Chat(c) if c.role == "system" => system.push(c.content.as_text()),
-            ConversationMessage::Chat(c) => messages.push(json!({"role": if c.role == "assistant" {"assistant"} else {"user"}, "content": anthropic_content(c.content)})),
-            ConversationMessage::Assistant { text, tool_calls } => {
-                let mut content = vec![json!({"type":"text","text":text})];
-                content.extend(tool_calls.into_iter().map(|c| json!({"type":"tool_use","id":c.id,"name":c.name,"input":c.arguments})));
-                messages.push(json!({"role":"assistant","content": content}));
-            }
-            ConversationMessage::Tool { call_id, content } => messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call_id,"content":content}]})),
-        }
-    }
-    let mut out = json!({"model":config.model,"max_tokens":config.max_tokens,"messages":messages});
-    if !system.is_empty() {
-        out["system"] = json!(system.join("\n\n"));
-    }
-    if let Some(t) = config.temperature {
-        out["temperature"] = json!(t);
-    }
-    if !req.tools.is_empty() {
-        out["tools"] = json!(req
-            .tools
-            .iter()
-            .map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters}))
-            .collect::<Vec<_>>());
-    }
-    Ok(out)
-}
-fn anthropic_content(c: MessageContent) -> Value {
-    match c {
-        MessageContent::Text(t) => json!(t),
-        MessageContent::Parts(p) => Value::Array(
-            p.into_iter()
-                .map(|x| match x {
-                    ContentPart::Text { text } => json!({"type":"text","text":text}),
-                    ContentPart::ImageUrl { image_url } => {
-                        json!({"type":"image","source":image_source(&image_url.url)})
-                    }
-                })
-                .collect(),
-        ),
-    }
+    parse_value(api, &value)
 }
 
-pub(crate) fn parse_completion(api: LlmApi, body: &str) -> Result<Completion> {
+/// Reads a reply that is known not to be a failure.
+pub(crate) fn parse_value(api: LlmApi, value: &Value) -> Result<Completion> {
     match api {
-        LlmApi::OpenAiChat => parse_chat(body),
-        LlmApi::OpenAiResponses => parse_resp(body),
-        LlmApi::AnthropicMessages => parse_anthropic(body),
+        LlmApi::OpenAiChat => openai::parse(value),
+        LlmApi::OpenAiResponses => responses::parse(value),
+        LlmApi::AnthropicMessages => anthropic::parse(value),
         #[cfg(feature = "bedrock")]
         LlmApi::Bedrock => Err(anyhow!("bedrock completion parser unavailable")),
     }
 }
-fn parse_chat(body: &str) -> Result<Completion> {
-    let v: Value = serde_json::from_str(body).context("failed to parse chat response")?;
-    let ch = v["choices"]
-        .as_array()
-        .and_then(|a| a.first())
-        .ok_or_else(|| anyhow!("LLM chat response contained no choices"))?;
-    let text = ch["message"]["content"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if ch["finish_reason"] == "length" {
-        return Err(anyhow!("LLM response was truncated at the output limit"));
+
+/// A tool call as the model made it. `arguments` is an object, or its JSON text.
+pub(crate) fn tool_call(id: &str, name: &str, arguments: &Value) -> Result<ToolCall, LlmError> {
+    let unusable = |why: String| LlmError::new(LlmErrorKind::InvalidReply, why);
+    if id.is_empty() || name.is_empty() {
+        return Err(unusable(
+            "the reply has a tool call without an id or name".into(),
+        ));
     }
-    let mut calls = Vec::new();
-    if let Some(arr) = ch["message"]["tool_calls"].as_array() {
-        for c in arr {
-            let a = c["function"]["arguments"]
-                .as_str()
-                .ok_or_else(|| anyhow!("tool call arguments are not a string"))?;
-            let arguments: Value =
-                serde_json::from_str(a).context("invalid tool call arguments")?;
-            if !arguments.is_object() {
-                return Err(anyhow!("tool call arguments must be an object"));
-            }
-            let id = c["id"].as_str().unwrap_or_default();
-            let name = c["function"]["name"].as_str().unwrap_or_default();
-            if id.is_empty() || name.is_empty() {
-                return Err(anyhow!("tool call missing id or name"));
-            }
-            calls.push(ToolCall {
-                id: id.into(),
-                name: name.into(),
-                arguments,
-            });
-        }
+    let arguments = match arguments.as_str() {
+        // A tool without parameters may be called with no text at all.
+        Some(text) if text.trim().is_empty() => Value::Object(Default::default()),
+        Some(text) => serde_json::from_str(text).map_err(|error| {
+            unusable(format!(
+                "the arguments of tool call {name} are not JSON: {error}"
+            ))
+        })?,
+        None => arguments.clone(),
+    };
+    if !arguments.is_object() {
+        return Err(unusable(format!(
+            "the arguments of tool call {name} are not a JSON object"
+        )));
     }
-    Ok(Completion {
-        text,
-        tool_calls: calls,
-        usage: usage(&v["usage"], "prompt_tokens", "completion_tokens"),
-        finish_reason: ch["finish_reason"].as_str().map(String::from),
+    Ok(ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
     })
 }
-fn parse_resp(body: &str) -> Result<Completion> {
-    let v: Value = serde_json::from_str(body).context("failed to parse responses body")?;
-    if v.get("error").is_some_and(|error| !error.is_null())
-        || matches!(
-            v["status"].as_str(),
-            Some("incomplete" | "failed" | "cancelled")
-        )
-    {
-        return Err(anyhow!("LLM response did not complete"));
-    }
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    for i in v["output"].as_array().into_iter().flatten() {
-        match i["type"].as_str() {
-            Some("message") => {
-                for c in i["content"].as_array().into_iter().flatten() {
-                    if c["type"] == "output_text" {
-                        text.push_str(c["text"].as_str().unwrap_or_default())
-                    }
-                }
-            }
-            Some("function_call") => {
-                let a = i["arguments"]
-                    .as_str()
-                    .ok_or_else(|| anyhow!("function call arguments are not a string"))?;
-                let arguments: Value =
-                    serde_json::from_str(a).context("invalid function call arguments")?;
-                if !arguments.is_object() {
-                    return Err(anyhow!("tool call arguments must be an object"));
-                }
-                let id = i["call_id"]
-                    .as_str()
-                    .or_else(|| i["id"].as_str())
-                    .unwrap_or_default();
-                let name = i["name"].as_str().unwrap_or_default();
-                if id.is_empty() || name.is_empty() {
-                    return Err(anyhow!("tool call missing id or name"));
-                }
-                calls.push(ToolCall {
-                    id: id.into(),
-                    name: name.into(),
-                    arguments,
-                });
-            }
-            _ => {}
-        }
-    }
-    Ok(Completion {
-        text,
-        tool_calls: calls,
-        usage: usage(&v["usage"], "input_tokens", "output_tokens"),
-        finish_reason: v["status"].as_str().map(String::from),
-    })
-}
-fn parse_anthropic(body: &str) -> Result<Completion> {
-    let v: Value = serde_json::from_str(body).context("failed to parse Anthropic response")?;
-    if v["stop_reason"] == "max_tokens" {
-        return Err(anyhow!("Anthropic response was truncated at max_tokens"));
-    }
-    let mut text = String::new();
-    let mut calls = Vec::new();
-    for b in v["content"].as_array().into_iter().flatten() {
-        match b["type"].as_str() {
-            Some("text") => text.push_str(b["text"].as_str().unwrap_or_default()),
-            Some("tool_use") => {
-                let a = b["input"].clone();
-                if !a.is_object() {
-                    return Err(anyhow!("tool call arguments must be an object"));
-                }
-                let id = b["id"].as_str().unwrap_or_default();
-                let name = b["name"].as_str().unwrap_or_default();
-                if id.is_empty() || name.is_empty() {
-                    return Err(anyhow!("tool call missing id or name"));
-                }
-                calls.push(ToolCall {
-                    id: id.into(),
-                    name: name.into(),
-                    arguments: a,
-                });
-            }
-            _ => {}
-        }
-    }
-    Ok(Completion {
-        text,
-        tool_calls: calls,
-        usage: usage(&v["usage"], "input_tokens", "output_tokens"),
-        finish_reason: v["stop_reason"].as_str().map(String::from),
-    })
-}
-fn usage(v: &Value, inp: &str, out: &str) -> Option<TokenUsage> {
-    let i = v[inp].as_u64()?;
-    let o = v[out].as_u64()?;
+
+/// Token usage in OpenAI's form, where the input count includes the cached part.
+pub(crate) fn openai_usage(usage: &Value, input: &str, output: &str) -> Option<TokenUsage> {
+    let details = &usage[format!("{input}_details")];
+    let input_tokens = usage[input].as_u64()?;
+    let output_tokens = usage[output].as_u64()?;
     Some(TokenUsage {
-        input_tokens: i,
-        output_tokens: o,
-        total_tokens: v["total_tokens"].as_u64().unwrap_or(i + o),
+        input_tokens,
+        output_tokens,
+        total_tokens: usage["total_tokens"]
+            .as_u64()
+            .unwrap_or(input_tokens.saturating_add(output_tokens)),
+        cache_read_tokens: details["cached_tokens"].as_u64().unwrap_or(0),
+        cache_write_tokens: details["cache_write_tokens"].as_u64().unwrap_or(0),
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn typed_responses_reject_incomplete_results_and_include_output_budget() {
-        assert!(parse_resp(r#"{"status":"incomplete","output":[]}"#).is_err());
-        for (api, key) in [
-            (LlmApi::OpenAiChat, "max_completion_tokens"),
-            (LlmApi::OpenAiResponses, "max_output_tokens"),
-        ] {
-            let body =
-                build_request(&cfg(api), vec![crate::message("user", "hello")].into()).unwrap();
-            assert_eq!(body[key], 100);
-        }
-    }
-
-    fn cfg(api: LlmApi) -> LlmConfig {
-        LlmConfig {
-            api_key: "k".into(),
-            base_url: "https://example/v1".into(),
-            model: "m".into(),
-            api,
-            temperature: None,
-            max_tokens: 100,
-        }
-    }
-    #[test]
-    fn chat_tools_use_native_shape() {
-        let req = CompletionRequest {
-            messages: vec![ConversationMessage::Chat(ChatMessage {
-                role: "user".into(),
-                content: MessageContent::Text("hi".into()),
-            })],
-            tools: vec![ToolDefinition {
-                name: "lookup".into(),
-                description: "find".into(),
-                parameters: json!({"type":"object"}),
-            }],
-        };
-        let body = build_request(&cfg(LlmApi::OpenAiChat), req).unwrap();
-        assert_eq!(body["tools"][0]["function"]["name"], "lookup");
-    }
-    #[test]
-    fn parses_chat_tool_call_and_usage() {
-        let body = r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","function":{"name":"lookup","arguments":"{\"q\":\"x\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2,"completion_tokens":3}}"#;
-        let c = parse_completion(LlmApi::OpenAiChat, body).unwrap();
-        assert_eq!(c.tool_calls[0].arguments["q"], "x");
-        assert_eq!(c.usage.unwrap().total_tokens, 5);
-    }
-
-    #[test]
-    fn anthropic_preserves_remote_image_sources() {
-        let req = CompletionRequest {
-            messages: vec![ConversationMessage::Chat(ChatMessage {
-                role: "user".into(),
-                content: MessageContent::Parts(vec![ContentPart::ImageUrl {
-                    image_url: crate::message::ImageUrl {
-                        url: "https://cdn.example/image.png".into(),
-                    },
-                }]),
-            })],
-            tools: vec![],
-        };
-        let body = build_request(&cfg(LlmApi::AnthropicMessages), req).unwrap();
-        assert_eq!(body["messages"][0]["content"][0]["type"], "image");
-        assert_eq!(body["messages"][0]["content"][0]["source"]["type"], "url");
+/// Marks a content block or tool as the end of a cached prefix. Claude caches
+/// nothing unless asked, so without it every turn re-bills the whole prompt.
+pub(crate) fn mark_cached(block: Option<&mut Value>) {
+    if let Some(block) = block {
+        block["cache_control"] = serde_json::json!({"type": "ephemeral"});
     }
 }

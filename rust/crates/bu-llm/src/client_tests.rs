@@ -21,53 +21,9 @@ fn other_hosts_keep_the_plain_error() {
 
 mod http_tests {
     use crate::message::{message, message_with_image};
+    use crate::test_server::{drain_request, json_ok, reply, serve, sse, Reply};
     use crate::{LlmApi, LlmClient, LlmConfig, ANTHROPIC_VERSION};
-    use std::{
-        io::{Read, Write},
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-        thread,
-    };
-
-    struct Reply {
-        status: &'static str,
-        content_type: &'static str,
-        body: &'static str,
-    }
-
-    fn json_ok(body: &'static str) -> Reply {
-        Reply {
-            status: "200 OK",
-            content_type: "application/json",
-            body,
-        }
-    }
-
-    /// Serves `replies` in order, returning the base URL and the request lines
-    /// (request-line + headers + body) each attempt actually sent.
-    fn serve(replies: Vec<Reply>) -> (String, mpsc::Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for reply in replies {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
-                let raw = drain_request(&mut stream);
-                let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    reply.status,
-                    reply.content_type,
-                    reply.body.len(),
-                    reply.body
-                );
-            }
-        });
-        (base_url, rx)
-    }
+    use std::{io::Write, net::TcpListener, thread};
 
     fn client(base_url: String, api: LlmApi) -> LlmClient {
         LlmClient::new(LlmConfig {
@@ -76,7 +32,8 @@ mod http_tests {
             model: "m".to_owned(),
             api,
             temperature: None,
-            max_tokens: 77,
+            max_tokens: Some(77),
+            reasoning_effort: None,
         })
         .unwrap()
     }
@@ -110,11 +67,7 @@ mod http_tests {
     #[tokio::test]
     async fn a_404_at_the_exact_url_falls_back_to_the_v1_root() {
         let (base_url, requests) = serve(vec![
-            Reply {
-                status: "404 Not Found",
-                content_type: "application/json",
-                body: r#"{"error":"no route"}"#,
-            },
+            reply("404 Not Found", r#"{"error":"no route"}"#),
             json_ok(r#"{"choices":[{"message":{"content":"recovered"}}]}"#),
         ]);
         let out = client(base_url, LlmApi::OpenAiChat)
@@ -133,9 +86,8 @@ mod http_tests {
     async fn an_html_landing_page_also_triggers_the_fallback() {
         let (base_url, requests) = serve(vec![
             Reply {
-                status: "200 OK",
                 content_type: "text/html; charset=utf-8",
-                body: "<html><body>gateway</body></html>",
+                ..json_ok("<html><body>gateway</body></html>")
             },
             json_ok(r#"{"choices":[{"message":{"content":"recovered"}}]}"#),
         ]);
@@ -153,16 +105,8 @@ mod http_tests {
     #[tokio::test]
     async fn neither_root_working_names_both_urls_tried() {
         let (base_url, _requests) = serve(vec![
-            Reply {
-                status: "404 Not Found",
-                content_type: "application/json",
-                body: "{}",
-            },
-            Reply {
-                status: "404 Not Found",
-                content_type: "application/json",
-                body: "{}",
-            },
+            reply("404 Not Found", "{}"),
+            reply("404 Not Found", "{}"),
         ]);
         let error = client(base_url, LlmApi::AnthropicMessages)
             .chat(vec![message("user", "hi")])
@@ -186,11 +130,7 @@ mod http_tests {
     #[tokio::test]
     async fn retries_on_429_then_succeeds() {
         let (base_url, _requests) = serve(vec![
-            Reply {
-                status: "429 Too Many Requests",
-                content_type: "application/json",
-                body: r#"{"error":"slow down"}"#,
-            },
+            reply("429 Too Many Requests", r#"{"error":"slow down"}"#),
             json_ok(r#"{"choices":[{"message":{"content":"recovered"}}]}"#),
         ]);
         let out = client(base_url, LlmApi::OpenAiChat)
@@ -359,7 +299,7 @@ mod http_tests {
              r#"{"content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"c","name":"lookup","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":2,"output_tokens":3}}"#,
              "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"lookup\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":3}}\n\ndata: {\"type\":\"message_stop\"}\n\n"),
         ] {
-            let (base, requests) = serve(vec![json_ok(complete), Reply { status: "503 Unavailable", content_type: "application/json", body: "{}" }, Reply { status: "200 OK", content_type: "text/event-stream", body: stream }]);
+            let (base, requests) = serve(vec![json_ok(complete), reply("503 Unavailable", "{}"), sse(stream)]);
             let client = client(base, api);
             let mut request: CompletionRequest = vec![message("user", "look")].into();
             request.tools.push(ToolDefinition { name: "lookup".into(), description: "Look up".into(), parameters: json!({"type":"object"}) });
@@ -392,11 +332,7 @@ mod http_tests {
                 thread::sleep(Duration::from_millis(300));
             });
             let mut client = client(base, LlmApi::OpenAiChat);
-            client.http = reqwest::Client::builder()
-                .timeout(Duration::from_millis(50))
-                .no_proxy()
-                .build()
-                .unwrap();
+            client.set_timeouts(Duration::from_millis(50), Duration::from_millis(50));
             let request = vec![message("user", "hi")].into();
             let start = Instant::now();
             let result = if streaming {
@@ -407,35 +343,5 @@ mod http_tests {
             assert!(result.is_err());
             assert!(start.elapsed() < Duration::from_millis(250));
         }
-    }
-
-    fn drain_request(stream: &mut TcpStream) -> Vec<u8> {
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 1024];
-        loop {
-            let Ok(read) = stream.read(&mut chunk) else {
-                break;
-            };
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&buffer[..end]);
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                if buffer.len() >= end + 4 + content_length {
-                    break;
-                }
-            }
-        }
-        buffer
     }
 }

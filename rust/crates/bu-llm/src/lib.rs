@@ -13,9 +13,12 @@ mod anthropic;
 mod client;
 mod completion;
 mod config;
+mod error;
 mod message;
 mod openai;
 mod responses;
+mod retry;
+mod scrub;
 mod stream;
 
 #[cfg(feature = "bedrock")]
@@ -24,16 +27,23 @@ mod bedrock;
 pub use anthropic::ANTHROPIC_VERSION;
 pub use client::LlmClient;
 pub use completion::{
-    Completion, CompletionRequest, ConversationMessage, TokenUsage, ToolCall, ToolDefinition,
+    Completion, CompletionRequest, ConversationMessage, TokenUsage, ToolCall, ToolChoice,
+    ToolDefinition,
 };
-pub use config::{LlmApi, LlmConfig, DEFAULT_MAX_TOKENS, DEFAULT_TEMPERATURE};
+pub use config::{LlmApi, LlmConfig, DEFAULT_MAX_TOKENS};
+pub use error::{LlmError, LlmErrorKind};
 pub use message::{
     message, message_with_image, ChatMessage, ContentPart, ImageUrl, MessageContent,
 };
 pub use stream::StreamEvent;
 #[cfg(test)]
-#[path = "stream_tests.rs"]
+mod request_tests;
+#[cfg(test)]
+mod retry_tests;
+#[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod test_server;
 
 #[cfg(feature = "bedrock")]
 pub use bedrock::{BedrockChatClient, BedrockChatConfig};
@@ -53,6 +63,9 @@ impl LlmProvider {
     pub async fn from_config(config: LlmConfig) -> anyhow::Result<Self> {
         #[cfg(feature = "bedrock")]
         if config.api == LlmApi::Bedrock {
+            if config.reasoning_effort.is_some() {
+                anyhow::bail!("BROWSER_USE_LLM_REASONING_EFFORT is not supported with bedrock");
+            }
             let client = BedrockChatClient::from_env_with_model_override(Some(config.model))
                 .await?
                 .with_inference(config.max_tokens, config.temperature)?;
@@ -70,7 +83,8 @@ impl LlmProvider {
         }
     }
 
-    /// Sends a typed request and preserves tool calls and token usage.
+    /// Sends a typed request and preserves tool calls and token usage. A failure
+    /// downcasts to [`LlmError`].
     pub async fn complete(&self, request: CompletionRequest) -> anyhow::Result<Completion> {
         match self {
             Self::Http(client) => client.complete(request).await,

@@ -126,11 +126,10 @@ fn layered<'a>(
     }
 }
 
-/// Default sampling temperature (Python's `ChatOpenAI` default for the agent).
-pub const DEFAULT_TEMPERATURE: f32 = 0.7;
-/// Default output cap. Anthropic Messages requires one; the OpenAI formats do
-/// not send it.
-pub const DEFAULT_MAX_TOKENS: u32 = 4096;
+/// Output cap for Anthropic Messages, which requires one. The other formats send
+/// none unless configured: reasoning counts against it, and compatible servers
+/// may refuse a value they do not know.
+pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
 
 /// Which wire protocol to speak. This is the only backend selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -208,10 +207,14 @@ pub struct LlmConfig {
     pub model: String,
     /// Wire protocol.
     pub api: LlmApi,
-    /// Optional sampling temperature.
+    /// Sampling temperature, sent only when set: current Claude and OpenAI
+    /// reasoning models reject it.
     pub temperature: Option<f32>,
-    /// Output cap. Required by Anthropic Messages; unused by the OpenAI formats.
-    pub max_tokens: u32,
+    /// Output cap; see [`DEFAULT_MAX_TOKENS`].
+    pub max_tokens: Option<u32>,
+    /// Reasoning effort (`low`, `medium`, `high`, ...), passed on as given. Not
+    /// every model takes one, so none is sent unless set.
+    pub reasoning_effort: Option<String>,
 }
 
 impl LlmConfig {
@@ -254,6 +257,12 @@ impl LlmConfig {
         let needs_http_credentials = api.is_http();
 
         let api_key = match read("BROWSER_USE_LLM_API_KEY") {
+            // The HTTP client would refuse the header without saying why.
+            Some(key) if key.chars().any(|c| !c.is_ascii_graphic()) => {
+                return Err(anyhow!(
+                    "BROWSER_USE_LLM_API_KEY has a space, line break, control or non-ASCII character in it (not shown); copy the key again and set it without them"
+                ))
+            }
             Some(key) => key,
             None if needs_http_credentials => {
                 return Err(anyhow!("no LLM credentials: set BROWSER_USE_LLM_API_KEY"))
@@ -277,21 +286,21 @@ impl LlmConfig {
             .or_else(|| read("BROWSER_USE_LLM_MODEL"))
             .ok_or_else(|| anyhow!("no LLM model: set BROWSER_USE_LLM_MODEL"))?;
 
-        let temperature = match read("BROWSER_USE_LLM_TEMPERATURE") {
-            Some(value) => Some(
+        let temperature = read("BROWSER_USE_LLM_TEMPERATURE")
+            .map(|value| {
                 value
                     .parse::<f32>()
-                    .with_context(|| format!("invalid BROWSER_USE_LLM_TEMPERATURE={value:?}"))?,
-            ),
-            None => Some(DEFAULT_TEMPERATURE),
-        };
+                    .with_context(|| format!("invalid BROWSER_USE_LLM_TEMPERATURE={value:?}"))
+            })
+            .transpose()?;
 
-        let max_tokens = match read("BROWSER_USE_LLM_MAX_TOKENS") {
-            Some(value) => value
-                .parse::<u32>()
-                .with_context(|| format!("invalid BROWSER_USE_LLM_MAX_TOKENS={value:?}"))?,
-            None => DEFAULT_MAX_TOKENS,
-        };
+        let max_tokens = read("BROWSER_USE_LLM_MAX_TOKENS")
+            .map(|value| {
+                value
+                    .parse::<u32>()
+                    .with_context(|| format!("invalid BROWSER_USE_LLM_MAX_TOKENS={value:?}"))
+            })
+            .transpose()?;
 
         Ok(Self {
             api_key,
@@ -300,6 +309,7 @@ impl LlmConfig {
             api,
             temperature,
             max_tokens,
+            reasoning_effort: read("BROWSER_USE_LLM_REASONING_EFFORT"),
         })
     }
 
@@ -523,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_apply_for_temperature_and_max_tokens() {
+    fn optional_settings_stay_unset_and_the_default_protocol_is_responses() {
         let config = LlmConfig::resolve(
             env_of(&[
                 ("BROWSER_USE_LLM_API_KEY", "k"),
@@ -533,9 +543,46 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(config.temperature, Some(DEFAULT_TEMPERATURE));
-        assert_eq!(config.max_tokens, DEFAULT_MAX_TOKENS);
+        assert_eq!(config.temperature, None);
+        assert_eq!(config.max_tokens, None);
+        assert_eq!(config.reasoning_effort, None);
         assert_eq!(config.api, LlmApi::OpenAiResponses, "default protocol");
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_a_header_is_refused_without_showing_it() {
+        let resolve = |key: &str| {
+            let key = key.to_owned();
+            LlmConfig::resolve(
+                move |name| {
+                    Some(if name == "BROWSER_USE_LLM_API_KEY" {
+                        key.clone()
+                    } else {
+                        "m".to_owned()
+                    })
+                    .filter(|_| {
+                        matches!(
+                            name,
+                            "BROWSER_USE_LLM_API_KEY"
+                                | "BROWSER_USE_LLM_BASE_URL"
+                                | "BROWSER_USE_LLM_MODEL"
+                        )
+                    })
+                },
+                None,
+            )
+        };
+        for key in [
+            "sk-abc\nSECRETPART",
+            "sk-abc SECRETPART",
+            "sk-abc\u{7}SECRETPART",
+            "sk-abcéSECRETPART",
+        ] {
+            let error = resolve(key).unwrap_err().to_string();
+            assert!(error.contains("BROWSER_USE_LLM_API_KEY"), "{error}");
+            assert!(!error.contains("SECRETPART"), "{error}");
+        }
+        assert_eq!(resolve(" sk-k\n").unwrap().api_key, "sk-k");
     }
 
     #[test]

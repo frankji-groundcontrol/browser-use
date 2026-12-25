@@ -50,6 +50,18 @@ fn sniff_image_mime(image: &[u8]) -> &'static str {
     }
 }
 
+impl From<String> for MessageContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
 impl MessageContent {
     /// Returns the concatenated text of the message, ignoring images.
     pub fn as_text(&self) -> String {

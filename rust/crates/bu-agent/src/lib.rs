@@ -73,7 +73,7 @@ pub async fn run_task(
         let snapshot = match actor.get_state(use_vision).await {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
-                report.errors.push(format!("get_state failed: {error}"));
+                report.errors.push(format!("get_state failed: {error:#}"));
                 consecutive_failures += 1;
                 if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
                     report.errors.push(format!(
@@ -138,7 +138,7 @@ pub async fn run_task(
         {
             Ok(response) => response,
             Err(error) => {
-                report.errors.push(format!("llm chat failed: {error}"));
+                report.errors.push(format!("llm chat failed: {error:#}"));
                 break;
             }
         };
@@ -318,21 +318,21 @@ async fn execute_action(action: AgentAction, actor: &ActorHandle, llm: &LlmProvi
                 rerender: true,
                 observation: loading_status,
             },
-            Err(error) => Step::Error(format!("navigate failed: {error}")),
+            Err(error) => Step::Error(format!("navigate failed: {error:#}")),
         },
         AgentAction::Click { index } => match actor.click(index, false).await {
             Ok(_) => Step::Continue {
                 rerender: true,
                 observation: None,
             },
-            Err(error) => Step::Error(format!("click failed: {error}")),
+            Err(error) => Step::Error(format!("click failed: {error:#}")),
         },
         AgentAction::Type { index, text } => match actor.type_text(index, text).await {
             Ok(()) => Step::Continue {
                 rerender: false,
                 observation: None,
             },
-            Err(error) => Step::Error(format!("type failed: {error}")),
+            Err(error) => Step::Error(format!("type failed: {error:#}")),
         },
         AgentAction::Scroll { direction } => {
             match actor.scroll(direction.as_str().to_owned()).await {
@@ -340,7 +340,7 @@ async fn execute_action(action: AgentAction, actor: &ActorHandle, llm: &LlmProvi
                     rerender: false,
                     observation: None,
                 },
-                Err(error) => Step::Error(format!("scroll failed: {error}")),
+                Err(error) => Step::Error(format!("scroll failed: {error:#}")),
             }
         }
         AgentAction::Extract { query } => match extract_with_llm(actor, llm, &query).await {
@@ -348,7 +348,7 @@ async fn execute_action(action: AgentAction, actor: &ActorHandle, llm: &LlmProvi
                 rerender: false,
                 observation: Some(format!("extract({query}): {result}")),
             },
-            Err(error) => Step::Error(format!("extract failed: {error}")),
+            Err(error) => Step::Error(format!("extract failed: {error:#}")),
         },
         AgentAction::Done { success, result } => Step::Done { success, result },
     }
@@ -400,7 +400,8 @@ mod tests {
             temperature: None,
             // ScriptedLlmServer serves the Responses-API shape.
             api: LlmApi::OpenAiResponses,
-            max_tokens: 4096,
+            max_tokens: None,
+            reasoning_effort: None,
         })?;
         let provider = LlmProvider::Http(llm);
         let actor = ActorHandle::spawn();
@@ -455,7 +456,8 @@ mod tests {
             model: "mock-model".to_owned(),
             temperature: None,
             api: LlmApi::OpenAiResponses,
-            max_tokens: 4096,
+            max_tokens: None,
+            reasoning_effort: None,
         })?);
         let actor = ActorHandle::spawn();
         actor.navigate(
@@ -520,7 +522,8 @@ mod tests {
             temperature: None,
             // ScriptedLlmServer serves the Responses-API shape.
             api: LlmApi::OpenAiResponses,
-            max_tokens: 4096,
+            max_tokens: None,
+            reasoning_effort: None,
         })?);
         let actor = ActorHandle::spawn();
         actor
@@ -570,7 +573,8 @@ mod tests {
             temperature: None,
             // ScriptedLlmServer serves the Responses-API shape.
             api: LlmApi::OpenAiResponses,
-            max_tokens: 4096,
+            max_tokens: None,
+            reasoning_effort: None,
         })?);
 
         let actor = ActorHandle::spawn();

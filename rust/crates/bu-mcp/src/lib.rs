@@ -3,12 +3,13 @@
 use std::{
     future::{self, Future},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use bu_actor::{ActorHandle, ClickOutcome, ScreenshotFormat};
 use bu_dom::extract_clean_markdown;
-use bu_llm::{message, LlmClient};
+use bu_llm::{message, CompletionRequest};
 use rmcp::{
     model::{
         CallToolRequestParams, CallToolResult, ContentBlock, ErrorCode, Implementation,
@@ -484,6 +485,7 @@ impl BrowserUseMcpServer {
         &self,
         arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, ErrorData> {
+        let deadline = Instant::now() + EXTRACT_ANSWERS_WITHIN;
         let query = required_str(arguments.as_ref(), "query", "browser_extract_content")?;
         let extract_links = optional_bool(arguments.as_ref(), "extract_links").unwrap_or(false);
 
@@ -508,18 +510,20 @@ impl BrowserUseMcpServer {
         // Missing/invalid LLM credentials are likewise a tool error: a protocol
         // error hides the actionable message ("no LLM credentials: set …") from
         // the caller, who then can only see that the tool failed.
-        let client = match LlmClient::from_env() {
-            Ok(client) => client,
+        let llm = match build_agent_llm(None).await {
+            Ok(llm) => llm,
             Err(error) => return Ok(browser_tool_error("browser_extract_content failed", error)),
         };
-        let answer = match client
-            .chat(vec![
+        let request = CompletionRequest {
+            deadline: Some(deadline),
+            ..vec![
                 message("system", system_prompt),
                 message("user", user_prompt),
-            ])
-            .await
-        {
-            Ok(answer) => answer,
+            ]
+            .into()
+        };
+        let answer = match llm.complete(request).await {
+            Ok(completion) => completion.text,
             Err(error) => return Ok(browser_tool_error("browser_extract_content failed", error)),
         };
 
@@ -829,7 +833,8 @@ impl ServerHandler for BrowserUseMcpServer {
 }
 
 fn browser_tool_error(message: &'static str, error: anyhow::Error) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(format!("{message}: {error}"))])
+    // The alternate form names the causes under the outermost context.
+    CallToolResult::error(vec![ContentBlock::text(format!("{message}: {error:#}"))])
 }
 
 fn json_error(message: &'static str) -> impl FnOnce(serde_json::Error) -> ErrorData {
@@ -876,6 +881,9 @@ fn optional_str<'a>(arguments: Option<&'a Map<String, Value>>, key: &str) -> Opt
 
 /// Character budget for the markdown fed to a single extraction request.
 const EXTRACT_MARKDOWN_CHAR_LIMIT: usize = 30_000;
+/// Several MCP clients cancel a call at 60 s and show no reason, so an extraction
+/// that would take longer reports its own.
+const EXTRACT_ANSWERS_WITHIN: Duration = Duration::from_secs(49);
 
 /// Truncates markdown to `limit` characters on a char boundary, noting the cut.
 fn cap_markdown(markdown: &str, limit: usize) -> String {

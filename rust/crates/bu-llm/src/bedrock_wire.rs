@@ -4,18 +4,30 @@ use aws_sdk_bedrockruntime::types::*;
 use aws_smithy_types::{Document, Number};
 use serde_json::Value;
 
-use crate::{Completion, CompletionRequest, ConversationMessage, TokenUsage, ToolCall};
+use crate::{
+    message::MessageContent, Completion, CompletionRequest, ConversationMessage, LlmError,
+    TokenUsage, ToolCall, ToolChoice as Choice,
+};
 
+/// With `claude`, a request with tools marks its tools, system prompt and
+/// conversation for caching, which Claude does only when asked.
 pub(super) fn request(
     req: CompletionRequest,
+    claude: bool,
 ) -> Result<(
     Vec<SystemContentBlock>,
     Vec<Message>,
     Option<ToolConfiguration>,
 )> {
     crate::completion::validate(&req)?;
+    let cache = |marked: bool| {
+        let point = CachePointBlock::builder().r#type(CachePointType::Default);
+        marked.then(|| point.build()).transpose()
+    };
+    let cached = claude && !req.tools.is_empty();
     let mut system = Vec::new();
-    let mut messages = Vec::new();
+    // Converse wants roles to alternate, so parallel results share one message.
+    let mut messages: Vec<(ConversationRole, Vec<ContentBlock>)> = Vec::new();
     for message in req.messages {
         let (role, blocks) = match message {
             ConversationMessage::Chat(chat) if chat.role == "system" => {
@@ -30,7 +42,9 @@ pub(super) fn request(
                 };
                 (role, super::content_blocks(&chat.content)?)
             }
-            ConversationMessage::Assistant { text, tool_calls } => {
+            ConversationMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut blocks = Vec::new();
                 if !text.is_empty() {
                     blocks.push(ContentBlock::Text(text));
@@ -55,22 +69,33 @@ pub(super) fn request(
                     vec![ContentBlock::ToolResult(
                         ToolResultBlock::builder()
                             .tool_use_id(call_id)
-                            .content(ToolResultContentBlock::Text(content))
+                            .set_content(Some(result_blocks(&content)?))
                             .build()?,
                     )],
                 )
             }
         };
         if blocks.is_empty() {
-            return Err(anyhow!("Bedrock message has no content"));
+            // A reply that said nothing; Converse refuses it as a turn.
+            continue;
         }
-        messages.push(
-            Message::builder()
-                .role(role)
-                .set_content(Some(blocks))
-                .build()?,
-        );
+        match messages.last_mut() {
+            Some((last, earlier)) if *last == role => earlier.extend(blocks),
+            _ => messages.push((role, blocks)),
+        }
     }
+    if let Some((ConversationRole::User, blocks)) = messages.last_mut() {
+        blocks.extend(cache(cached)?.map(ContentBlock::CachePoint));
+    }
+    let messages = messages
+        .into_iter()
+        .map(|(role, blocks)| {
+            let message = Message::builder().role(role).set_content(Some(blocks));
+            Ok(message.build()?)
+        })
+        .collect::<Result<_>>()?;
+    let system_mark = cache(cached && !system.is_empty())?;
+    system.extend(system_mark.map(SystemContentBlock::CachePoint));
     let tools = if req.tools.is_empty() {
         None
     } else {
@@ -84,9 +109,27 @@ pub(super) fn request(
                     .build()?,
             ));
         }
+        if let Some(point) = cache(cached)? {
+            builder = builder.tools(Tool::CachePoint(point));
+        }
+        if req.tool_choice == Choice::Required {
+            builder = builder.tool_choice(ToolChoice::Any(AnyToolChoice::builder().build()));
+        }
         Some(builder.build()?)
     };
     Ok((system, messages, tools))
+}
+
+fn result_blocks(content: &MessageContent) -> Result<Vec<ToolResultContentBlock>> {
+    let blocks = super::content_blocks(content)?;
+    Ok(blocks
+        .into_iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(ToolResultContentBlock::Text(text)),
+            ContentBlock::Image(image) => Some(ToolResultContentBlock::Image(image)),
+            _ => None,
+        })
+        .collect())
 }
 
 pub(super) fn completion(
@@ -127,6 +170,9 @@ pub(super) fn completion(
 pub(super) fn check_stop(stop: &StopReason) -> Result<()> {
     match stop.as_str() {
         "end_turn" | "tool_use" | "stop_sequence" => Ok(()),
+        reason @ ("max_tokens" | "model_context_window_exceeded") => {
+            Err(LlmError::incomplete(reason).into())
+        }
         _ => Err(anyhow!(
             "Bedrock response did not complete: {}",
             stop.as_str()
@@ -134,12 +180,20 @@ pub(super) fn check_stop(stop: &StopReason) -> Result<()> {
     }
 }
 
+/// Bedrock counts cached input apart from the input tokens.
 pub(super) fn token_usage(usage: &aws_sdk_bedrockruntime::types::TokenUsage) -> Result<TokenUsage> {
+    let cached =
+        |tokens: Option<i32>| u64::try_from(tokens.unwrap_or(0)).context("negative cache usage");
+    let cache_read_tokens = cached(usage.cache_read_input_tokens())?;
+    let cache_write_tokens = cached(usage.cache_write_input_tokens())?;
+    let input: u64 = usage
+        .input_tokens()
+        .try_into()
+        .context("negative input usage")?;
     Ok(TokenUsage {
-        input_tokens: usage
-            .input_tokens()
-            .try_into()
-            .context("negative input usage")?,
+        input_tokens: input + cache_read_tokens + cache_write_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
         output_tokens: usage
             .output_tokens()
             .try_into()

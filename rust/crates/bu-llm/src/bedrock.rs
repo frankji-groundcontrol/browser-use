@@ -6,21 +6,23 @@
 
 use anyhow::{anyhow, Context, Result};
 use aws_sdk_bedrockruntime::{
+    error::{ProvideErrorMetadata, SdkError},
     types::{ContentBlock, ImageBlock, ImageFormat, ImageSource, InferenceConfiguration},
     Client,
 };
 use aws_smithy_types::Blob;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
+use crate::client::{Clock, ANSWER_TIMEOUT, STREAM_TIMEOUT};
+use crate::error::Sent;
 use crate::message::{ChatMessage, ContentPart, MessageContent};
-use crate::{Completion, CompletionRequest, StreamEvent};
+use crate::{Completion, CompletionRequest, LlmError, LlmErrorKind, StreamEvent};
 use std::time::Duration;
 
 #[path = "bedrock_stream.rs"]
 mod stream;
 #[path = "bedrock_wire.rs"]
 mod wire;
-const TIMEOUT: Duration = Duration::from_secs(120);
 
 const DEFAULT_MODEL: &str = "us.anthropic.claude-sonnet-4-6";
 const DEFAULT_REGION: &str = "us-east-1";
@@ -79,8 +81,7 @@ impl BedrockChatClient {
             .retry_config(aws_smithy_types::retry::RetryConfig::standard().with_max_attempts(6))
             .timeout_config(
                 aws_smithy_types::timeout::TimeoutConfig::builder()
-                    .operation_timeout(TIMEOUT)
-                    .operation_attempt_timeout(Duration::from_secs(30))
+                    .operation_timeout(ANSWER_TIMEOUT)
                     .connect_timeout(Duration::from_secs(10))
                     .build(),
             )
@@ -89,21 +90,21 @@ impl BedrockChatClient {
         Ok(Self {
             client: Client::new(&sdk_config),
             model: config.model,
-            inference: InferenceConfiguration::builder()
-                .max_tokens(crate::DEFAULT_MAX_TOKENS as i32)
-                .build(),
+            inference: InferenceConfiguration::builder().build(),
         })
     }
 
     pub(crate) fn with_inference(
         mut self,
-        max_tokens: u32,
+        max_tokens: Option<u32>,
         temperature: Option<f32>,
     ) -> Result<Self> {
-        let max_tokens =
-            i32::try_from(max_tokens).context("Bedrock max_tokens exceeds supported range")?;
+        let max_tokens = max_tokens
+            .map(i32::try_from)
+            .transpose()
+            .context("Bedrock max_tokens exceeds supported range")?;
         self.inference = InferenceConfiguration::builder()
-            .max_tokens(max_tokens)
+            .set_max_tokens(max_tokens)
             .set_temperature(temperature)
             .build();
         Ok(self)
@@ -118,10 +119,13 @@ impl BedrockChatClient {
         Ok(output.text)
     }
 
-    /// Preserves tool calls, structured arguments and token accounting.
+    /// Preserves tool calls, structured arguments and token accounting. The SDK
+    /// retries throttling and server errors itself.
     pub async fn complete(&self, request: CompletionRequest) -> Result<Completion> {
-        let (system, messages, tools) = wire::request(request)?;
-        let response = self
+        let clock = Clock::start(request.deadline);
+        let sent = Sent::from(&request);
+        let (system, messages, tools) = wire::request(request, self.is_claude())?;
+        let sending = self
             .client
             .converse()
             .model_id(&self.model)
@@ -129,9 +133,14 @@ impl BedrockChatClient {
             .set_messages(Some(messages))
             .set_tool_config(tools)
             .inference_config(self.inference.clone())
-            .send()
-            .await
-            .map_err(|_| anyhow!("Bedrock Converse request failed"))?;
+            .send();
+        let response = clock
+            .until(clock.end_after(ANSWER_TIMEOUT), sending)
+            .await?
+            .map_err(|error| {
+                let status = error.raw_response().map(|raw| raw.status().as_u16());
+                failed("Converse request", status, &error, sent)
+            })?;
         wire::completion(
             response
                 .output()
@@ -148,8 +157,10 @@ impl BedrockChatClient {
         request: CompletionRequest,
         mut emit: impl FnMut(StreamEvent),
     ) -> Result<Completion> {
-        let (system, messages, tools) = wire::request(request)?;
-        tokio::time::timeout(TIMEOUT, async {
+        let clock = Clock::start(request.deadline);
+        let sent = Sent::from(&request);
+        let (system, messages, tools) = wire::request(request, self.is_claude())?;
+        let reading = async {
             let mut response = self
                 .client
                 .converse_stream()
@@ -160,20 +171,58 @@ impl BedrockChatClient {
                 .inference_config(self.inference.clone())
                 .send()
                 .await
-                .map_err(|_| anyhow!("Bedrock ConverseStream request failed"))?;
+                .map_err(|error| {
+                    let status = error.raw_response().map(|raw| raw.status().as_u16());
+                    failed("ConverseStream request", status, &error, sent)
+                })?;
             let mut state = stream::State::default();
             while let Some(event) = response
                 .stream
                 .recv()
                 .await
-                .map_err(|_| anyhow!("Bedrock stream failed"))?
+                .map_err(|error| failed("stream", None, &error, sent))?
             {
                 state.event(event, &mut emit)?;
             }
             state.finish()
-        })
-        .await
-        .context("Bedrock stream timed out")?
+        };
+        clock
+            .until(clock.end_after(STREAM_TIMEOUT), reading)
+            .await?
+    }
+
+    fn is_claude(&self) -> bool {
+        self.model.to_ascii_lowercase().contains("claude")
+    }
+}
+
+/// Names the AWS error code and message, or the transport cause without them.
+fn failed<E, R>(what: &str, status: Option<u16>, error: &SdkError<E, R>, sent: Sent) -> LlmError
+where
+    SdkError<E, R>: ProvideErrorMetadata + std::error::Error,
+{
+    let Some(code) = error.code() else {
+        let kind = match error {
+            SdkError::TimeoutError(_) => LlmErrorKind::Timeout,
+            _ => LlmErrorKind::Transport,
+        };
+        let causes = std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source());
+        let causes: Vec<_> = causes.map(ToString::to_string).collect();
+        return LlmError::new(
+            kind,
+            format!("Bedrock {what} failed: {}", causes.join(": ")),
+        );
+    };
+    let message = error.message().unwrap_or("no message");
+    let body = serde_json::json!({"code": code, "message": message});
+    let reported = LlmError::reported(status, &body, sent);
+    LlmError {
+        kind: match code {
+            "ServiceQuotaExceededException" => LlmErrorKind::Quota,
+            _ => reported.kind,
+        },
+        message: format!("Bedrock {what} failed: {code}: {message}"),
+        ..reported
     }
 }
 

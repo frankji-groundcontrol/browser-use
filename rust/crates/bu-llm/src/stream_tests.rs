@@ -1,11 +1,12 @@
 use super::*;
+use crate::error::Sent;
 use crate::stream::{SseDecoder, StreamState};
 use crate::LlmApi;
 use serde_json::json;
 
 #[test]
 fn finish_reason_does_not_discard_later_usage_or_accept_truncation() {
-    let mut state = StreamState::new(LlmApi::OpenAiChat);
+    let mut state = StreamState::new(LlmApi::OpenAiChat, Sent::default());
     state
         .event(
             r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
@@ -21,11 +22,11 @@ fn finish_reason_does_not_discard_later_usage_or_accept_truncation() {
         .unwrap();
     state.event("[DONE]", &mut |_| {}).unwrap();
     assert_eq!(state.finish().unwrap().usage.unwrap().total_tokens, 7);
-    let mut state = StreamState::new(LlmApi::OpenAiChat);
+    let mut state = StreamState::new(LlmApi::OpenAiChat, Sent::default());
     assert!(state
         .event(r#"{"choices":[{"finish_reason":"length"}]}"#, &mut |_| {})
         .is_err());
-    let mut state = StreamState::new(LlmApi::AnthropicMessages);
+    let mut state = StreamState::new(LlmApi::AnthropicMessages, Sent::default());
     state
         .event(
             r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
@@ -56,7 +57,7 @@ fn sparse_content_indices_do_not_create_phantom_tools() {
             ],
         ),
     ] {
-        let mut state = StreamState::new(api);
+        let mut state = StreamState::new(api, Sent::default());
         for event in events {
             state.event(&event.to_string(), &mut |_| {}).unwrap();
         }
@@ -76,7 +77,7 @@ fn multiline_sse_event_has_a_total_size_limit() {
 
 #[test]
 fn responses_completed_does_not_emit_arguments_twice() {
-    let mut state = StreamState::new(LlmApi::OpenAiResponses);
+    let mut state = StreamState::new(LlmApi::OpenAiResponses, Sent::default());
     let mut args = String::new();
     for event in [
         json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"lookup"}}),
@@ -111,7 +112,7 @@ fn fragmented_sse_preserves_unicode_multiline_data_and_tool_arguments() {
             .collect::<String>()
     );
     let mut parser = SseDecoder::default();
-    let mut state = StreamState::new(LlmApi::OpenAiChat);
+    let mut state = StreamState::new(LlmApi::OpenAiChat, Sent::default());
     let mut deltas = Vec::new();
     for byte in wire.bytes() {
         for data in parser.push(&[byte]).unwrap() {
@@ -134,7 +135,7 @@ fn fragmented_sse_preserves_unicode_multiline_data_and_tool_arguments() {
 
 #[test]
 fn anthropic_tool_stream_merges_usage_and_rejects_truncated_output() {
-    let mut state = StreamState::new(LlmApi::AnthropicMessages);
+    let mut state = StreamState::new(LlmApi::AnthropicMessages, Sent::default());
     for event in [
         json!({"type":"message_start","message":{"usage":{"input_tokens":9,"output_tokens":1}}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"lookup","input":{}}}),
@@ -147,7 +148,7 @@ fn anthropic_tool_stream_merges_usage_and_rejects_truncated_output() {
     let completion = state.finish().unwrap();
     assert_eq!(completion.tool_calls[0].arguments, json!({"x":1}));
     assert_eq!(completion.usage.unwrap().total_tokens, 14);
-    let mut truncated = StreamState::new(LlmApi::AnthropicMessages);
+    let mut truncated = StreamState::new(LlmApi::AnthropicMessages, Sent::default());
     assert!(truncated
         .event(
             r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
@@ -158,7 +159,7 @@ fn anthropic_tool_stream_merges_usage_and_rejects_truncated_output() {
 
 #[test]
 fn responses_stream_requires_terminal_event_and_returns_final_tools() {
-    let mut state = StreamState::new(LlmApi::OpenAiResponses);
+    let mut state = StreamState::new(LlmApi::OpenAiResponses, Sent::default());
     state
         .event(
             r#"{"type":"response.output_text.delta","delta":"ok"}"#,
@@ -166,11 +167,11 @@ fn responses_stream_requires_terminal_event_and_returns_final_tools() {
         )
         .unwrap();
     assert!(state.finish().is_err());
-    let mut state = StreamState::new(LlmApi::OpenAiResponses);
+    let mut state = StreamState::new(LlmApi::OpenAiResponses, Sent::default());
     let event = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}});
     state.event(&event.to_string(), &mut |_| {}).unwrap();
     assert_eq!(state.finish().unwrap().tool_calls[0].id, "c");
-    let mut state = StreamState::new(LlmApi::OpenAiChat);
+    let mut state = StreamState::new(LlmApi::OpenAiChat, Sent::default());
     assert!(state
         .event(r#"{"error":{"message":"bad request"}}"#, &mut |_| {})
         .is_err());
@@ -178,8 +179,25 @@ fn responses_stream_requires_terminal_event_and_returns_final_tools() {
 
 #[test]
 fn streamed_tool_arguments_require_an_object() {
-    let mut state = StreamState::new(LlmApi::OpenAiChat);
+    let mut state = StreamState::new(LlmApi::OpenAiChat, Sent::default());
     state.event(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"lookup","arguments":"null"}}]}}]}"#, &mut |_| {}).unwrap();
     state.event("[DONE]", &mut |_| {}).unwrap();
     assert!(state.finish().is_err());
+}
+
+#[test]
+fn a_finished_item_outranks_the_deltas_it_was_built_from() {
+    let mut state = StreamState::new(LlmApi::OpenAiResponses, Sent::default());
+    // A gateway that numbers nothing and respaces the arguments at the end.
+    for event in [
+        json!({"type":"response.function_call_arguments.delta","delta":"{\"q\":"}),
+        json!({"type":"response.function_call_arguments.delta","delta":"1}"}),
+        json!({"type":"response.output_item.done","item":{"type":"function_call","call_id":"c","name":"lookup","arguments":"{ \"q\": 1 }"}}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+    ] {
+        state.event(&event.to_string(), &mut |_| {}).unwrap();
+    }
+    let completion = state.finish().unwrap();
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].arguments, json!({"q": 1}));
 }

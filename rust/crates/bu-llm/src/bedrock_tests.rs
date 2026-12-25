@@ -14,6 +14,7 @@ fn tool_request() -> CompletionRequest {
             ConversationMessage::Chat(crate::message("system", "Be precise")),
             ConversationMessage::Chat(crate::message("user", "Lookup")),
             ConversationMessage::Assistant {
+                replay: vec![],
                 text: String::new(),
                 tool_calls: vec![ToolCall {
                     id: "c1".into(),
@@ -31,12 +32,50 @@ fn tool_request() -> CompletionRequest {
             description: "Look up".into(),
             parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
         }],
+        ..Default::default()
     }
+}
+
+#[test]
+fn claude_requests_are_cached_at_three_places_and_parallel_results_share_a_message() {
+    let mut request = tool_request();
+    request.tool_choice = crate::ToolChoice::Required;
+    request.messages.push(ConversationMessage::Tool {
+        call_id: "c2".into(),
+        content: crate::message_with_image("tool", "seen", &[1, 2, 3]).content,
+    });
+    let (system, messages, tools) = wire::request(request.clone(), true).unwrap();
+    let tools = tools.unwrap();
+    assert!(system.last().unwrap().is_cache_point());
+    assert!(tools.tools().last().unwrap().is_cache_point());
+    assert!(tools.tool_choice().unwrap().is_any());
+    assert_eq!(messages.len(), 3);
+    let results = messages[2].content();
+    assert_eq!(results.len(), 3);
+    assert!(results[2].is_cache_point());
+    let picture = results[1].as_tool_result().unwrap();
+    assert!(picture.content()[1].is_image());
+
+    let (system, messages, tools) = wire::request(request, false).unwrap();
+    assert_eq!((system.len(), messages[2].content().len()), (1, 2));
+    assert_eq!(tools.unwrap().tools().len(), 1);
+
+    // Converse refuses a turn without content, which a reply that said nothing is.
+    let silent = crate::Completion::default().into();
+    let user = || ConversationMessage::Chat(crate::message("user", "Go on"));
+    let request = CompletionRequest {
+        messages: vec![user(), silent, user()],
+        ..Default::default()
+    };
+    let (_, messages, _) = wire::request(request, false).unwrap();
+    assert_eq!((messages.len(), messages[0].content().len()), (1, 2));
 }
 
 struct Reply {
     status: u16,
     mime: &'static str,
+    /// The `x-amzn-errortype` header of an error.
+    code: &'static str,
     body: Vec<u8>,
     delay: Duration,
 }
@@ -44,6 +83,7 @@ fn reply(body: Value) -> Reply {
     Reply {
         status: 200,
         mime: "application/json",
+        code: "",
         body: body.to_string().into_bytes(),
         delay: Duration::ZERO,
     }
@@ -110,7 +150,7 @@ fn serve(
             }
             let _ = tx.send(String::from_utf8(request).unwrap());
             thread::sleep(response.delay);
-            let header = format!("HTTP/1.1 {} Fixture\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", response.status, response.mime, response.body.len());
+            let header = format!("HTTP/1.1 {} Fixture\r\ncontent-type: {}\r\nx-amzn-errortype: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", response.status, response.mime, response.code, response.body.len());
             let _ = stream.write_all(header.as_bytes());
             for fragment in response.body.chunks(13) {
                 if stream.write_all(fragment).is_err() {
@@ -242,6 +282,7 @@ fn stream_reply(terminal: bool) -> Reply {
     Reply {
         status: 200,
         mime: "application/vnd.amazon.eventstream",
+        code: "",
         body,
         delay: Duration::ZERO,
     }
@@ -288,4 +329,79 @@ async fn bedrock_rejects_truncation_bad_crc_and_timeout() {
     let start = std::time::Instant::now();
     assert!(provider.complete(tool_request()).await.is_err());
     assert!(start.elapsed() < Duration::from_millis(250));
+}
+
+#[tokio::test]
+async fn an_aws_failure_names_its_code_and_message() {
+    use crate::{LlmError, LlmErrorKind};
+    for (status, code, message, kind) in [
+        (
+            400,
+            "ValidationException",
+            "Input is too long for requested model.",
+            LlmErrorKind::ContextWindow,
+        ),
+        (
+            400,
+            "ValidationException",
+            "The provided model identifier is invalid.",
+            LlmErrorKind::Other,
+        ),
+        (
+            403,
+            "AccessDeniedException",
+            "You don't have access to the model",
+            LlmErrorKind::Auth,
+        ),
+        (
+            429,
+            "ThrottlingException",
+            "Too many requests",
+            LlmErrorKind::RateLimited,
+        ),
+        (
+            400,
+            "ServiceQuotaExceededException",
+            "Over your limit",
+            LlmErrorKind::Quota,
+        ),
+    ] {
+        for streaming in [false, true] {
+            let mut failure = reply(json!({ "message": message }));
+            (failure.status, failure.code) = (status, code);
+            let (provider, _) = serve(vec![failure], Duration::from_secs(5), 1);
+            let error = match streaming {
+                true => provider.stream(tool_request(), |_| {}).await,
+                false => provider.complete(tool_request()).await,
+            }
+            .unwrap_err();
+            let shown = error.to_string();
+            assert!(shown.contains(code) && shown.contains(message), "{shown}");
+            assert_eq!(
+                error.downcast_ref::<LlmError>().unwrap().kind,
+                kind,
+                "{shown}"
+            );
+        }
+    }
+    let (provider, _) = serve(vec![], Duration::from_secs(5), 1);
+    let error = provider.complete(tool_request()).await.unwrap_err();
+    let kind = error.downcast_ref::<LlmError>().unwrap().kind;
+    assert_eq!(kind, LlmErrorKind::Transport, "{error}");
+}
+
+#[tokio::test]
+async fn converse_usage_counts_cached_input() {
+    let output = reply(
+        json!({"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":7,"totalTokens":112,"cacheReadInputTokens":90,"cacheWriteInputTokens":5},"metrics":{"latencyMs":1}}),
+    );
+    let (provider, _) = serve(vec![output], Duration::from_secs(5), 1);
+    let usage = provider
+        .complete(tool_request())
+        .await
+        .unwrap()
+        .usage
+        .unwrap();
+    assert_eq!((usage.input_tokens, usage.total_tokens), (105, 112));
+    assert_eq!((usage.cache_read_tokens, usage.cache_write_tokens), (90, 5));
 }

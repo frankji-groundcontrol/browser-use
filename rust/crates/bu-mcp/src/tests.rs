@@ -20,6 +20,9 @@ use tokio::task::JoinSet;
 #[cfg(feature = "live-chrome")]
 use tokio::time::{timeout, Duration};
 
+#[path = "extract_tests.rs"]
+mod extract_tests;
+
 #[test]
 fn tools_list_returns_21_low_level_tools() {
     let tools = low_level_tools();
@@ -2218,14 +2221,8 @@ async fn extract_content_posts_chat_request_and_returns_framed_answer() -> anyho
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["input"][0]["role"], "system");
     assert_eq!(body["input"][1]["role"], "user");
-    // Defaults to Python's 0.7 (stored as f32, so compare with tolerance).
-    let temperature = body["temperature"]
-        .as_f64()
-        .expect("temperature should default to a number");
-    assert!(
-        (temperature - 0.7).abs() < 1e-6,
-        "temperature should default to 0.7, got {temperature}"
-    );
+    assert!(body.get("temperature").is_none(), "unset, so not sent");
+    assert_eq!(body["store"], false, "page text must not be kept");
     let user_prompt = body["input"][1]["content"][0]["text"]
         .as_str()
         .expect("user input part should carry text");
@@ -2442,7 +2439,6 @@ fn call(name: &'static str, arguments: Value) -> CallToolRequestParams {
     CallToolRequestParams::new(name).with_arguments(Map::from_iter(arguments))
 }
 
-#[cfg(feature = "live-chrome")]
 fn text_content(result: &rmcp::model::CallToolResult) -> &str {
     match result.content.first() {
         Some(rmcp::model::ContentBlock::Text(text)) => text.text.as_str(),
@@ -2568,6 +2564,14 @@ impl MockHttpServer {
     }
 
     async fn spawn(content_type: &'static str, response_body: String) -> anyhow::Result<Self> {
+        Self::spawn_raw(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
+            response_body.len()
+        ))
+        .await
+    }
+
+    async fn spawn_raw(response: String) -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (tx, request) = tokio::sync::oneshot::channel();
@@ -2578,10 +2582,6 @@ impl MockHttpServer {
             let Ok(recorded) = read_http_request(&mut stream).await else {
                 return;
             };
-            let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response_body}",
-                    response_body.len()
-                );
             let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
             let _ = tx.send(recorded);
         });

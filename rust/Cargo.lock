@@ -625,6 +625,8 @@ dependencies = [
  "aws-sdk-bedrockruntime",
  "aws-smithy-types",
  "base64",
+ "httpdate",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

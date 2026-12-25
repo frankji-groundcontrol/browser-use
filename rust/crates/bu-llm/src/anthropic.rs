@@ -8,255 +8,205 @@
 //! - Images are `{type:"image", source:{type:"base64", media_type, data}}`
 //!   rather than an `image_url` carrying a data URL.
 //! - Auth is `x-api-key` plus a required `anthropic-version` header.
-//!
-//! Before this module the "Anthropic" configuration sent OpenAI-shaped bodies to
-//! an `ANTHROPIC_BASE_URL`, which only worked because the gateways in use served
-//! both protocols. Pointed at `api.anthropic.com` it failed.
 
-use anyhow::{anyhow, Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::Result;
+use serde_json::{json, Value};
 
-use crate::config::LlmConfig;
-use crate::message::{ChatMessage, ContentPart, MessageContent};
+use crate::completion::{
+    mark_cached, tool_call, Completion, CompletionRequest, ConversationMessage, TokenUsage,
+    ToolChoice,
+};
+use crate::config::{LlmConfig, DEFAULT_MAX_TOKENS};
+use crate::error::{LlmError, LlmErrorKind};
+use crate::message::{ContentPart, MessageContent};
 
 /// Anthropic's dated API version. Required on every request.
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
-
-#[derive(Debug, Serialize, PartialEq)]
-pub(crate) struct MessagesRequest {
-    model: String,
-    max_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
-    messages: Vec<RequestMessage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f32>,
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-struct RequestMessage {
-    role: String,
-    content: Vec<RequestBlock>,
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum RequestBlock {
-    Text { text: String },
-    Image { source: ImageSource },
-}
-
-#[derive(Debug, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub(crate) enum ImageSource {
-    Base64 { media_type: String, data: String },
-    Url { url: String },
-}
-
-pub(crate) fn image_source(url: &str) -> ImageSource {
-    match split_data_url(url) {
-        Some((media_type, data)) => ImageSource::Base64 { media_type, data },
-        None => ImageSource::Url {
-            url: url.to_owned(),
-        },
-    }
-}
 
 /// Builds a Messages request, hoisting system messages into the top-level
 /// `system` field.
 ///
 /// Several system messages are joined rather than dropped, and a non-system
-/// message that follows one still keeps its order in `messages`.
-pub(crate) fn build_request(config: &LlmConfig, messages: Vec<ChatMessage>) -> MessagesRequest {
+/// message that follows one still keeps its order in `messages`. Consecutive
+/// messages of one role become one, so the results of parallel tool calls arrive
+/// together.
+pub(crate) fn build(config: &LlmConfig, request: CompletionRequest) -> Value {
     let mut system = Vec::new();
-    let mut converted = Vec::new();
-
-    for message in messages {
-        if message.role == "system" {
-            system.push(message.content.as_text());
-            continue;
-        }
-        converted.push(RequestMessage {
+    let mut messages: Vec<(&str, Vec<Value>)> = Vec::new();
+    for message in request.messages {
+        let (role, mut content) = match message {
+            ConversationMessage::Chat(chat) if chat.role == "system" => {
+                system.push(chat.content.as_text());
+                continue;
+            }
             // Anthropic accepts only "user" and "assistant".
-            role: if message.role == "assistant" {
-                "assistant".to_owned()
-            } else {
-                "user".to_owned()
-            },
-            content: blocks_for(message.content),
-        });
+            ConversationMessage::Chat(chat) if chat.role == "assistant" => {
+                ("assistant", blocks(chat.content))
+            }
+            ConversationMessage::Chat(chat) => ("user", blocks(chat.content)),
+            ConversationMessage::Assistant { replay, .. } if !replay.is_empty() => {
+                ("assistant", replay)
+            }
+            ConversationMessage::Assistant {
+                text, tool_calls, ..
+            } => {
+                let mut content = blocks(MessageContent::Text(text));
+                content.extend(tool_calls.into_iter().map(|call| {
+                    json!({"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments})
+                }));
+                ("assistant", content)
+            }
+            ConversationMessage::Tool { call_id, content } => {
+                let result = json!({"type": "tool_result", "tool_use_id": call_id, "content": blocks(content)});
+                ("user", vec![result])
+            }
+        };
+        content.retain(|block| !is_empty_text(block));
+        match messages.last_mut() {
+            Some((last, earlier)) if *last == role => earlier.append(&mut content),
+            _ if content.is_empty() => {}
+            _ => messages.push((role, content)),
+        }
+    }
+    let mut tools: Vec<Value> = request
+        .tools
+        .into_iter()
+        .map(|tool| json!({"name": tool.name, "description": tool.description, "input_schema": tool.parameters}))
+        .collect();
+    let mut system = json!(system.join("\n\n"));
+    // One-shot calls have no later turn to read the cache, and writing it costs extra.
+    if !tools.is_empty() {
+        mark_cached(tools.last_mut());
+        if system != "" {
+            system = json!([{"type": "text", "text": system}]);
+            mark_cached(system.get_mut(0));
+        }
+        if let Some(("user", content)) = messages.last_mut() {
+            mark_cached(content.last_mut());
+        }
     }
 
-    MessagesRequest {
-        model: config.model.clone(),
-        max_tokens: config.max_tokens,
-        system: (!system.is_empty()).then(|| system.join("\n\n")),
-        messages: converted,
-        temperature: config.temperature,
+    let messages: Vec<Value> = messages
+        .into_iter()
+        .map(|(role, content)| json!({"role": role, "content": content}))
+        .collect();
+    let mut body = json!({
+        "model": config.model,
+        "max_tokens": config.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        "messages": messages,
+    });
+    if system != "" {
+        body["system"] = system;
     }
+    if let Some(temperature) = config.temperature {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(effort) = &config.reasoning_effort {
+        body["thinking"] = json!({"type": "adaptive"});
+        body["output_config"] = json!({"effort": effort});
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        // Claude refuses a forced tool while it thinks.
+        if request.tool_choice == ToolChoice::Required && config.reasoning_effort.is_none() {
+            body["tool_choice"] = json!({"type": "any"});
+        }
+    }
+    body
 }
 
-fn blocks_for(content: MessageContent) -> Vec<RequestBlock> {
-    match content {
-        MessageContent::Text(text) => vec![RequestBlock::Text { text }],
+/// Anthropic refuses a request that holds one, even in a turn it wrote itself.
+fn is_empty_text(block: &Value) -> bool {
+    block["type"] == "text" && block["text"] == ""
+}
+
+fn blocks(content: MessageContent) -> Vec<Value> {
+    let mut blocks: Vec<Value> = match content {
+        MessageContent::Text(text) => vec![json!({"type": "text", "text": text})],
         MessageContent::Parts(parts) => parts
             .into_iter()
             .map(|part| match part {
-                ContentPart::Text { text } => RequestBlock::Text { text },
-                ContentPart::ImageUrl { image_url } => RequestBlock::Image {
-                    source: image_source(&image_url.url),
-                },
+                ContentPart::Text { text } => json!({"type": "text", "text": text}),
+                ContentPart::ImageUrl { image_url } => {
+                    json!({"type": "image", "source": image_source(&image_url.url)})
+                }
             })
             .collect(),
+    };
+    blocks.retain(|block| !is_empty_text(block));
+    blocks
+}
+
+fn image_source(url: &str) -> Value {
+    match split_data_url(url) {
+        Some((media_type, data)) => {
+            json!({"type": "base64", "media_type": media_type, "data": data})
+        }
+        None => json!({"type": "url", "url": url}),
     }
 }
 
 /// Splits `data:image/png;base64,AAAA` into its media type and payload.
-fn split_data_url(url: &str) -> Option<(String, String)> {
+fn split_data_url(url: &str) -> Option<(String, &str)> {
     let (scheme, rest) = url.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("data") {
         return None;
     }
     let (meta, data) = rest.split_once(',')?;
     let media_type = meta.strip_suffix(";base64")?;
-    Some((media_type.to_ascii_lowercase(), data.to_owned()))
+    Some((media_type.to_ascii_lowercase(), data))
 }
 
-#[derive(Debug, Deserialize)]
-struct MessagesResponse {
-    #[serde(default)]
-    content: Vec<ResponseBlock>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ResponseBlock {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    text: Option<String>,
-}
-
-/// Extracts assistant text from a Messages response, concatenating every text
-/// block. Non-text blocks (tool use, thinking) are skipped rather than treated
-/// as errors; an empty result is legitimate, matching how the OpenAI path
-/// coerces a null `content` to an empty string.
-pub(crate) fn parse_messages_body(body: &str) -> Result<String> {
-    let parsed: MessagesResponse =
-        serde_json::from_str(body).context("failed to parse Anthropic messages response")?;
-    if parsed.content.is_empty() {
-        return Err(anyhow!("Anthropic response contained no content blocks"));
+/// Reads a Messages response. Its content blocks go back unchanged in the next
+/// request: thinking blocks are signed and tied to the tool calls after them.
+pub(crate) fn parse(body: &Value) -> Result<Completion> {
+    let stop_reason = body["stop_reason"].as_str();
+    if let Some(reason @ ("max_tokens" | "model_context_window_exceeded")) = stop_reason {
+        return Err(LlmError::incomplete(reason).into());
     }
-    Ok(parsed
-        .content
-        .into_iter()
-        .filter(|block| block.kind == "text")
-        .filter_map(|block| block.text)
-        .collect::<Vec<_>>()
-        .join(""))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::LlmApi;
-    use crate::message::{message, message_with_image};
-    use serde_json::json;
-
-    fn config() -> LlmConfig {
-        LlmConfig {
-            api_key: "k".to_owned(),
-            base_url: "https://api.anthropic.com/v1".to_owned(),
-            model: "claude-sonnet-4-6".to_owned(),
-            api: LlmApi::AnthropicMessages,
-            temperature: Some(0.5),
-            max_tokens: 1234,
+    let content = body["content"]
+        .as_array()
+        .filter(|content| !content.is_empty());
+    let content = content.ok_or_else(|| {
+        LlmError::new(
+            LlmErrorKind::InvalidReply,
+            "Anthropic response contained no content blocks",
+        )
+    })?;
+    let mut completion = Completion {
+        usage: usage(&body["usage"]),
+        finish_reason: stop_reason.map(str::to_owned),
+        replay: content.clone(),
+        ..Default::default()
+    };
+    for block in content {
+        match block["type"].as_str() {
+            Some("text") => completion
+                .text
+                .push_str(block["text"].as_str().unwrap_or_default()),
+            Some("tool_use") => completion.tool_calls.push(tool_call(
+                block["id"].as_str().unwrap_or_default(),
+                block["name"].as_str().unwrap_or_default(),
+                &block["input"],
+            )?),
+            _ => {}
         }
     }
+    Ok(completion)
+}
 
-    #[test]
-    fn system_messages_are_hoisted_out_of_the_array() {
-        let request = build_request(
-            &config(),
-            vec![message("system", "be terse"), message("user", "hi")],
-        );
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["system"], "be terse");
-        assert_eq!(value["messages"].as_array().unwrap().len(), 1);
-        assert_eq!(value["messages"][0]["role"], "user");
-    }
-
-    #[test]
-    fn several_system_messages_are_joined_not_dropped() {
-        let request = build_request(
-            &config(),
-            vec![
-                message("system", "first"),
-                message("system", "second"),
-                message("user", "hi"),
-            ],
-        );
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["system"], "first\n\nsecond");
-    }
-
-    #[test]
-    fn max_tokens_is_always_present_because_anthropic_requires_it() {
-        let request = build_request(&config(), vec![message("user", "hi")]);
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["max_tokens"], 1234);
-    }
-
-    #[test]
-    fn images_convert_to_inline_base64_source() {
-        let request = build_request(
-            &config(),
-            vec![message_with_image("user", "look", b"\x89PNG\r\n\x1a\nrest")],
-        );
-        let value = serde_json::to_value(&request).unwrap();
-        let blocks = &value["messages"][0]["content"];
-        assert_eq!(blocks[0], json!({"type": "text", "text": "look"}));
-        assert_eq!(blocks[1]["type"], "image");
-        assert_eq!(blocks[1]["source"]["type"], "base64");
-        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-        assert!(
-            blocks[1]["source"]["data"].as_str().unwrap().len() > 4,
-            "image payload should carry the encoded bytes"
-        );
-        assert!(
-            blocks[1].get("image_url").is_none(),
-            "must not leak the OpenAI image shape"
-        );
-    }
-
-    #[test]
-    fn unknown_roles_collapse_to_user() {
-        let request = build_request(&config(), vec![message("tool", "result")]);
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["messages"][0]["role"], "user");
-    }
-
-    #[test]
-    fn assistant_role_is_preserved() {
-        let request = build_request(&config(), vec![message("assistant", "prior")]);
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["messages"][0]["role"], "assistant");
-    }
-
-    #[test]
-    fn response_text_blocks_are_concatenated() {
-        let body = r#"{"content":[{"type":"text","text":"one "},{"type":"text","text":"two"}]}"#;
-        assert_eq!(parse_messages_body(body).unwrap(), "one two");
-    }
-
-    #[test]
-    fn non_text_blocks_are_skipped() {
-        let body =
-            r#"{"content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"answer"}]}"#;
-        assert_eq!(parse_messages_body(body).unwrap(), "answer");
-    }
-
-    #[test]
-    fn empty_content_is_an_error() {
-        assert!(parse_messages_body(r#"{"content":[]}"#).is_err());
-    }
+/// Anthropic counts cached input apart from `input_tokens`.
+pub(crate) fn usage(usage: &Value) -> Option<TokenUsage> {
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let cache_read_tokens = count("cache_read_input_tokens");
+    let cache_write_tokens = count("cache_creation_input_tokens");
+    let input_tokens = usage["input_tokens"].as_u64()? + cache_read_tokens + cache_write_tokens;
+    let output_tokens = count("output_tokens");
+    Some(TokenUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens: input_tokens + output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+    })
 }
