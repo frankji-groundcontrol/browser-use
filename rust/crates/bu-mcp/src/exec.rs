@@ -66,8 +66,9 @@ impl Exec {
         }
     }
 
+    /// The agent writes Python of its own, which is what the switch turns off.
     pub fn lists(&self, tool: &Tool) -> bool {
-        self.enabled || tool.name != TOOL
+        self.enabled || ![TOOL, crate::agent::TOOL].contains(&tool.name.as_ref())
     }
 
     /// Dropping the future is a client's cancellation: started code runs on and its output goes to
@@ -130,7 +131,6 @@ impl Exec {
     /// Keeps cells off the browser for an agent run. Refused while one is running, even if its call
     /// has long been answered.
     pub fn reserve(&self) -> Result<OwnedRwLockWriteGuard<()>, CallToolResult> {
-        // The agent writes Python of its own, which is what the switch turns off.
         if !self.enabled {
             return Err(error(format!(
                 "Not run: the agent runs Python on this machine, which is turned off on this server ({DISABLE_ENV})."

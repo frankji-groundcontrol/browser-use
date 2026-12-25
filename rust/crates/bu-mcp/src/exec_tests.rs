@@ -90,7 +90,19 @@ async fn instructions_teach_the_tools_that_exist() {
         blocks,
         ["browser_exec is turned off on this server (BROWSER_USE_DISABLE_EXEC)."]
     );
-    // The agent runs Python of its own.
+    // The agent runs Python of its own. Neither is offered, and a client that asks anyway is told.
+    let listed: Vec<_> = crate::low_level_tools()
+        .into_iter()
+        .filter(|tool| server.exec.lists(tool))
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(
+        listed.len(),
+        crate::low_level_tools().len() - 2,
+        "{listed:?}"
+    );
+    assert!(!listed.contains(&"browser_exec".into()));
+    assert!(!listed.contains(&"retry_with_browser_use_agent".into()));
     let request = CallToolRequestParams::new("retry_with_browser_use_agent")
         .with_arguments(json!({ "task": "t" }).as_object().unwrap().clone());
     let (blocks, failed) = shown(&server.call_browser_tool(request).await.unwrap());

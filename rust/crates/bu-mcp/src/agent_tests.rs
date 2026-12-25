@@ -223,3 +223,48 @@ async fn a_client_that_asks_hears_of_every_step() {
         assert_eq!(heard, expected.into_iter().flatten().collect::<Vec<_>>());
     }
 }
+
+/// Clients drop a call they hear nothing of, and this one can wait for half an hour.
+#[tokio::test]
+async fn a_call_that_waits_for_another_run_says_so() {
+    let _lock = LLM_ENV_LOCK.lock().await;
+    let finish = |result: &str| call("finish", json!({"result": result, "success": true}));
+    let sleep = call("python", json!({"code": "import time; time.sleep(2)"}));
+    let (_env, _) = model(vec![sleep, finish("first"), finish("second")]).await;
+    let mut client = Client::connect(BrowserUseMcpServer::new()).await;
+    for id in [1, 2] {
+        client
+            .send(json!({"id": id, "method": "tools/call", "params": {
+                "name": TOOL,
+                "arguments": {"task": "t", "judge": false},
+                "_meta": {"progressToken": id},
+            }}))
+            .await;
+        // The first has the browser before the second asks for it.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let mut heard = Vec::new();
+    loop {
+        let message = client.next().await;
+        let params = &message["params"];
+        heard.push(match message["id"].as_u64() {
+            Some(id) => format!("{id} ended"),
+            None => format!(
+                "{}: {}",
+                params["progressToken"],
+                params["message"].as_str().unwrap()
+            ),
+        });
+        if message["id"] == 2 {
+            break;
+        }
+    }
+    let expected = [
+        "2: waiting for another agent run",
+        "1: step 1: import time; time.sleep(2)",
+        "1 ended",
+        "2 ended",
+    ];
+    heard.retain(|line| line != "2: started");
+    assert_eq!(heard, expected);
+}

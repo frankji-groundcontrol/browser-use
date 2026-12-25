@@ -56,7 +56,7 @@ upstream 1.0's `browser_exec`:
 > reading web pages, which can try to mislead it. A client that already
 > auto-approves every `browser-use` tool approves both after an upgrade: review
 > those rules first, or set `BROWSER_USE_DISABLE_EXEC=true`, which removes
-> `browser_exec` and refuses agent runs.
+> both.
 
 ### Flutter Web and canvas pages
 
@@ -217,7 +217,7 @@ Browser-side settings are unchanged:
 | `BROWSER_USE_BLOCK_IP_ADDRESSES` | `true` to reject bare-IP navigation (SSRF hardening). |
 | `BROWSER_USE_CDP_URL` | Attach to an already-running Chrome instead of launching one. |
 | `BROWSER_USE_USER_DATA_DIR` | Reuse a profile across runs so logins survive. |
-| `BROWSER_USE_DISABLE_EXEC` | `true` removes `browser_exec` and refuses `retry_with_browser_use_agent`: both run Python as the user. |
+| `BROWSER_USE_DISABLE_EXEC` | `true` removes `browser_exec` and `retry_with_browser_use_agent`: both run Python as the user. |
 
 > **Removed 2026-08-27.** `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`,
 > `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `MODEL_PROVIDER`,

@@ -201,8 +201,10 @@ fn a_missing_python_or_browser_is_one_line_and_leaves_the_other_tools() {
 fn the_tool_can_be_switched_off() {
     let mut server = Server::start(&[("BROWSER_USE_DISABLE_EXEC", "true")]);
     let tools = server.tools();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 21);
     assert!(!tools.contains(&"browser_exec".to_owned()));
+    // It runs Python too.
+    assert!(!tools.contains(&"retry_with_browser_use_agent".to_owned()));
     let (text, failed) = server.exec("print(1)");
     assert!(
         failed && text.contains("BROWSER_USE_DISABLE_EXEC"),

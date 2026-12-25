@@ -1,6 +1,6 @@
 //! `retry_with_browser_use_agent`: a whole run of the browser agent as one tool call.
 
-use std::{future::Future, time::Duration};
+use std::{convert::Infallible, future::Future, time::Duration};
 
 use bu_agent::{RunOptions, RunStatus};
 use rmcp::{
@@ -29,10 +29,12 @@ pub(crate) struct Progress {
 }
 
 impl Progress {
-    /// Passes on every step, and the last one again while nothing happens. Never returns.
-    async fn report(self, mut steps: mpsc::UnboundedReceiver<String>) {
+    /// Passes on every step, and the last one again while nothing happens.
+    async fn report(self, mut steps: mpsc::UnboundedReceiver<String>) -> Infallible {
         let mut message = "started".to_owned();
-        for sent in 1_u32.. {
+        let mut sent = 0_u32;
+        loop {
+            sent += 1;
             tokio::select! {
                 Some(step) = steps.recv() => message = step,
                 () = tokio::time::sleep(HEARTBEAT) => {}
@@ -120,12 +122,28 @@ impl BrowserUseMcpServer {
             allowed_domains,
         } = parse(arguments.as_ref())
             .map_err(|error| ErrorData::new(ErrorCode::INVALID_PARAMS, error, None))?;
-        tokio::pin!(cancelled);
+        let (heard, steps) = mpsc::unbounded_channel();
+        let told = async {
+            match progress {
+                Some(progress) => progress.report(steps).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(cancelled, told);
         // Serialize agent runs: only one drives the shared browser at a time, and
         // the scoped-policy save/restore below is reentrancy-safe under overlap.
-        let _agent_guard = tokio::select! {
-            guard = self.agent_lock.lock() => guard,
-            () = &mut cancelled => return Ok(cancelled_result()),
+        let _agent_guard = match self.agent_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let _ = heard.send("waiting for another agent run".to_owned());
+                let guard = tokio::select! {
+                    guard = self.agent_lock.lock() => guard,
+                    () = &mut cancelled => return Ok(cancelled_result()),
+                    never = &mut told => match never {},
+                };
+                let _ = heard.send("started".to_owned());
+                guard
+            }
         };
         let _browser = match self.exec.reserve() {
             Ok(browser) => browser,
@@ -165,15 +183,8 @@ impl BrowserUseMcpServer {
             None => None,
         };
 
-        let (heard, steps) = mpsc::unbounded_channel();
         let on_step = |step: &str| {
             let _ = heard.send(step.to_owned());
-        };
-        let told = async {
-            match progress {
-                Some(progress) => progress.report(steps).await,
-                None => std::future::pending().await,
-            }
         };
         // No `?` between set_policy(scoped) and the restore below; run_task
         // returns a report rather than propagating errors, so restore always runs.
@@ -181,7 +192,7 @@ impl BrowserUseMcpServer {
         let report = tokio::select! {
             report = bu_agent::run_task(&run, &self.actor, &provider, on_step) => Some(report),
             () = &mut cancelled => None,
-            () = told => None,
+            never = &mut told => match never {},
         };
 
         if let Some(base) = restore {
