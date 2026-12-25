@@ -360,6 +360,7 @@ impl Host {
                 .filter(|cdp| state.used && !cdp.is_closed())
         };
         let mut resets = Vec::new();
+        let mut pages = Vec::new();
         if let Some(cdp) = cdp {
             let bookkeeping = async {
                 resets = self.sweep(&cdp).await;
@@ -371,8 +372,11 @@ impl Host {
             {
                 tracing::warn!("the browser was too slow to check after a cell");
             }
+            let tab = self.state().current.clone();
+            pages = self.actor.page_notices(tab.as_deref()).await;
         }
         let mut notices = std::mem::take(&mut self.state().notices);
+        notices.extend(pages);
         notices.extend(self.dialog_notices());
         if let Some(downloads) = self.actor.downloads() {
             notices.extend(downloads.take_notices());

@@ -36,5 +36,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 url = "2"
 
 [patch.crates-io]
-# Two fixes on top of 0.7.0; see the note at the top of its Cargo.toml.
+# Five changes on top of 0.7.0; see the note at the top of its Cargo.toml.
 chromiumoxide = { path = "vendor/chromiumoxide" }

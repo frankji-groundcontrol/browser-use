@@ -55,6 +55,25 @@ pub fn require_full_url(url: &str) -> Result<()> {
     refuse_app_url(url)
 }
 
+/// The kinds of links Chrome opens itself. It hands any other to another app.
+pub(crate) const BROWSER_SCHEMES: [&str; 15] = [
+    "http",
+    "https",
+    "file",
+    "data",
+    "blob",
+    "about",
+    "javascript",
+    "view-source",
+    "filesystem",
+    "devtools",
+    "chrome",
+    "chrome-extension",
+    "chrome-untrusted",
+    "edge",
+    "brave",
+];
+
 /// Refuses a link that Chrome hands to another app, such as `ftp:` or `slack:`. It asks first, in a
 /// prompt no command can see or close, and until the tab leaves the site its page gets no input.
 pub fn refuse_app_url(url: &str) -> Result<()> {
@@ -62,24 +81,7 @@ pub fn refuse_app_url(url: &str) -> Result<()> {
         return Ok(());
     };
     ensure!(
-        matches!(
-            url.scheme(),
-            "http"
-                | "https"
-                | "file"
-                | "data"
-                | "blob"
-                | "about"
-                | "javascript"
-                | "view-source"
-                | "filesystem"
-                | "devtools"
-                | "chrome"
-                | "chrome-extension"
-                | "chrome-untrusted"
-                | "edge"
-                | "brave"
-        ),
+        BROWSER_SCHEMES.contains(&url.scheme()),
         "{}: links open in another app, not in the browser",
         url.scheme()
     );
@@ -143,7 +145,10 @@ impl BrowserPage {
                 "{url} opened no page ({error}: an empty answer, a download, or a kind of link \
                  this browser does not open); the tab still shows the one it had"
             ),
-            Some(error) => bail!("failed to navigate to {url}: {error}"),
+            Some(error) => match self.stopped_app_link().await {
+                Some(why) => bail!("failed to navigate to {url}: {why}"),
+                None => bail!("failed to navigate to {url}: {error}"),
+            },
             None => {}
         }
         if answer["loaderId"].is_string() {

@@ -10,9 +10,11 @@ use futures::task::{Context, Poll};
 
 use crate::listeners::{EventListenerRequest, EventListeners};
 use chromiumoxide_cdp::cdp::browser_protocol::browser::*;
+use chromiumoxide_cdp::cdp::browser_protocol::network::ResourceType;
 use chromiumoxide_cdp::cdp::browser_protocol::target::*;
 use chromiumoxide_cdp::cdp::events::CdpEvent;
 use chromiumoxide_cdp::cdp::events::CdpEventMessage;
+use chromiumoxide_cdp::cdp::js_protocol::runtime::RunIfWaitingForDebuggerParams;
 use chromiumoxide_types::{CallId, Message, Method, Response};
 use chromiumoxide_types::{MethodId, Request as CdpRequest};
 pub(crate) use page::PageInner;
@@ -83,6 +85,12 @@ pub struct Handler {
     event_listeners: EventListeners,
     /// Keeps track is the browser is closing
     closing: bool,
+    /// vendored change: see [`Handler::before_scripts`]
+    setup: Vec<(MethodId, serde_json::Value)>,
+    /// vendored change: see [`Handler::hold_new_pages`]
+    holds_pages: bool,
+    /// vendored change: those of `sessions` that belong to a frame from another site
+    frames: HashSet<SessionId>,
 }
 
 impl Handler {
@@ -121,6 +129,70 @@ impl Handler {
             config,
             event_listeners: Default::default(),
             closing: false,
+            setup: Default::default(),
+            holds_pages: false,
+            frames: Default::default(),
+        }
+    }
+
+    /// vendored change: every frame from another site, which has a session of its own, gets
+    /// `command` before its scripts run. To be called before the handler is polled.
+    pub fn before_scripts<T: chromiumoxide_types::Command>(&mut self, command: T) {
+        let params = serde_json::to_value(&command).unwrap();
+        self.setup.push((command.identifier(), params));
+    }
+
+    /// vendored change: Chrome holds each new page until it has the commands of
+    /// [`Self::before_scripts`] as well. To be called before the handler is polled.
+    pub fn hold_new_pages(&mut self) {
+        self.holds_pages = true;
+        let pages = FilterEntry::builder().r#type("page").build();
+        let mut attach = SetAutoAttachParams::new(true, true);
+        attach.flatten = Some(true);
+        attach.filter = Some(TargetFilter::new(vec![pages]));
+        self.send_on(None, attach);
+    }
+
+    /// vendored change: sends a command whose answer nobody needs
+    fn send_on<T: chromiumoxide_types::Command>(
+        &mut self,
+        session: Option<&SessionId>,
+        command: T,
+    ) {
+        let params = serde_json::to_value(&command).unwrap();
+        let session = session.cloned().map(Into::into);
+        let _ = self
+            .conn
+            .submit_command(command.identifier(), session, params);
+    }
+
+    /// vendored change: all at once, because a held page answers some of these only when it runs
+    fn set_up(&mut self, session: &SessionId) {
+        for (method, params) in self.setup.clone() {
+            let session = Some(session.clone().into());
+            let _ = self.conn.submit_command(method, session, params);
+        }
+    }
+
+    /// vendored change: something was attached by the session of a page, or by that of a frame in it.
+    /// The session of a frame counts as one of its page.
+    fn on_attached_in_page(&mut self, parent: &str, event: &EventAttachedToTarget) {
+        let Some(page) = self.sessions.get(parent).map(|s| s.target_id().clone()) else {
+            return;
+        };
+        let id = &event.session_id;
+        if event.target_info.r#type == "iframe" {
+            self.set_up(id);
+            let mut attach = SetAutoAttachParams::new(true, true);
+            attach.flatten = Some(true);
+            self.send_on(Some(id), attach);
+            self.sessions
+                .insert(id.clone(), Session::new(id.clone(), page));
+            self.frames.insert(id.clone());
+        }
+        // `Target::on_event` does it for what a page attached.
+        if event.waiting_for_debugger && self.frames.contains(parent) {
+            self.send_on(Some(id), RunIfWaitingForDebuggerParams::default());
         }
     }
 
@@ -425,15 +497,35 @@ impl Handler {
     /// Process an incoming event read from the websocket
     fn on_event(&mut self, event: CdpEventMessage) {
         if let Some(ref session_id) = event.session_id {
+            // vendored change: frames from another site come and go
+            match &event.params {
+                CdpEvent::TargetAttachedToTarget(ev) => self.on_attached_in_page(session_id, ev),
+                CdpEvent::TargetDetachedFromTarget(ev) => {
+                    if self.frames.remove(&ev.session_id) {
+                        self.sessions.remove(&ev.session_id);
+                    }
+                }
+                _ => {}
+            }
             if let Some(session) = self.sessions.get(session_id.as_str()) {
                 if let Some(target) = self.targets.get_mut(session.target_id()) {
                     // vendored change: browser listeners hear of these too
-                    if matches!(
-                        event.params,
+                    if match &event.params {
                         CdpEvent::PageJavascriptDialogOpening(_)
-                            | CdpEvent::PageJavascriptDialogClosed(_)
-                            | CdpEvent::NetworkLoadingFailed(_)
-                    ) {
+                        | CdpEvent::PageJavascriptDialogClosed(_)
+                        | CdpEvent::NetworkLoadingFailed(_)
+                        | CdpEvent::RuntimeBindingCalled(_) => true,
+                        CdpEvent::PageFrameNavigated(ev) => ev.frame.unreachable_url.is_some(),
+                        CdpEvent::PageWindowOpen(ev) => !ev.url.starts_with("http"),
+                        CdpEvent::TargetAttachedToTarget(ev) => {
+                            !ev.target_info.url.starts_with("http")
+                        }
+                        CdpEvent::NetworkRequestWillBeSent(ev) => {
+                            ev.r#type == Some(ResourceType::Document)
+                                && !ev.request.url.starts_with("http")
+                        }
+                        _ => false,
+                    } {
                         if let Ok(params) = event.params.clone().into_json() {
                             let message = serde_json::json!({
                                 "method": event.method,
@@ -447,6 +539,10 @@ impl Handler {
                                 });
                         }
                     }
+                    // vendored change: the page's own state does not come from its frames
+                    if self.frames.contains(session_id.as_str()) {
+                        return;
+                    }
                     return target.on_event(event);
                 }
             }
@@ -454,7 +550,17 @@ impl Handler {
         let CdpEventMessage { params, method, .. } = event;
         match params.clone() {
             CdpEvent::TargetTargetCreated(ev) => self.on_target_created(ev),
-            CdpEvent::TargetAttachedToTarget(ev) => self.on_attached_to_target(ev),
+            CdpEvent::TargetAttachedToTarget(ev) => {
+                // vendored change: the browser attached to a page and may hold it
+                if self.holds_pages {
+                    self.set_up(&ev.session_id);
+                    self.send_on(
+                        Some(&ev.session_id),
+                        RunIfWaitingForDebuggerParams::default(),
+                    );
+                }
+                self.on_attached_to_target(ev)
+            }
             CdpEvent::TargetTargetDestroyed(ev) => self.on_target_destroyed(ev),
             CdpEvent::TargetDetachedFromTarget(ev) => self.on_detached_from_target(ev),
             _ => {}
@@ -484,6 +590,7 @@ impl Handler {
                 viewport: self.config.viewport.clone(),
                 request_intercept: self.config.request_intercept,
                 cache_enabled: self.config.cache_enabled,
+                attached_by_browser: self.holds_pages,
             },
             browser_ctx,
         );
@@ -519,6 +626,10 @@ impl Handler {
             if let Some(session) = target.session_id() {
                 self.sessions.remove(session);
             }
+            // vendored change: and those of its frames
+            self.sessions
+                .retain(|_, session| *session.target_id() != event.target_id);
+            self.frames.retain(|id| self.sessions.contains_key(id));
         }
     }
 

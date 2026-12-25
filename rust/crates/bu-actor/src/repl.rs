@@ -152,6 +152,16 @@ impl ActorHandle {
         }
     }
 
+    /// What pages did on their own, for the REPL that drives `tab`: the lines
+    /// [`Self::take_notices`] would return. Does not queue.
+    pub async fn page_notices(&self, tab: Option<&str>) -> Vec<String> {
+        let dialogs = self.shared.browser().dialogs.clone();
+        match dialogs {
+            Some(dialogs) => dialogs.take_notices(tab).await,
+            None => Vec::new(),
+        }
+    }
+
     /// The REPL opened this tab, so its dialogs are ours, also in someone else's browser.
     pub fn opened_tab(&self, target_id: &str) {
         if let Some(dialogs) = &self.shared.browser().dialogs {

@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bu_actor::refuse_app_url;
+use bu_actor::{leads_to_app, refuse_app_url};
 use serde_json::{json, Value};
 
 use crate::{
@@ -272,7 +272,7 @@ impl Host {
         if !navigates {
             self.guard(cdp, tab).await?;
         }
-        let result = match method {
+        let mut result = match method {
             ANSWER => self.answer_dialog(cdp, tab, session, params, timeout).await,
             _ => {
                 self.unless_frozen(cdp, tab, session, method, params, timeout)
@@ -280,6 +280,9 @@ impl Host {
             }
         };
         if navigates {
+            if let Ok(done) = &mut result {
+                self.name_app_link(cdp, session, done).await;
+            }
             // Also without an answer: a page that takes long still comes. One that turned out to be
             // a download does not.
             let stays = matches!(&result, Ok(done) if done["errorText"] == "net::ERR_ABORTED");
@@ -294,6 +297,30 @@ impl Host {
             }
         }
         self.unless_blocked(cdp, tab, result).await
+    }
+
+    /// Chrome blames an administrator when a redirect led to another app, which this server stopped.
+    async fn name_app_link(&self, cdp: &Cdp, session: &str, done: &mut Value) {
+        if done["errorText"] != "net::ERR_BLOCKED_BY_ADMINISTRATOR" || !self.own() {
+            return;
+        }
+        // The answer comes a little before the error page, which knows the link.
+        let began = Instant::now();
+        while began.elapsed() < OPTIONAL {
+            let tree = cdp
+                .call(Some(session), "Page.getFrameTree", json!({}), OPTIONAL)
+                .await
+                .unwrap_or_default();
+            let frame = &tree["frameTree"]["frame"];
+            if frame["loaderId"] == done["loaderId"] {
+                let link = frame["unreachableUrl"].as_str().unwrap_or_default();
+                if refuse_app_url(link).is_err() {
+                    done["errorText"] = leads_to_app(link).into();
+                }
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// An open dialog freezes the page, so a call it holds fails within seconds and names the
