@@ -50,7 +50,7 @@ completion; a pydantic `type[T]` → a validated `T`**. `T` is bound to
     `prompt_cache_creation_tokens` (+ Anthropic 5m/1h cache-write splits),
     `prompt_image_tokens` (Google), `completion_tokens`, `total_tokens`, and a
     `pricing_multiplier` for provider-specific cost (e.g. Anthropic US-only
-    inference). Consumed by [`tokens/`](../../browser_use/tokens/) — see
+    inference). Consumed by [`tokens/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/tokens/) — see
     [10-cross-cutting-services.md](10-cross-cutting-services.md).
 
 ## Structured output: `SchemaOptimizer`

@@ -80,14 +80,14 @@ Package `browser_use/` measures **64,735 LOC**; the full repo including tests is
 | L2 SessionManager | [`browser/session_manager.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session_manager.py) | 911 | [01](01-cdp-transport-and-session-manager.md) |
 | L3 BrowserSession | [`browser/session.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py) | 4,046 | [01](01-cdp-transport-and-session-manager.md) |
 | L3 events/profile | [`browser/events.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/events.py) · [`profile.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/profile.py) | 667 · 1,288 | [02](02-event-bus-and-watchdogs.md) |
-| L4 watchdogs | [`browser/watchdogs/`](../../browser_use/browser/watchdogs/) (14 files) | ~9,300 | [02](02-event-bus-and-watchdogs.md) |
+| L4 watchdogs | [`browser/watchdogs/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/browser/watchdogs/) (14 files) | ~9,300 | [02](02-event-bus-and-watchdogs.md) |
 | L4 base | [`browser/watchdog_base.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdog_base.py) | 321 | [02](02-event-bus-and-watchdogs.md) |
 | L5 DOM | [`dom/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/service.py) · [`dom/serializer/serializer.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/serializer/serializer.py) · [`dom/views.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/views.py) | 1,174 · 1,290 · 1,041 | [03](03-dom-perception-pipeline.md) |
 | L6 Tools | [`tools/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tools/service.py) · [`tools/registry/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tools/registry/service.py) | 2,313 · 601 | [04](04-tools-and-action-registry.md) |
 | L7 Agent | [`agent/service.py`](../../browser_use/agent/service.py) · [`agent/views.py`](../../browser_use/agent/views.py) · [`agent/message_manager/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/message_manager/service.py) | 4,143 · 1,000 · 597 | [05](05-agent-control-loop.md) |
 | L8 LLM | [`llm/`](../../browser_use/llm/) (~17 providers) | 9,438 | [06](06-llm-provider-abstraction.md) |
 | MCP | [`mcp/`](../../browser_use/mcp/) | 2,129 | [07](07-mcp-integration.md) |
-| Actor | [`actor/`](../../browser_use/actor/) | 2,398 | [08](08-actor-scripting-api.md) |
+| Actor | [`actor/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/actor/) | 2,398 | [08](08-actor-scripting-api.md) |
 | Beta Rust bridge | [`beta/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/beta/service.py) | 6,800 | [11](11-beta-rust-bridge.md) |
 | Config/logging/CLI | [`config.py`](../../browser_use/config.py) · [`logging_config.py`](../../browser_use/logging_config.py) · [`cli.py`](../../browser_use/cli.py) | 525 · 328 · 323 | [09](09-configuration-logging-bootstrap.md) |
 | Satellites | `tokens/` · `filesystem/` · `sandbox/` · `skills/` · `sync/` · `telemetry/` | 1,133 · 941 · 842 · 749 · 524 · 271 | [10](10-cross-cutting-services.md) |
@@ -204,7 +204,7 @@ handling provider-divergent structured output + JSON repair via `SchemaOptimizer
   `browser_extract_content`, …; ~16 tools, 14 low-level + 2 LLM-backed). The **client**
   ([`mcp/client.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/client.py)) lets agents consume external MCP servers.
   Detail: [07-mcp-integration.md](07-mcp-integration.md).
-- **Actor** ([`actor/`](../../browser_use/actor/)) — an imperative, Playwright-shaped facade
+- **Actor** ([`actor/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/actor/)) — an imperative, Playwright-shaped facade
   ([`Page`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/page.py), [`Element`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/element.py)) that talks
   **directly** to `browser_session.cdp_client` (page.py:46), **bypassing the event bus**. It is the
   low-level scripting escape hatch. Detail: [08-actor-scripting-api.md](08-actor-scripting-api.md).
@@ -213,8 +213,8 @@ handling provider-divergent structured output + JSON repair via `SchemaOptimizer
 
 Cross-cutting concerns that hang off the core rather than sitting in the stack:
 config/logging/bootstrap ([09](09-configuration-logging-bootstrap.md)); token accounting
-([`tokens/`](../../browser_use/tokens/)); cloud sync ([`sync/`](../../browser_use/sync/)); a filesystem VFS
-([`filesystem/`](../../browser_use/filesystem/)); sandboxing ([`sandbox/`](../../browser_use/sandbox/));
+([`tokens/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/tokens/)); cloud sync ([`sync/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/sync/)); a filesystem VFS
+([`filesystem/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/filesystem/)); sandboxing ([`sandbox/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/sandbox/));
 telemetry ([`telemetry/`](../../browser_use/telemetry/)); and agent skills
 ([`skills/`](../../browser_use/skills/)). Detail: [10-cross-cutting-services.md](10-cross-cutting-services.md).
 

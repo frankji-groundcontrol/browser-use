@@ -114,7 +114,7 @@ Watchdogs are all instantiated and attached once, in order, by `BrowserSession.a
 
 ## The ~14 watchdogs and their wiring
 
-Fourteen `BaseWatchdog` subclasses exist in [`browser_use/browser/watchdogs/`](../../browser_use/browser/watchdogs/); `CrashWatchdog` is defined but currently commented out of `attach_all_watchdogs`. `StorageStateWatchdog`, `HarRecordingWatchdog`, and `CaptchaWatchdog` attach conditionally (on `user_data_dir`/`storage_state`, `record_har_path`, and captcha support respectively).
+Fourteen `BaseWatchdog` subclasses exist in [`browser_use/browser/watchdogs/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/browser/watchdogs/); `CrashWatchdog` is defined but currently commented out of `attach_all_watchdogs`. `StorageStateWatchdog`, `HarRecordingWatchdog`, and `CaptchaWatchdog` attach conditionally (on `user_data_dir`/`storage_state`, `record_har_path`, and captcha support respectively).
 
 | Watchdog | LISTENS_TO | EMITS | Responsibility |
 |---|---|---|---|

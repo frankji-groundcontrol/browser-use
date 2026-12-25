@@ -8,7 +8,7 @@
 
 Layer 5 turns a live Chromium tab into a compact, LLM-legible list of interactive elements. It does this in two halves: `DomService` fires four CDP calls in parallel and **fuses** the DOM tree, the accessibility (AX) tree, and the DOMSnapshot layout tree into one `EnhancedDOMTreeNode` graph keyed by `backendNodeId`; then a 5-stage `DOMTreeSerializer` culls that graph down to the elements worth clicking and emits the `selector_map` whose keys the LLM addresses directly.
 
-Everything here lives in [`browser_use/dom/`](../../browser_use/dom/) and is driven by [`DOMWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/dom_watchdog.py) (see [02-event-bus-and-watchdogs.md](02-event-bus-and-watchdogs.md)). The output feeds the tools layer ([04-tools-and-action-registry.md](04-tools-and-action-registry.md)) and the agent loop ([05-agent-control-loop.md](05-agent-control-loop.md)).
+Everything here lives in [`browser_use/dom/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/dom/) and is driven by [`DOMWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/dom_watchdog.py) (see [02-event-bus-and-watchdogs.md](02-event-bus-and-watchdogs.md)). The output feeds the tools layer ([04-tools-and-action-registry.md](04-tools-and-action-registry.md)) and the agent loop ([05-agent-control-loop.md](05-agent-control-loop.md)).
 
 ## The core contract: `selector_map` index == `backendNodeId`
 

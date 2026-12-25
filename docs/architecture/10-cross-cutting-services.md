@@ -59,7 +59,7 @@ object.__setattr__(llm, 'ainvoke', tracked_ainvoke)   # bypass Pydantic's frozen
 
 ## CloudSync + OAuth2 device-grant auth
 
-[`browser_use/sync/`](../../browser_use/sync/) implements event forwarding to the Browser Use cloud plus the OAuth2 **Device Authorization Grant** (RFC 8628) used to obtain an API token from a headless CLI.
+[`browser_use/sync/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/sync/) implements event forwarding to the Browser Use cloud plus the OAuth2 **Device Authorization Grant** (RFC 8628) used to obtain an API token from a headless CLI.
 
 > **Wiring status**: the `CloudSync` service and `DeviceAuthClient` are still present and importable (`from browser_use.sync import CloudSync`), but the Agent no longer instantiates them — `Agent.authenticate_cloud_sync()` ([agent/service.py:4025](../../browser_use/agent/service.py)) is now a stub that logs "Cloud sync has been removed" and returns `False`. The cloud **event models** in [`agent/cloud_events.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/cloud_events.py) (`CreateAgentSessionEvent`, `UpdateAgentTaskEvent`, …) still exist and defensively guard `agent.cloud_sync` with `hasattr`. Document the module as the reusable primitive it is; treat the agent-level integration as dormant.
 

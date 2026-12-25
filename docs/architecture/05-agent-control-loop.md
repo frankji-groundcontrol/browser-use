@@ -85,7 +85,7 @@ This is a deliberately **flat** context: rather than an ever-growing chat transc
 
 ## Prompt template selection
 
-`SystemPrompt` ([`prompts.py:28`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/prompts.py)) picks one of eight markdown templates in [`system_prompts/`](../../browser_use/agent/system_prompts/) from three booleans — `is_browser_use_model` (`'browser-use/'` in model name), `is_anthropic` (`isinstance(llm, ChatAnthropic)`), `flash_mode`/`use_thinking` — plus a special case for Anthropic 4.5 models (Opus/Haiku 4.5 need ≥4096-token prompts for prompt caching). Precedence: fine-tuned browser-use templates first, then Anthropic-4.5-flash, then flash-anthropic, then flash, then thinking vs. no-thinking. `override_system_message` bypasses template loading; `extend_system_message` appends. The message is created with `cache=True`.
+`SystemPrompt` ([`prompts.py:28`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/prompts.py)) picks one of eight markdown templates in [`system_prompts/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/agent/system_prompts/) from three booleans — `is_browser_use_model` (`'browser-use/'` in model name), `is_anthropic` (`isinstance(llm, ChatAnthropic)`), `flash_mode`/`use_thinking` — plus a special case for Anthropic 4.5 models (Opus/Haiku 4.5 need ≥4096-token prompts for prompt caching). Precedence: fine-tuned browser-use templates first, then Anthropic-4.5-flash, then flash-anthropic, then flash, then thinking vs. no-thinking. `override_system_message` bypasses template loading; `extend_system_message` appends. The message is created with `cache=True`.
 
 ## `multi_act` page-change guards
 
