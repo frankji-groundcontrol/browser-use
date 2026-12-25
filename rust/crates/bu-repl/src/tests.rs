@@ -29,6 +29,17 @@ fn heartbeat(name: &str) -> (std::path::PathBuf, String) {
     (path, code)
 }
 
+/// Returns once the cell runs. A loaded machine can take seconds to start Python.
+async fn started(path: &std::path::Path) {
+    let beats = async {
+        while std::fs::metadata(path).map_or(0, |file| file.len()) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let beats = tokio::time::timeout(LONG, beats).await;
+    beats.expect("the cell never ran");
+}
+
 async fn assert_stopped(path: &std::path::Path) {
     let size = || std::fs::metadata(path).map_or(0, |file| file.len());
     assert!(size() > 0, "the cell never ran");
@@ -263,6 +274,7 @@ async fn closing_kills_everything_the_cells_started() {
     let (path, code) = heartbeat("close");
     let running = repl.exec(&code, Duration::from_millis(800)).await;
     assert!(running.still_running, "{running:?}");
+    started(&path).await;
     let state = repl.session().as_ref().unwrap().state.path().to_owned();
     repl.close().await;
     assert!(!repl.is_running() && !state.exists());
@@ -280,6 +292,7 @@ async fn dropping_the_repl_kills_the_worker_and_its_directory() {
     let repl = repl(Mode::Mcp);
     let (path, code) = heartbeat("drop");
     repl.exec(&code, Duration::from_millis(800)).await;
+    started(&path).await;
     let state = repl.session().as_ref().unwrap().state.path().to_owned();
     assert!(state.exists());
     drop(repl);
@@ -418,8 +431,10 @@ async fn an_agent_cell_past_its_timeout_dies_with_its_children() {
 
     // Dropping the call has to stop the cell too.
     let (path, code) = heartbeat("cancel");
-    let cancelled = tokio::time::timeout(Duration::from_millis(900), run(&repl, &code)).await;
-    assert!(cancelled.is_err());
+    tokio::select! {
+        ended = run(&repl, &code) => panic!("{ended:?}"),
+        () = started(&path) => {}
+    }
     assert_stopped(&path).await;
 }
 

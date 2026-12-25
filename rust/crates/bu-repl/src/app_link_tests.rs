@@ -46,7 +46,7 @@ async fn a_tab_a_cell_opened_never_leaves_for_another_app() -> Result<()> {
         assert!(!cell.failed, "{open}: {}", cell.output);
         assert_eq!(
             cell.output,
-            "hit\n[The page tried to open ftp://nobody.invalid/ in another app; browser-use stopped it]",
+            "[The page tried to open ftp://nobody.invalid/ in another app; browser-use stopped it]\nhit\n",
             "{open}"
         );
     }
