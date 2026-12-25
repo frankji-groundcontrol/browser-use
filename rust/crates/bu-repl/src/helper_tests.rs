@@ -91,6 +91,50 @@ def answer(m, p):
 }
 
 #[tokio::test]
+async fn page_info_reports_a_dialog_that_opens_while_it_asks_the_page() {
+    let output = recorded(
+        "def answer(m, p): raise worker.ResponseTimeout('no answer')",
+        "seen = iter([None, {'type': 'alert', 'message': 'hi'}, None, None])\nworker._ask = lambda op, **f: next(seen)\nprint(page_info())\ntry: page_info()\nexcept RuntimeError as e: print(str(e)[:26])",
+    )
+    .await;
+    assert_eq!(
+        output,
+        "{'dialog': {'type': 'alert', 'message': 'hi'}}\nRuntime.evaluate timed out\n"
+    );
+}
+
+#[tokio::test]
+async fn an_upload_through_the_page_removes_its_parts_once() {
+    let output = recorded(
+        r#"
+fails, count = None, 1
+def answer(m, p):
+    code = p['functionDeclaration']
+    if 'this.type' in code: return {'result': {'value': 'file'}}
+    if code == fails: raise RuntimeError('lost connection')
+    return {'result': {'value': count if code == worker._SET else None}}
+"#,
+        r#"
+import tempfile
+path = Path(tempfile.mkdtemp()) / 'a.txt'
+path.write_bytes(b'hello')
+names = {worker._PUT: 'put', worker._SET: 'set'}
+for fails, count in ((None, 1), (None, 0), (None, None), (worker._PUT, 1), (worker._SET, 1)):
+    calls.clear()
+    try: result = worker._set_files(None, 'NODE', path, through_page=True)
+    except RuntimeError as e: result = e
+    print(result, [names.get(p['functionDeclaration'], 'delete') for _, _, _, p in calls[1:]])
+"#,
+    )
+    .await;
+    assert_eq!(
+        output,
+        "1 ['put', 'set']\n0 ['put', 'set']\nNone ['put', 'set', 'delete']\n\
+         lost connection ['put', 'delete']\nlost connection ['put', 'set', 'delete']\n"
+    );
+}
+
+#[tokio::test]
 async fn a_hidden_tab_is_activated_only_when_its_capture_times_out() {
     let answers = r#"
 state, stalls = 'visible', False

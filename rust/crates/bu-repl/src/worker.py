@@ -647,13 +647,16 @@ def _set_files(session, node, path, through_page=False):
     files = [Path(p).read_bytes() for p in paths]
     key = f'__buUpload{os.urandom(4).hex()}'
     parts = [(i, n, at) for i, data in enumerate(files) for n, at in enumerate(range(0, len(data), UPLOAD_PART))]
+    set_count = None
     try:
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             list(pool.map(lambda p: call(_PUT, key, *p[:2], base64.b64encode(files[p[0]][p[2] : p[2] + UPLOAD_PART]).decode()), parts))
-        return call(_SET, key, [[Path(p).name, mimetypes.guess_type(p)[0] or 'application/octet-stream'] for p in paths])
+        set_count = call(_SET, key, [[Path(p).name, mimetypes.guess_type(p)[0] or 'application/octet-stream'] for p in paths])
+        return set_count
     finally:
-        with contextlib.suppress(Exception):
-            call('function (key) { delete this.ownerDocument.defaultView[key] }', key)
+        if set_count is None:  # else _SET removed the parts
+            with contextlib.suppress(Exception):
+                call('function (key) { delete this.ownerDocument.defaultView[key] }', key)
 
 
 def upload_file(target, path):
