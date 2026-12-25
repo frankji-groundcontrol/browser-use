@@ -38,9 +38,11 @@ marked "vendored change":
 A nested answer such as that of `DOM.getDocument` still does not parse when the page is
 nested about 60 elements deep: `serde_json` reads 128 levels, an element takes two, and
 from about 140 elements Chrome itself refuses to write it. Lifting the limit is therefore
-not enough. Since 2026-12-26 nothing here needs such an answer. `browser_get_state` reads
-`DOM.getFlattenedDocument`, a list, and `browser_get_html` no longer uses
-`Page::find_element`, which asks for 100 levels below the element. A cell that asks for a
+not enough. Since 2026-12-26 nothing here needs such an answer for elements.
+`browser_get_state` reads `DOM.getFlattenedDocument`, a list, and `browser_get_html` no
+longer uses `Page::find_element`, which asks for 100 levels below the element. Frames are
+still limited: `Page.getFrameTree`, which names the document a page shows, cannot be read
+from 61 frames inside one another, and then `browser_get_state` fails. A cell that asks for a
 nested answer fails at once and is told what to use. Chrome calls the list deprecated. Its
 successor `DOMSnapshot` is no replacement: it puts slotted nodes below their slot and
 leaves out the insides of form controls.
