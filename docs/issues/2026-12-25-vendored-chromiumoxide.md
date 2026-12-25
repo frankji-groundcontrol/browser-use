@@ -30,11 +30,15 @@ marked "vendored change":
    listener for [links to other apps](2026-12-25-app-links-swallow-clicks.md). Frames get it
    on their own sessions.
 
-An answer to `DOM.getDocument` still does not parse when the page is nested about 60
-elements deep: `serde_json` stops at 128 levels. `browser_get_state` then fails at once,
-where it used to wait 30 s first. A cell that asks for the whole document still waits
-for its time limit, because `bu-repl` reads answers with the same limit. Lifting it is
-not enough: reading nodes nested that deep overflowed a 2 MB stack in a debug build.
+A nested answer such as that of `DOM.getDocument` still does not parse when the page is
+nested about 60 elements deep: `serde_json` reads 128 levels, an element takes two, and
+from about 140 elements Chrome itself refuses to write it. Lifting the limit is therefore
+not enough. Since 2026-12-26 nothing here needs such an answer. `browser_get_state` reads
+`DOM.getFlattenedDocument`, a list, and `browser_get_html` no longer uses
+`Page::find_element`, which asks for 100 levels below the element. A cell that asks for a
+nested answer fails at once and is told what to use. Chrome calls the list deprecated. Its
+successor `DOMSnapshot` is no replacement: it puts slotted nodes below their slot and
+leaves out the insides of form controls.
 
 All have to be made inside the crate. Releases 0.8.0, 0.9.0 and 0.9.1 exist; whether
 they contain any of the fixes was not checked.

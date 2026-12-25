@@ -10,12 +10,12 @@ use std::{
     },
 };
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chromiumoxide::{
     browser::{Browser, BrowserConfig, BrowserConfigBuilder},
     cdp::browser_protocol::{
         browser::{GrantPermissionsParams, PermissionType, ResetPermissionsParams},
-        dom::{BackendNodeId, GetContentQuadsParams, GetDocumentParams, ResolveNodeParams},
+        dom::{BackendNodeId, GetContentQuadsParams, ResolveNodeParams},
         dom_debugger::GetEventListenersParams,
         dom_snapshot::CaptureSnapshotParams,
         emulation::{
@@ -42,6 +42,7 @@ mod ax_tree;
 mod capture;
 mod discovery;
 mod dom;
+mod dom_tree;
 mod downloads;
 mod element_info;
 mod geometry;
@@ -91,8 +92,8 @@ use discovery::{
 };
 use dom::{
     apply_bounding_box_containment_filter, apply_paint_order_occlusion_filter,
-    collect_enhanced_dom_nodes, collect_frame_ids, collect_interactive_elements,
-    is_click_like_event, merge_snapshot, visible_backend_node_ids, REQUIRED_COMPUTED_STYLES,
+    collect_enhanced_dom_nodes, collect_interactive_elements, frame_ids, is_click_like_event,
+    merge_snapshot, visible_backend_node_ids, REQUIRED_COMPUTED_STYLES,
 };
 
 /// Browser launch options used by the thin CDP session wrapper.
@@ -880,15 +881,22 @@ impl BrowserPage {
     /// Returns full page HTML, or one selected element's outer HTML.
     pub async fn html(&self, selector: Option<&str>) -> Result<String> {
         if let Some(selector) = selector {
-            return self
-                .page
-                .find_element(selector)
+            // Not `find_element`: it also asks for 100 levels of what is below the element.
+            let script = format!(
+                "document.querySelector({})?.outerHTML ?? ''",
+                serde_json::Value::from(selector)
+            );
+            let html: String = self
+                .read(&script)
                 .await
-                .with_context(|| format!("no element found for selector: {selector}"))?
-                .outer_html()
-                .await
-                .context("failed to read element outer HTML")?
-                .with_context(|| format!("no element found for selector: {selector}"));
+                .with_context(|| format!("failed to look up the selector: {selector}"))?
+                .into_value()
+                .context("failed to decode the element's HTML")?;
+            ensure!(
+                !html.is_empty(),
+                "no element found for selector: {selector}"
+            );
+            return Ok(html);
         }
 
         self.content().await
@@ -1098,13 +1106,7 @@ impl BrowserPage {
 
     /// Builds a selector map from fused DOM, DOMSnapshot, and AX trees.
     pub async fn selector_map(&self) -> Result<Vec<SelectorMapElement>> {
-        let dom_tree = self
-            .page
-            .execute(GetDocumentParams::builder().depth(-1).pierce(true).build())
-            .await
-            .context("failed to read flattened DOM")?
-            .result
-            .root;
+        let dom_tree = self.dom_tree().await?;
         let snapshot = self
             .page
             .execute(
@@ -1144,9 +1146,7 @@ impl BrowserPage {
                 .entry(self.page.target_id().inner().clone())
                 .or_default(),
         );
-        let mut frame_ids = Vec::new();
-        collect_frame_ids(&dom_tree, &mut frame_ids);
-        for frame_id in std::iter::once(None).chain(frame_ids.into_iter().map(Some)) {
+        for frame_id in std::iter::once(None).chain(frame_ids(&dom_tree).into_iter().map(Some)) {
             match self.page.execute(GetFullAxTree { frame_id }).await {
                 Ok(tree) => merge_ax_tree(&tree.result, &mut enhanced_nodes),
                 Err(err) => {
