@@ -1,5 +1,5 @@
 //! `browser_exec` through the real binary: what reaches the protocol stream, and what is left
-//! running once the server is gone. Needs `python3`, no browser.
+//! running once the server is gone. Needs `python3`; only the last test needs a browser.
 #![cfg(unix)]
 
 use std::{
@@ -71,6 +71,18 @@ impl Server {
         let result = self.reply()["result"].take();
         let text = result["content"][0]["text"].as_str().unwrap().to_owned();
         (text, result["isError"] == true)
+    }
+
+    /// The result of a tool that must not fail.
+    #[cfg(feature = "live-chrome")]
+    fn tool(&mut self, name: &str, arguments: Value) -> Value {
+        self.send(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": name, "arguments": arguments}}));
+        let mut reply = self.reply();
+        assert!(
+            reply["result"].is_object() && reply["result"]["isError"] != true,
+            "{name}: {reply}"
+        );
+        reply["result"].take()
     }
 
     fn tools(&mut self) -> Vec<String> {
@@ -217,4 +229,71 @@ fn page_text_prints_whatever_the_locale_is() {
     let mut server = Server::start(&[("LC_ALL", "en_US.ISO8859-1"), ("LANG", "C")]);
     let code = "import subprocess, sys\nprint('日本語 \u{1F642}')\nprint(subprocess.run([sys.executable, '-c', 'print(\"é 日本\")'], capture_output=True).stdout.decode())";
     assert_eq!(server.exec(code).0, "日本語 \u{1F642}\né 日本\n\n");
+}
+
+/// Headless unless `BROWSER_USE_HEADLESS=false`: CI runs it both ways.
+#[cfg(feature = "live-chrome")]
+#[test]
+fn a_session_works_over_stdio_headless_or_in_a_window() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            // Side by side: Chrome also opens connections that it sends nothing on.
+            std::thread::spawn(move || {
+                let _ = std::io::Read::read(&mut stream, &mut [0; 4096]);
+                let body = "<title>First</title><input id=i>\
+                    <button onclick=\"navigator.clipboard.writeText('copied ' + i.value)\">Copy</button>\
+                    <button onclick=\"document.title = confirm('Sure?')\">Ask</button>";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    let mut server = Server::start(&[]);
+    server.tool("browser_navigate", json!({"url": url}));
+    let state = server.tool("browser_get_state", json!({}));
+    let elements = state["structuredContent"]["interactive_elements"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(elements, 3, "{state}");
+
+    server.tool("browser_type", json!({"index": 0, "text": "caf\u{e9}"}));
+    server.tool("browser_click", json!({"index": 1}));
+    let copied = server.tool("browser_read_clipboard", json!({}));
+    assert!(copied.to_string().contains("copied caf\u{e9}"), "{copied}");
+    let asked = server.tool("browser_click", json!({"index": 2}));
+    let answer = r#"[dialog confirm] \"Sure?\" (accepted)"#;
+    assert!(asked.to_string().contains(answer), "{asked}");
+
+    let shot = server.tool("browser_screenshot", json!({}));
+    let mut blocks = shot["content"].as_array().unwrap().iter();
+    let image = blocks.find_map(|block| block["data"].as_str()).unwrap();
+    assert!(image.starts_with("/9j/"), "not a JPEG");
+
+    let (page, failed) = server.exec(
+        "page = page_info(); print(page['title'], page['w'] > 300, page['h'] > 300, 'Headless' in js('navigator.userAgent'))",
+    );
+    let window = std::env::var("BROWSER_USE_HEADLESS").is_ok_and(|value| value == "false");
+    let expected = format!("true True True {}\n", if window { "False" } else { "True" });
+    assert_eq!((page, failed), (expected, false));
+
+    let second = "data:text/html,<title>Second</title>";
+    server.tool("browser_navigate", json!({"url": second, "new_tab": true}));
+    let tabs = server.tool("browser_list_tabs", json!({}));
+    let tabs: Value = serde_json::from_str(tabs["content"][0]["text"].as_str().unwrap()).unwrap();
+    let title = |tab: &Value| (tab["title"].clone(), tab["active"].clone());
+    let tabs = tabs.as_array().unwrap();
+    let mut titles: Vec<_> = tabs.iter().map(title).collect();
+    titles.sort_by_key(|(title, _)| title.to_string());
+    assert_eq!(
+        titles,
+        [
+            (json!("Second"), json!(true)),
+            (json!("true"), json!(false))
+        ]
+    );
+    let first = tabs.iter().find(|tab| tab["active"] == false).unwrap();
+    server.tool("browser_switch_tab", json!({"tab_id": first["id"]}));
+    assert_eq!(server.exec("print(page_info()['title'])").0, "true\n");
 }
