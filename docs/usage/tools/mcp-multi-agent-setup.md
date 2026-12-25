@@ -16,9 +16,10 @@ tools.
 
 ## The tool surface
 
-`browser-use-rs --mcp` speaks MCP over stdio and exposes **21 tools** — 15 with
-names/schemas byte-identical to the Python server, `browser_type` (Python's
-schema plus a coordinate mode, so `index` is optional), and 5 additions:
+`browser-use-rs --mcp` speaks MCP over stdio and exposes **22 tools** — 15 with
+names/schemas byte-identical to the Python 0.x server, `browser_type` (Python's
+schema plus a coordinate mode, so `index` is optional), 5 additions, and
+upstream 1.0's `browser_exec`:
 
 - **14 low-level primitives** — `browser_navigate`, `browser_click`,
   `browser_type`, `browser_get_state`, `browser_get_html`, `browser_screenshot`,
@@ -39,6 +40,16 @@ schema plus a coordinate mode, so `index` is optional), and 5 additions:
   button), and `browser_select_option` (drive native `<select>` dropdowns, which
   cannot be opened by synthetic mouse clicks under CDP). See
   [browser-sessions-and-login.md](browser-sessions-and-login.md).
+
+- **`browser_exec`** — Python in a persistent namespace on the same browser and
+  tab, for loops, extraction, uploads, dialogs, iframes and raw CDP. Needs
+  `python3` 3.9 or newer on the server's `PATH`; no LLM key. A call replies within
+  50 s; code still running keeps running, and `code: ""` waits for it.
+
+> **`browser_exec` runs arbitrary code as you**, with your files and network. A
+> client that already auto-approves every `browser-use` tool approves this one too
+> after an upgrade: review those rules first, or set
+> `BROWSER_USE_DISABLE_EXEC=true` to remove the tool.
 
 ### Flutter Web and canvas pages
 
@@ -197,6 +208,7 @@ Browser-side settings are unchanged:
 | `BROWSER_USE_BLOCK_IP_ADDRESSES` | `true` to reject bare-IP navigation (SSRF hardening). |
 | `BROWSER_USE_CDP_URL` | Attach to an already-running Chrome instead of launching one. |
 | `BROWSER_USE_USER_DATA_DIR` | Reuse a profile across runs so logins survive. |
+| `BROWSER_USE_DISABLE_EXEC` | `true` removes `browser_exec`, which runs Python as the user. |
 
 > **Removed 2026-08-27.** `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`,
 > `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `MODEL_PROVIDER`,

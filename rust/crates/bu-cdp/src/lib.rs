@@ -45,11 +45,13 @@ mod dom;
 mod geometry;
 mod input;
 mod keys;
+mod repl;
 mod security;
 
 use geometry::Rect;
 use keys::{editing_command_events, plan_key_press, KeyEvent, KeyPhase};
 
+pub use repl::BrowserKind;
 pub use security::UrlPolicy;
 
 /// Above this many visible nodes, skip the per-node JS click-listener probe in

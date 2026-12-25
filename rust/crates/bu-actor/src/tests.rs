@@ -181,8 +181,13 @@ async fn cached_page_recovers_after_owned_browser_disconnect() -> Result<()> {
     browser_actor.page = Some(page);
     let (tx, rx) = mpsc::channel(4);
     let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
+    let shared = browser_actor.shared.clone();
     tokio::spawn(browser_actor.run(rx, shutdown_rx));
-    let actor = ActorHandle { tx, shutdown_tx };
+    let actor = ActorHandle {
+        tx,
+        shutdown_tx,
+        shared,
+    };
 
     let recovered =
         tokio::time::timeout(std::time::Duration::from_secs(10), actor.page_state()).await?;
