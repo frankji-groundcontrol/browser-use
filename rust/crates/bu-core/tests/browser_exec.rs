@@ -162,7 +162,7 @@ fn a_missing_python_or_browser_is_one_line_and_leaves_the_other_tools() {
     let empty = scratch("empty-path");
     std::fs::create_dir_all(&empty).unwrap();
     let mut server = Server::start(&[("PATH", empty.to_str().unwrap())]);
-    assert_eq!(server.tools().len(), 22);
+    assert_eq!(server.tools().len(), 23);
     let (text, failed) = server.exec("print(1)");
     assert!(failed);
     assert_eq!(text, "Error: there is no python3 on this server's PATH. Install Python 3.9 or newer, or start the server with a PATH that has it");
@@ -201,7 +201,7 @@ fn a_missing_python_or_browser_is_one_line_and_leaves_the_other_tools() {
 fn the_tool_can_be_switched_off() {
     let mut server = Server::start(&[("BROWSER_USE_DISABLE_EXEC", "true")]);
     let tools = server.tools();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 22);
     assert!(!tools.contains(&"browser_exec".to_owned()));
     let (text, failed) = server.exec("print(1)");
     assert!(

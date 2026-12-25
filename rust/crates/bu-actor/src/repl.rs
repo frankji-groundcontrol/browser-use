@@ -2,11 +2,11 @@
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, PoisonError, RwLock,
+    Arc, Mutex, PoisonError, RwLock,
 };
 
 use anyhow::{anyhow, Result};
-use bu_cdp::{BrowserKind, BrowserLaunchOptions, BrowserPage, UrlPolicy};
+use bu_cdp::{BrowserKind, BrowserLaunchOptions, BrowserPage, DialogSwitch, UrlPolicy};
 
 use crate::{ActorHandle, BrowserActor, Command};
 
@@ -15,6 +15,14 @@ use crate::{ActorHandle, BrowserActor, Command};
 pub(crate) struct Shared {
     policy: Arc<RwLock<UrlPolicy>>,
     page_changed: Arc<AtomicBool>,
+    dialogs: Arc<Mutex<Dialogs>>,
+}
+
+#[derive(Debug, Default)]
+struct Dialogs {
+    held: bool,
+    /// Of the browser in use.
+    switch: Option<DialogSwitch>,
 }
 
 impl Shared {
@@ -24,6 +32,13 @@ impl Shared {
 
     pub fn take_page_changed(&self) -> bool {
         self.page_changed.swap(false, Ordering::SeqCst)
+    }
+
+    /// Applies the choice in force to a browser that was just launched, and later ones to it.
+    pub fn watch_dialogs(&self, switch: DialogSwitch) {
+        let mut dialogs = self.dialogs.lock().unwrap_or_else(PoisonError::into_inner);
+        switch.accept(!dialogs.held);
+        dialogs.switch = Some(switch);
     }
 }
 
@@ -68,6 +83,18 @@ impl ActorHandle {
     pub fn policy(&self) -> UrlPolicy {
         let policy = self.shared.policy.read();
         policy.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether JavaScript dialogs stay open for the caller to answer. Otherwise they are accepted
+    /// as they open; letting go accepts one still open. Does not queue: a dialog can be what the
+    /// running command is waiting for.
+    pub fn hold_dialogs(&self, held: bool) {
+        let dialogs = &self.shared.dialogs;
+        let mut dialogs = dialogs.lock().unwrap_or_else(PoisonError::into_inner);
+        dialogs.held = held;
+        if let Some(switch) = &dialogs.switch {
+            switch.accept(!held);
+        }
     }
 
     /// Tells the actor that somebody else acted on the page, so an element index from an earlier

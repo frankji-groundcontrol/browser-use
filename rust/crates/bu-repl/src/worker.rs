@@ -109,9 +109,6 @@ impl Worker {
                             running
                                 .cells
                                 .remove(&message["n"].as_u64().unwrap_or_default());
-                            if running.cells.is_empty() {
-                                host.hold_dialogs(false);
-                            }
                         }),
                         "collected" => {
                             let id = message["id"].as_u64().unwrap_or_default();
@@ -134,7 +131,7 @@ impl Worker {
                         }
                     }
                 }
-                host.hold_dialogs(false);
+                host.actor.hold_dialogs(false);
                 lock(&collects).clear();
                 running.send_modify(|running| running.exited = true);
             }
@@ -220,7 +217,7 @@ impl Worker {
         lock(&self.killed).get_or_insert(tell);
         self.kill_group();
         self.tasks.iter().for_each(JoinHandle::abort);
-        self.host.hold_dialogs(false);
+        self.host.actor.hold_dialogs(false);
         self.running.send_modify(|running| running.exited = true);
     }
 

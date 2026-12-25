@@ -89,10 +89,16 @@ fn parse(arguments: Option<&Map<String, Value>>) -> Result<Arguments, String> {
         run.use_vision = use_vision;
     }
     // Read as "no limits", a mistyped list would let the agent go anywhere.
-    let allowed_domains: Option<Vec<String>> = given("allowed_domains")
+    let mut allowed_domains: Option<Vec<String>> = given("allowed_domains")
         .map(|domains| serde_json::from_value(domains.clone()))
         .transpose()
         .map_err(|_| "allowed_domains must be a list of strings")?;
+    for pattern in allowed_domains.iter_mut().flatten() {
+        *pattern = pattern.trim().to_owned();
+        if pattern.is_empty() {
+            return Err("allowed_domains must not contain an empty pattern".to_owned());
+        }
+    }
     Ok(Arguments {
         run,
         model: optional_str(arguments, "model").map(str::to_owned),
@@ -141,7 +147,9 @@ impl BrowserUseMcpServer {
         let restore = match allowed_domains {
             Some(domains) => match self.actor.get_policy().await {
                 Ok(base) => {
+                    // An explicit list holds even where security is off by default.
                     let scoped = bu_actor::BrowserUrlPolicy {
+                        disable_security: false,
                         allowed_domains: domains,
                         ..base.clone()
                     };

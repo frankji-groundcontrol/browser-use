@@ -20,20 +20,29 @@ use tokio::task::JoinSet;
 #[cfg(feature = "live-chrome")]
 use tokio::time::{timeout, Duration};
 
+#[cfg(feature = "live-chrome")]
+mod capture;
 #[path = "extract_tests.rs"]
 mod extract_tests;
+#[cfg(feature = "live-chrome")]
+mod forms;
+#[cfg(feature = "live-chrome")]
+mod page_events;
+
+/// The one place that states how many tools the server lists.
+const TOOL_COUNT: usize = 23;
 
 #[test]
-fn tools_list_returns_22_low_level_tools() {
+fn tools_list_returns_the_low_level_tools() {
     let tools = low_level_tools();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
 
     // Python has 16 tools; 15 are byte-identical here and browser_type extends
     // its schema with coordinate mode (index is no longer required).
     // browser_set_viewport, browser_read_clipboard, browser_select_option,
-    // browser_paste_at_coordinates, and browser_press_key are this fork's
-    // deliberate additions. browser_exec is upstream 1.0's.
-    assert_eq!(tools.len(), 22);
+    // browser_paste_at_coordinates, browser_press_key, and browser_upload_file
+    // are this fork's deliberate additions. browser_exec is upstream 1.0's.
+    assert_eq!(tools.len(), TOOL_COUNT);
     assert_eq!(
         names,
         [
@@ -43,6 +52,7 @@ fn tools_list_returns_22_low_level_tools() {
             "browser_paste_at_coordinates",
             "browser_press_key",
             "browser_select_option",
+            "browser_upload_file",
             "browser_get_state",
             "browser_extract_content",
             "browser_get_html",
@@ -172,6 +182,7 @@ fn read_only_tools_carry_read_only_hint_annotations() {
         "browser_paste_at_coordinates",
         "browser_press_key",
         "browser_select_option",
+        "browser_upload_file",
         "browser_scroll",
         "browser_go_back",
         "browser_switch_tab",
@@ -1139,12 +1150,13 @@ async fn coordinate_only_click_flips_positioned_button_state() -> anyhow::Result
 #[cfg(feature = "live-chrome")]
 async fn new_tab_click_on_link_opens_resolved_url() -> anyhow::Result<()> {
     let server = BrowserUseMcpServer::new();
-    let base = "https://example.com/base/index.html";
+    let host = page_events::serve(&[("/base/next/page.html", "", "200 OK", "<title>Next</title>")])
+        .await?;
 
     server
             .call_browser_tool(call(
                 "browser_navigate",
-                json!({"url": format!("data:text/html,<base href='{base}'><title>Links</title><a href='next/page.html'>Next</a>")}),
+                json!({"url": format!("data:text/html,<base href='{host}/base/index.html'><title>Links</title><a href='next/page.html'>Next</a>")}),
             ))
             .await?;
 
@@ -1169,7 +1181,7 @@ async fn new_tab_click_on_link_opens_resolved_url() -> anyhow::Result<()> {
         .await?;
     assert_eq!(
         text_content(&result),
-        "Clicked element 0 and opened in new tab https://example.com/..."
+        format!("Clicked element 0 and opened in new tab {}...", &host[..20])
     );
 
     let tabs = server
@@ -1180,7 +1192,7 @@ async fn new_tab_click_on_link_opens_resolved_url() -> anyhow::Result<()> {
     assert_eq!(tabs.len(), 2);
     assert!(tabs.iter().any(|tab| tab["url"]
         .as_str()
-        .is_some_and(|url| url == "https://example.com/base/next/page.html")));
+        .is_some_and(|url| url == format!("{host}/base/next/page.html"))));
 
     Ok(())
 }
@@ -2012,7 +2024,8 @@ async fn press_key_treats_a_lone_plus_as_a_key_not_a_combo() -> anyhow::Result<(
         .await?;
 
     let seen = server.actor().evaluate("window.seen.join(',')").await?;
-    assert_eq!(seen, json!("+,Shift/shift,+/shift"));
+    // A lone "+" brings its Shift along, as on a US keyboard.
+    assert_eq!(seen, json!("+/shift,Shift/shift,+/shift"));
 
     Ok(())
 }
@@ -3065,7 +3078,7 @@ async fn delayed_coordinate_copy_is_visible_to_clipboard_reader() -> anyhow::Res
 /// Runs without the `live-chrome` feature: these paths reject or format before the
 /// actor is touched, so no browser is launched.
 mod without_chrome {
-    use super::super::{masked_typed_text, BrowserUseMcpServer};
+    use super::super::{browser_tool_error, masked_typed_text, typed_message, BrowserUseMcpServer};
     use rmcp::model::{CallToolRequestParams, ErrorCode};
     use serde_json::{json, Map, Value};
 
@@ -3092,6 +3105,79 @@ mod without_chrome {
                 error.message
             );
         }
+    }
+
+    #[test]
+    fn a_tool_error_carries_its_cause() {
+        let error = anyhow::anyhow!("net::ERR_CONNECTION_REFUSED").context("failed to navigate");
+        let result = browser_tool_error("browser_navigate failed", error);
+        assert_eq!(result.is_error, Some(true));
+        assert!(matches!(
+            result.content.first(),
+            Some(rmcp::model::ContentBlock::Text(text)) if text.text
+                == "browser_navigate failed: failed to navigate: net::ERR_CONNECTION_REFUSED"
+        ));
+    }
+
+    #[tokio::test]
+    async fn uploads_need_paths_and_one_target() {
+        let server = BrowserUseMcpServer::new();
+        for (arguments, named) in [
+            (json!({"index": 1}), "paths"),
+            (json!({"index": 1, "paths": []}), "paths"),
+            (json!({"index": 1, "paths": "a.txt"}), "paths"),
+            (json!({"index": 1, "paths": ["a.txt", 2]}), "paths"),
+            (json!({"paths": ["a.txt"]}), "index or selector"),
+            (
+                json!({"index": 1, "selector": "input", "paths": ["a.txt"]}),
+                "index or selector",
+            ),
+            (json!({"index": -1, "paths": ["a.txt"]}), "index"),
+        ] {
+            let Value::Object(object) = arguments.clone() else {
+                unreachable!("object literal")
+            };
+            let error = server
+                .call_browser_tool(
+                    CallToolRequestParams::new("browser_upload_file").with_arguments(object),
+                )
+                .await
+                .expect_err("invalid arguments");
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{arguments}");
+            assert!(error.message.contains(named), "{}", error.message);
+        }
+    }
+
+    #[test]
+    fn a_read_back_never_shows_what_the_echo_hides() {
+        for (text, sensitive, shown, want) in [
+            ("Zurich", false, None, "Typed 'Zurich' into element 2"),
+            (
+                "Zurich",
+                false,
+                Some("Zur"),
+                "Typed 'Zurich' into element 2 (field now shows \"Zur\")",
+            ),
+            (
+                "person@example.com",
+                false,
+                Some("person@"),
+                "Typed <email> into element 2 (field now shows <7 characters, hidden>)",
+            ),
+            (
+                "hunter2",
+                true,
+                Some("hunt"),
+                "Typed <7 characters, hidden> into element 2 (field now shows <4 characters, hidden>)",
+            ),
+        ] {
+            assert_eq!(typed_message(2, text, sensitive, shown), want);
+        }
+        let long = typed_message(0, "x", false, Some(&"é".repeat(61)));
+        assert!(
+            long.ends_with(&format!("\"{}…\")", "é".repeat(60))),
+            "{long}"
+        );
     }
 
     #[test]

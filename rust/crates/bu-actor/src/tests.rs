@@ -197,6 +197,43 @@ async fn cached_page_recovers_after_owned_browser_disconnect() -> Result<()> {
     Ok(())
 }
 
+/// An actor whose browser has ended since its last command.
+#[cfg(feature = "live-chrome")]
+async fn actor_with_a_dead_browser() -> Result<BrowserActor> {
+    let session = BrowserSession::launch_headless().await?;
+    let page = session.primary_page().await?;
+    session.close().await?;
+    let mut actor = BrowserActor::new(None);
+    actor.session = Some(session);
+    actor.page = Some(page);
+    Ok(actor)
+}
+
+#[tokio::test]
+#[cfg(feature = "live-chrome")]
+async fn a_lost_browser_is_named_once() -> Result<()> {
+    let page = "data:text/html,<title>After</title><button>Go</button>";
+    // An index from the old browser: the error says why it is gone.
+    let mut actor = actor_with_a_dead_browser().await?;
+    let clicked = actor.click(0, false).await.unwrap_err().to_string();
+    actor.navigate(page, false).await?;
+    let after_click = actor.take_notices();
+    actor.click(0, false).await?;
+    actor.close_all().await?;
+    assert_eq!(clicked, RELAUNCHED);
+    assert_eq!(after_click, Vec::<String>::new());
+
+    // A command that works in the new browser reports it alongside.
+    let mut actor = actor_with_a_dead_browser().await?;
+    actor.navigate(page, false).await?;
+    let first = actor.get_state(false).await?.notices;
+    let second = actor.get_state(false).await?.notices;
+    actor.close_all().await?;
+    assert_eq!(first, [RELAUNCHED]);
+    assert_eq!(second, Vec::<String>::new());
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg(feature = "live-chrome")]
 async fn invalid_native_input_keeps_the_existing_value() -> Result<()> {

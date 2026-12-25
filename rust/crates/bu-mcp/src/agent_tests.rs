@@ -99,6 +99,10 @@ async fn arguments_that_cannot_be_meant_are_refused_before_a_browser_starts() {
             json!({"task": "t", "allowed_domains": ["a.com", 1]}),
             "must be a list of strings",
         ),
+        (
+            json!({"task": "t", "allowed_domains": ["a.com", " "]}),
+            "must not contain an empty pattern",
+        ),
     ] {
         let refused = server.call_browser_tool(request(arguments.clone())).await;
         let refused = refused.expect_err(&arguments.to_string());
@@ -126,6 +130,8 @@ async fn arguments_that_cannot_be_meant_are_refused_before_a_browser_starts() {
         (3, false, false)
     );
     assert_eq!(set.run.judge_context.as_deref(), Some("c"));
+    let limited = parsed(json!({"task": "t", "allowed_domains": [" a.com", "*.b.org"]}));
+    assert_eq!(limited.allowed_domains.unwrap(), ["a.com", "*.b.org"]);
 }
 
 #[tokio::test]

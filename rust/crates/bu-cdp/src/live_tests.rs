@@ -28,7 +28,7 @@ async fn page_helpers_return_html_screenshot_scroll_and_history() -> anyhow::Res
     assert_eq!(html, "<main id=\"app\"><p>one</p></main>");
 
     let screenshot = page
-        .screenshot_image(false, crate::ScreenshotFormat::Jpeg)
+        .screenshot_image(false, crate::ScreenshotFormat::Jpeg, None)
         .await?;
     assert!(screenshot.starts_with(b"\xff\xd8\xff"));
 
@@ -523,6 +523,9 @@ async fn state_survives_script_navigation_under_cpu_load() -> anyhow::Result<()>
         atomic::{AtomicBool, Ordering},
         Arc,
     };
+    // Started before the load: Chrome itself can need longer than the launch timeout.
+    let session = BrowserSession::launch_headless().await?;
+    let page = session.new_page().await?;
     let stop = Arc::new(AtomicBool::new(false));
     let hogs: Vec<_> = (0..std::thread::available_parallelism()?.get() * 2)
         .map(|_| {
@@ -558,8 +561,6 @@ async fn state_survives_script_navigation_under_cpu_load() -> anyhow::Result<()>
                 );
             }
         });
-        let session = BrowserSession::launch_headless().await?;
-        let page = session.new_page().await?;
         page.navigate(&format!("{origin}/start")).await?;
         for round in 0..10 {
             let target = format!("{origin}/round-{round}");
@@ -675,18 +676,20 @@ async fn the_initial_tab_is_focused_before_typing_by_index() -> anyhow::Result<(
 // same Chromium starts without it. Session A only launches the browser; session B
 // attaches and reaches the initial tab through `switch_tab`, the path that has to
 // turn emulation on. (`new_page` tabs report focus natively, so it has no such test.)
+// Needs full Chrome: newer headless shells start without a tab.
 #[tokio::test]
 async fn switch_tab_focuses_a_tab_this_session_never_drove() -> anyhow::Result<()> {
     let launcher = BrowserSession::launch_headless().await?;
-    let ws = launcher.browser.lock().await.websocket_address().clone();
-    let session = BrowserSession::attach(&ws).await?;
-    let initial = session
-        .tabs(None)
-        .await?
-        .into_iter()
-        .next()
-        .expect("the launched browser has an initial tab")
-        .id;
+    // `tabs` leaves emulation alone, unlike `primary_page`.
+    let mut tabs = Vec::new();
+    while tabs.is_empty() {
+        tabs = launcher.tabs(None).await?;
+    }
+    let initial = tabs.remove(0).id;
+    let session = BrowserSession::attach(&launcher.websocket_url().await).await?;
+    let before = session.resolve_tab(&initial).await?;
+    let focused = before.evaluate("document.hasFocus()").await?;
+    assert_eq!(focused.value(), Some(&false.into()), "precondition");
     let tab = session.switch_tab(&initial).await?;
     assert_page_is_focused_and_typing_by_index_lands(&tab).await
 }

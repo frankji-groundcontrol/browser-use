@@ -119,7 +119,7 @@ pub fn low_level_tools() -> Vec<Tool> {
         ),
         tool(
             "browser_select_option",
-            "Select an option in a native <select> dropdown by option value, visible label text, or 0-based index. Use this instead of browser_click or browser_type for <select> elements — native dropdowns cannot be opened by synthetic mouse clicks under CDP, and typing does not change a select's value.",
+            "Select an option in a native <select> dropdown by option value, visible label text, or 0-based index. Use this instead of browser_click for <select> elements — native dropdowns cannot be opened by synthetic mouse clicks under CDP.",
             json!({
                 "type": "object",
                 "properties": {
@@ -133,7 +133,7 @@ pub fn low_level_tools() -> Vec<Tool> {
                     },
                     "label": {
                         "type": "string",
-                        "description": "The option's visible text to select (matched case-insensitively, with substring fallback). Provide exactly one of value, label, or option_index."
+                        "description": "The option's visible text to select (matched case-insensitively; part of a label works when only one option has it). Provide exactly one of value, label, or option_index."
                     },
                     "option_index": {
                         "type": "integer",
@@ -143,9 +143,33 @@ pub fn low_level_tools() -> Vec<Tool> {
                 "required": ["index"]
             }),
         ),
+        tool(
+            "browser_upload_file",
+            "Put local files on a file input, as if a user had picked them. Do not click an upload button: that opens a file chooser no tool can use. Most upload buttons hide the real file input; browser_get_state lists those last, with \"hidden\": true. Returns the absolute paths used.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "index": {
+                        "type": "integer",
+                        "description": "The index of the file input (from browser_get_state). Provide this OR selector."
+                    },
+                    "selector": {
+                        "type": "string",
+                        "description": "CSS selector of the file input, e.g. input[type=file]; also searched in open shadow roots and same-origin iframes. Provide this OR index."
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "Files to upload. Prefer absolute paths; ~/ works, and a relative path starts at this server's working directory. More than one needs an input that accepts several files."
+                    }
+                },
+                "required": ["paths"]
+            }),
+        ),
         read_only_tool(
             "browser_get_state",
-            "Get the current state of the page including all interactive elements",
+            "Get the current state of the page including all interactive elements. An element may list states (disabled, expanded, collapsed, checked, selected, focused). notices reports what happened on its own, such as a JavaScript dialog that was accepted; load_error says why a page did not load.",
             json!({
                 "type": "object",
                 "properties": {
@@ -196,6 +220,16 @@ pub fn low_level_tools() -> Vec<Tool> {
                         "type": "boolean",
                         "description": "Whether to capture the full scrollable page or just the visible viewport",
                         "default": false
+                    },
+                    "full": {
+                        "type": "boolean",
+                        "description": "Same as full_page",
+                        "default": false
+                    },
+                    "max_dim": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Downscale so no side exceeds this many pixels (e.g. 1800 for 2x displays)"
                     },
                     "format": {
                         "type": "string",

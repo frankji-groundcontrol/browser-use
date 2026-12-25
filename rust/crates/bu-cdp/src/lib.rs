@@ -12,13 +12,10 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use chromiumoxide::{
-    browser::{Browser, BrowserConfig},
+    browser::{Browser, BrowserConfig, BrowserConfigBuilder},
     cdp::browser_protocol::{
-        accessibility::GetFullAxTreeParams,
         browser::{GrantPermissionsParams, PermissionType, ResetPermissionsParams},
-        dom::{
-            BackendNodeId, FocusParams, GetContentQuadsParams, GetDocumentParams, ResolveNodeParams,
-        },
+        dom::{BackendNodeId, GetContentQuadsParams, GetDocumentParams, ResolveNodeParams},
         dom_debugger::GetEventListenersParams,
         dom_snapshot::CaptureSnapshotParams,
         emulation::{
@@ -27,32 +24,45 @@ use chromiumoxide::{
         },
         input::{
             DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams,
-            DispatchMouseEventType, InsertTextParams, MouseButton,
+            DispatchMouseEventType, MouseButton,
         },
-        page::{BringToFrontParams, CaptureScreenshotFormat, StopLoadingParams},
+        page::{BringToFrontParams, StopLoadingParams},
+        target::GetTargetsParams,
     },
     cdp::js_protocol::runtime::{CallFunctionOnParams, EvaluateParams, ReleaseObjectParams},
     handler::Handler,
     js::EvaluationResult,
     page::Page,
-    page::ScreenshotParams,
 };
 use futures_util::StreamExt;
 use tokio::{sync::Mutex, task::JoinHandle};
 
+mod ax_tree;
+mod capture;
 mod discovery;
 mod dom;
+mod element_info;
 mod geometry;
 mod input;
 mod keys;
+mod page_events;
 mod repl;
 mod security;
+mod select;
+mod upload;
 
+use ax_tree::{merge_ax_tree, GetFullAxTree};
+use element_info::add_hidden_file_inputs;
 use geometry::Rect;
 use keys::{editing_command_events, plan_key_press, KeyEvent, KeyPhase};
+use page_events::PageEvents;
 
+pub use input::TypeOutcome;
+pub use page_events::DialogSwitch;
 pub use repl::BrowserKind;
 pub use security::UrlPolicy;
+pub use select::SelectOptionOutcome;
+pub use upload::{FileInput, UploadOutcome};
 
 /// Above this many visible nodes, skip the per-node JS click-listener probe in
 /// `selector_map` to keep `get_state` responsive on very large pages.
@@ -63,7 +73,7 @@ const MAX_LISTENER_PROBE_NODES: usize = 500;
 const POST_CLICK_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 mod devtools;
-use devtools::devtools_websocket_url;
+use devtools::{devtools_websocket_url, refused};
 
 use discovery::{
     cdp_url_from_env, chromium_path_from_env, find_playwright_chromium, headless_from_env,
@@ -71,8 +81,8 @@ use discovery::{
 };
 use dom::{
     apply_bounding_box_containment_filter, apply_paint_order_occlusion_filter,
-    collect_enhanced_dom_nodes, collect_interactive_elements, is_click_like_event, merge_ax_tree,
-    merge_snapshot, visible_backend_node_ids, SelectorMapCandidate, REQUIRED_COMPUTED_STYLES,
+    collect_enhanced_dom_nodes, collect_interactive_elements, is_click_like_event, merge_snapshot,
+    visible_backend_node_ids, REQUIRED_COMPUTED_STYLES,
 };
 
 /// Browser launch options used by the thin CDP session wrapper.
@@ -157,6 +167,8 @@ pub struct PageState {
     pub url: String,
     /// Current page title.
     pub title: String,
+    /// Why the document did not load, when Chrome shows its error page.
+    pub load_error: Option<String>,
 }
 
 /// Metadata for an open browser tab/page.
@@ -201,6 +213,10 @@ pub struct SelectorMapElement {
     pub value: Option<String>,
     /// Live checked state of a checkbox or radio. `None` for everything else.
     pub checked: Option<bool>,
+    /// Accessibility states such as `disabled`, `expanded` or `focused`.
+    pub states: Vec<&'static str>,
+    /// A file input the page hides behind a styled button. It takes files, not clicks.
+    pub hidden: bool,
 }
 
 impl SelectorMapElement {
@@ -208,25 +224,6 @@ impl SelectorMapElement {
     pub fn backend_node_id_value(&self) -> i64 {
         *self.backend_node_id.inner()
     }
-}
-
-/// Outcome of selecting an option in a native `<select>` element.
-///
-/// Native `<select>` dropdowns cannot be operated by synthetic mouse clicks
-/// under CDP (the popup never opens — the gesture flag isn't satisfied), so
-/// `select_option_backend_node_id` focuses the element and sets its value
-/// through the DOM property + dispatched `input`/`change` events. This mirrors
-/// what `clear_backend_node_id`/`type_into_backend_node_id` already do after
-/// mutating a controlled input, and what the Python watchdog's select handler
-/// (`default_action_watchdog.py`) does for selects.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SelectOptionOutcome {
-    /// Whether an option was successfully selected and the value stuck.
-    pub selected: bool,
-    /// The `value` attribute of the selected `<option>`.
-    pub value: String,
-    /// The visible label text of the selected `<option>`.
-    pub label: String,
 }
 
 /// A launched Chromium session.
@@ -248,6 +245,10 @@ pub struct BrowserSession {
     /// Backend node ids that have looked sensitive in an earlier snapshot, per
     /// target; see [`dom::merge_snapshot`].
     sensitive_nodes: SensitiveNodes,
+    /// Dialogs and failed loads, and what to tell the caller about them.
+    events: PageEvents,
+    /// Target ids of the tabs opened through [`Self::new_page`].
+    opened: std::sync::Mutex<HashSet<String>>,
 }
 
 /// Shared by a session and every page handle it hands out, so the memory
@@ -291,7 +292,6 @@ impl BrowserSession {
 
         let mut config = BrowserConfig::builder()
             .user_data_dir(&user_data_dir)
-            .no_sandbox()
             .arg("--disable-dev-shm-usage");
 
         if options.disable_security {
@@ -323,13 +323,21 @@ impl BrowserSession {
             config = config.with_head();
         }
 
-        let (browser, handler) = Browser::launch(
+        let build = |config: BrowserConfigBuilder| {
             config
                 .build()
-                .map_err(|err| anyhow!("failed to build Chromium config: {err}"))?,
-        )
-        .await
-        .context("failed to launch Chromium")?;
+                .map_err(|err| anyhow!("failed to build Chromium config: {err}"))
+        };
+        let (browser, handler) = match Browser::launch(build(config.clone())?).await {
+            Ok(launched) => launched,
+            // Root, most containers and some Linux hosts have no usable sandbox.
+            Err(error) => {
+                tracing::warn!(%error, "Chromium did not start; trying once more with --no-sandbox");
+                Browser::launch(build(config.no_sandbox())?)
+                    .await
+                    .context("failed to launch Chromium")?
+            }
+        };
 
         Ok(Self::from_parts(
             browser,
@@ -368,22 +376,29 @@ impl BrowserSession {
             handler_healthy.store(false, Ordering::SeqCst);
             tracing::warn!("chromiumoxide handler ended; browser is unavailable");
         });
+        let browser = Arc::new(Mutex::new(browser));
+        let events = PageEvents::new(!attached);
+        tokio::spawn(events.clone().listen(Arc::downgrade(&browser)));
 
         Self {
-            browser: Arc::new(Mutex::new(browser)),
+            browser,
             handler_task,
             healthy,
             scratch_user_data_dir,
             attached,
             focus_emulation: !attached,
             sensitive_nodes: SensitiveNodes::default(),
+            events,
+            opened: std::sync::Mutex::default(),
         }
     }
 
     fn wrap(&self, page: Page) -> BrowserPage {
         BrowserPage {
             page,
+            attached: self.attached,
             sensitive_nodes: self.sensitive_nodes.clone(),
+            events: self.events.clone(),
         }
     }
 
@@ -396,6 +411,7 @@ impl BrowserSession {
     /// any typing without raising an OS window. Why Flutter drops the text was not
     /// traced into its engine.
     async fn driven(&self, page: Page) -> BrowserPage {
+        self.events.add_page(page.target_id().inner());
         if self.focus_emulation {
             if let Err(err) = page
                 .execute(SetFocusEmulationEnabledParams::new(true))
@@ -416,20 +432,35 @@ impl BrowserSession {
     /// profile directory.
     pub async fn attach(cdp_url: &str) -> Result<Self> {
         let websocket_url = devtools_websocket_url(cdp_url).await?;
-        let (browser, handler) = Browser::connect(websocket_url.clone())
-            .await
-            .map_err(|_| anyhow!("failed to attach to Chromium DevTools WebSocket"))?;
-        // Start the handler before fetching targets: chromiumoxide needs its
-        // event loop running to receive the fetch response. Without this,
-        // attaching to a browser with pre-existing tabs deadlocks here.
+        let (browser, handler) =
+            Browser::connect(websocket_url.clone())
+                .await
+                .map_err(|error| {
+                    refused(cdp_url, &error).unwrap_or_else(|| {
+                        anyhow!("failed to attach to Chromium DevTools WebSocket")
+                    })
+                })?;
         let mut session = Self::from_parts(browser, handler, None, true);
-        session
+        // The handler attaches to the existing tabs by itself; wait until it has, or the
+        // first command would find some of them missing. `Browser::fetch_targets` is no
+        // substitute: it attaches a second time without `flatten`, and commands sent
+        // through that session fail with "Session with given id not found".
+        let targets = session
             .browser
             .lock()
             .await
-            .fetch_targets()
+            .execute(GetTargetsParams::default())
             .await
             .map_err(|_| anyhow!("failed to discover existing Chromium targets"))?;
+        let tabs = targets.target_infos.iter();
+        let tabs = tabs.filter(|target| target.r#type == "page").count();
+        for _ in 0..40 {
+            let ready = session.browser.lock().await.pages().await;
+            if ready.map_or(true, |pages| pages.len() >= tabs) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
         // A failed version read leaves emulation off: the safe side for someone's browser.
         if let Ok(version) = session.browser.lock().await.version().await {
             session.focus_emulation = wants_focus_emulation(true, &version.user_agent);
@@ -440,6 +471,11 @@ impl BrowserSession {
     /// Returns cached transport health; a silent peer close needs `check_connection`.
     pub fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::SeqCst)
+    }
+
+    /// Whether someone else launched this browser.
+    pub fn is_attached(&self) -> bool {
+        self.attached
     }
 
     /// Checks whether the browser connection can be reused for the next command.
@@ -469,8 +505,64 @@ impl BrowserSession {
             .new_page("about:blank")
             .await
             .context("failed to create Chromium page")?;
+        self.opened_guard().insert(page.target_id().inner().clone());
 
         Ok(self.driven(page).await)
+    }
+
+    fn opened_guard(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.opened
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether this session opened the tab: every tab of a browser it launched, and
+    /// in an attached one the tabs it created plus the popups those opened.
+    pub async fn opened_tab(&self, target_id: &str) -> Result<bool> {
+        if !self.attached {
+            return Ok(true);
+        }
+        let openers: HashMap<String, String> = self
+            .browser
+            .lock()
+            .await
+            .pages()
+            .await
+            .context("failed to list Chromium pages")?
+            .iter()
+            .filter_map(|page| {
+                let opener = page.opener_id().as_ref()?;
+                Some((page.target_id().inner().clone(), opener.inner().clone()))
+            })
+            .collect();
+        let mut tab = target_id;
+        // At most one step per tab, so a cycle cannot loop forever.
+        for _ in 0..=openers.len() {
+            if self.opened_guard().contains(tab) {
+                return Ok(true);
+            }
+            let Some(opener) = openers.get(tab) else {
+                break;
+            };
+            tab = opener;
+        }
+        Ok(false)
+    }
+
+    /// Adds a line for [`Self::take_notices`].
+    pub fn note(&self, line: String) {
+        self.events.note(line);
+    }
+
+    /// What happened on its own since the last call, one line each, oldest first:
+    /// dialogs that were accepted, and whatever [`Self::note`] added.
+    pub fn take_notices(&self) -> Vec<String> {
+        self.events.take_notices()
+    }
+
+    /// Dialogs are accepted as they open unless this is turned off.
+    pub fn dialog_switch(&self) -> DialogSwitch {
+        DialogSwitch(self.events.clone())
     }
 
     /// Returns metadata for all open pages.
@@ -537,11 +629,15 @@ impl BrowserSession {
         Ok(tabs)
     }
 
-    /// Activates and returns a page selected by short id, full target id, or index.
+    /// Returns a page selected by short id, full target id, or index.
+    pub async fn tab(&self, tab_ref: &str) -> Result<BrowserPage> {
+        Ok(self.driven(self.resolve_tab(tab_ref).await?).await)
+    }
+
+    /// Activates and returns a page selected as in [`Self::tab`].
     pub async fn switch_tab(&self, tab_ref: &str) -> Result<BrowserPage> {
-        let page = self.driven(self.resolve_tab(tab_ref).await?).await;
-        page.page
-            .activate()
+        let page = self.tab(tab_ref).await?;
+        page.activate()
             .await
             .with_context(|| format!("failed to activate tab {tab_ref}"))?;
         Ok(page)
@@ -617,7 +713,10 @@ impl Drop for BrowserSession {
 #[derive(Debug, Clone)]
 pub struct BrowserPage {
     page: Page,
+    /// Someone else launched the browser and may be looking at another tab.
+    attached: bool,
     sensitive_nodes: SensitiveNodes,
+    events: PageEvents,
 }
 
 impl BrowserPage {
@@ -660,6 +759,12 @@ impl BrowserPage {
         }
     }
 
+    /// Makes this the tab the browser shows. A hidden tab may drop input.
+    pub async fn activate(&self) -> Result<()> {
+        self.page.activate().await?;
+        Ok(())
+    }
+
     fn sensitive_nodes_guard(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashSet<i64>>> {
         // A poisoned set is still a valid set; never skip redaction over it.
         self.sensitive_nodes
@@ -699,15 +804,24 @@ impl BrowserPage {
             .url()
             .await
             .context("failed to read page URL")?
-            .unwrap_or_default();
-        let title = self
-            .eval("document.title")
+            .filter(|url| !url.is_empty());
+        let (title, document_url): (String, String) = self
+            .eval("[document.title, location.href]")
             .await
             .context("failed to read page title")?
             .into_value()
             .context("failed to decode page title")?;
-
-        Ok(PageState { url, title })
+        // Chrome reports its error page under the URL that failed; only the document
+        // itself says what it is.
+        let load_error = self
+            .events
+            .load_error(self.page.target_id().inner(), &document_url);
+        Ok(PageState {
+            // None until the frame tree is read, empty until a new tab first navigates.
+            url: url.unwrap_or(document_url),
+            title,
+            load_error,
+        })
     }
 
     /// Returns the current page HTML.
@@ -740,24 +854,6 @@ impl BrowserPage {
         }
 
         self.content().await
-    }
-
-    /// Captures a screenshot in the requested [`ScreenshotFormat`].
-    pub async fn screenshot_image(
-        &self,
-        full_page: bool,
-        format: ScreenshotFormat,
-    ) -> Result<Vec<u8>> {
-        let mut params = ScreenshotParams::builder().full_page(full_page);
-        params = match format {
-            // Quality only applies to lossy formats; Chromium rejects it on PNG.
-            ScreenshotFormat::Jpeg => params.format(CaptureScreenshotFormat::Jpeg).quality(85),
-            ScreenshotFormat::Png => params.format(CaptureScreenshotFormat::Png),
-        };
-        self.page
-            .screenshot(params.build())
-            .await
-            .context("failed to capture page screenshot")
     }
 
     /// Overrides the page's device metrics (CSS viewport).
@@ -991,14 +1087,14 @@ impl BrowserPage {
             .page
             .execute(chromiumoxide::cdp::browser_protocol::accessibility::EnableParams::default())
             .await;
-        let ax_nodes = self
+        let ax_tree = self
             .page
-            .execute(GetFullAxTreeParams::builder().build())
+            .execute(GetFullAxTree {})
             .await
-            .map(|tree| tree.nodes.clone())
+            .map(|tree| tree.result)
             .unwrap_or_else(|err| {
                 tracing::warn!(%err, "accessibility tree unavailable; continuing without AX roles");
-                Vec::new()
+                serde_json::Value::Null
             });
         let scroll_x = self.scroll_x().await.unwrap_or(0.0);
         let scroll_y = self.scroll_y().await.unwrap_or(0.0);
@@ -1013,7 +1109,7 @@ impl BrowserPage {
                 .entry(self.page.target_id().inner().clone())
                 .or_default(),
         );
-        merge_ax_tree(&ax_nodes, &mut enhanced_nodes);
+        merge_ax_tree(&ax_tree, &mut enhanced_nodes);
         // The JS click-listener probe does per-node CDP round-trips, so on very
         // large pages it would stall get_state for tens of seconds. Skip it past
         // a threshold (Python similarly bails on huge DOMs); AX roles, interactive
@@ -1041,13 +1137,7 @@ impl BrowserPage {
         apply_paint_order_occlusion_filter(&mut candidates, &enhanced_nodes);
         apply_bounding_box_containment_filter(&dom_tree, &enhanced_nodes, &mut candidates);
 
-        // A `<select>`'s candidate text comes from `descendant_text`, which
-        // concatenates EVERY option label ("Choose a city node ... Shanghai
-        // (dev) ..."). That is useless to the model — it can't tell which
-        // option is selected and the string grows without bound. Replace it
-        // with the selected option's label (or a placeholder + option count)
-        // via one batched evaluate over the select candidates only.
-        self.enrich_select_text(&mut candidates).await;
+        add_hidden_file_inputs(&dom_tree, &mut candidates);
 
         let elements = candidates
             .into_iter()
@@ -1056,102 +1146,6 @@ impl BrowserPage {
             .collect();
 
         Ok(elements)
-    }
-
-    /// Replaces each `<select>` candidate's concatenated option-label text with
-    /// the currently selected option's label (or a placeholder noting how many
-    /// options exist when none is chosen). One `page.evaluate` call regardless
-    /// of select count; non-select candidates are untouched.
-    ///
-    /// The CDP DOM `Node` carries HTML attributes but not live DOM properties
-    /// like `HTMLSelectElement.value` or `selectedIndex`, so the selected option
-    /// cannot be read from the snapshot — only from a live JS read. Backend node
-    /// ids are not visible to page JS, so selects are matched positionally: the
-    /// page reports every `<select>` in DOM order, and if that count matches the
-    /// candidate select count, they are paired in order. A mismatch (one select
-    /// was filtered as hidden/occluded) skips enrichment entirely rather than
-    /// risk mis-assignment. Errors are tolerated — a failed read leaves the
-    /// original concatenated text in place, which is inaccurate but still lets
-    /// the model address the element by index.
-    async fn enrich_select_text(&self, candidates: &mut [SelectorMapCandidate]) {
-        let select_count = candidates.iter().filter(|c| c.tag() == "select").count();
-        if select_count == 0 {
-            return;
-        }
-
-        let read_script = r#"
-            (() => {
-                const selects = Array.from(document.querySelectorAll("select"));
-                return selects.map(s => {
-                    const idx = s.selectedIndex;
-                    const count = s.options.length;
-                    if (idx >= 0 && s.options[idx]) {
-                        return { label: s.options[idx].text.trim(), count };
-                    }
-                    // Nothing selected: report the first option (often the
-                    // placeholder) plus the option count so the model knows the
-                    // dropdown is unset and how many choices it has.
-                    const first = count > 0 ? s.options[0].text.trim() : "";
-                    return { label: first, count, unset: true };
-                });
-            })()
-        "#;
-        let result = match self.eval(read_script).await {
-            Ok(evaluation) => match evaluation.into_value::<serde_json::Value>() {
-                Ok(value) => value,
-                Err(err) => {
-                    tracing::warn!(%err, "select text enrichment failed; keeping concatenated option labels");
-                    return;
-                }
-            },
-            Err(err) => {
-                tracing::warn!(%err, "select text enrichment failed; keeping concatenated option labels");
-                return;
-            }
-        };
-        let Some(select_infos) = result.as_array() else {
-            return;
-        };
-        if select_infos.len() != select_count {
-            // The DOM has a different number of selects than the candidate list
-            // (one may have been filtered as hidden/occluded). Positional
-            // assignment would be wrong, so leave the original text alone.
-            tracing::debug!(
-                candidate_selects = select_count,
-                dom_selects = select_infos.len(),
-                "select count mismatch; skipping text enrichment"
-            );
-            return;
-        }
-        let mut info_iter = select_infos.iter();
-        for candidate in candidates.iter_mut() {
-            if candidate.tag() != "select" {
-                continue;
-            }
-            let Some(info) = info_iter.next() else {
-                break;
-            };
-            let label = info
-                .get("label")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let count = info
-                .get("count")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let unset = info
-                .get("unset")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let text = if unset {
-                format!("{label} ({count} options)")
-            } else {
-                label.to_owned()
-            };
-            if !text.trim().is_empty() {
-                candidate.set_text(text);
-            }
-        }
     }
 
     async fn js_click_listener_backend_ids(
@@ -1304,8 +1298,12 @@ impl BrowserPage {
             // No box means hidden or detached. Refuse unless the node is still an
             // interactive element, rather than click something the user cannot see.
             None => {
-                self.current_element_by_backend_node_id(backend_node_id)
+                let element = self
+                    .current_element_by_backend_node_id(backend_node_id)
                     .await?;
+                if element.hidden {
+                    bail!("this is a hidden file input: give it files with browser_upload_file");
+                }
                 self.dom_click_backend_node_id(backend_node_id).await
             }
         }
@@ -1374,44 +1372,24 @@ impl BrowserPage {
         Ok(())
     }
 
-    /// Focuses an indexed element and types text into it.
-    pub async fn type_into_element(&self, index: usize, text: &str) -> Result<()> {
-        let element = self
-            .selector_map()
-            .await?
-            .into_iter()
-            .find(|element| element.index == index)
-            .with_context(|| format!("interactive element index {index} not found"))?;
-
-        self.type_into_backend_node_id(element.backend_node_id_value(), text)
-            .await
-            .with_context(|| format!("failed to type into interactive element index {index}"))?;
-
-        Ok(())
-    }
-
-    /// Focuses an element by stable Chromium backend node id and types text into it.
-    pub async fn type_into_backend_node_id(&self, backend_node_id: i64, text: &str) -> Result<()> {
-        if self
-            .fill_native_backend_node_id(backend_node_id, text)
-            .await?
-        {
-            return Ok(());
-        }
-        self.insert_text_into_focused_element(text).await
-    }
-
     /// Clicks viewport coordinates, optionally clears the focused field, then types text.
     ///
     /// For Flutter/canvas apps that expose no DOM inputs, coordinate click often
     /// focuses a hidden text field; `InsertText` then reaches the active element.
-    pub async fn type_at_coordinates(&self, x: f64, y: f64, text: &str, clear: bool) -> Result<()> {
+    /// Returns whether the text went into a password field.
+    pub async fn type_at_coordinates(
+        &self,
+        x: f64,
+        y: f64,
+        text: &str,
+        clear: bool,
+    ) -> Result<bool> {
         self.click_coordinates(x, y).await?;
         if clear {
             self.clear_focused_element_by_keyboard().await?;
         }
         if text.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.insert_text_into_focused_element(text).await
     }
@@ -1471,14 +1449,14 @@ impl BrowserPage {
     /// unavailable (an insecure context) the call fails with the field exactly as
     /// the caller left it, instead of wiped. Afterwards the clipboard gets its
     /// previous text back, or is emptied when that cannot be read, so pasted text
-    /// (a password, say) is not left on it.
+    /// (a password, say) is not left on it. Returns whether a password field took it.
     pub async fn paste_at_coordinates(
         &self,
         x: f64,
         y: f64,
         text: &str,
         clear: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.click_coordinates(x, y).await?;
         let previous = self.read_clipboard().await.ok();
         self.write_clipboard(text).await?;
@@ -1486,7 +1464,8 @@ impl BrowserPage {
             if clear {
                 self.clear_focused_element_by_keyboard().await?;
             }
-            self.run_editing_command("paste", "v").await
+            self.run_editing_command("paste", "v").await?;
+            Ok(self.password_is_focused().await)
         }
         .await;
         let _ = self
@@ -1574,39 +1553,6 @@ impl BrowserPage {
         let _ = self.page.execute(ResetPermissionsParams::default()).await;
     }
 
-    /// Inserts text into whatever currently has focus, then nudges the framework.
-    ///
-    /// CDP's InsertText and key events fire native input events in most cases,
-    /// but modern frameworks (Vue 3 v-model, React controlled inputs) sometimes
-    /// miss the final value because the native event races with the framework's
-    /// reactivity tick. A JS-level re-dispatch of the native input event
-    /// (bubbles:true) is a no-op when the framework already saw the change, and
-    /// a fix when it didn't. This mirrors what `clear_backend_node_id` does.
-    async fn insert_text_into_focused_element(&self, text: &str) -> Result<()> {
-        if let Err(insert_error) = self.page.execute(InsertTextParams::new(text)).await {
-            self.dispatch_text_as_key_events(text)
-                .await
-                .with_context(|| {
-                    format!("failed to type text after insertText failed: {insert_error}")
-                })?;
-        }
-
-        self.eval(
-            r#"
-                (() => {
-                    const el = document.activeElement;
-                    if (!el) return false;
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                    return true;
-                })()
-                "#,
-        )
-        .await
-        .context("failed to dispatch framework input events after typing")?;
-        Ok(())
-    }
-
     async fn dispatch_key_event(&self, phase: KeyPhase, event: &KeyEvent) -> Result<()> {
         let event_type = match phase {
             KeyPhase::Down => DispatchKeyEventType::KeyDown,
@@ -1635,251 +1581,6 @@ impl BrowserPage {
             .await
             .with_context(|| format!("failed to dispatch {} key event", event.key))?;
         Ok(())
-    }
-
-    /// Clears an element by stable Chromium backend node id, dispatching input/change events.
-    pub async fn clear_backend_node_id(&self, backend_node_id: i64) -> Result<()> {
-        let element = self
-            .current_element_by_backend_node_id(backend_node_id)
-            .await?;
-
-        self.page
-            .execute(
-                FocusParams::builder()
-                    .backend_node_id(element.backend_node_id)
-                    .build(),
-            )
-            .await
-            .with_context(|| format!("failed to focus backend node id {backend_node_id}"))?;
-
-        self.eval(
-            r#"
-                (() => {
-                    const el = document.activeElement;
-                    if (!el) return false;
-                    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-                        // React patches the INSTANCE value setter to track values, so a
-                        // direct `el.value = ''` makes its tracker conclude nothing
-                        // changed: the input event is ignored and the controlled
-                        // component keeps the old text. Go through the prototype's
-                        // native setter to get past it.
-                        const proto = el instanceof HTMLTextAreaElement
-                            ? window.HTMLTextAreaElement.prototype
-                            : window.HTMLInputElement.prototype;
-                        const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                        try {
-                            desc.set.call(el, '');
-                        } catch (e) {
-                            el.value = '';
-                        }
-                    } else if ('value' in el) {
-                        // Web components and <select> keep their own setter; the
-                        // HTMLInputElement one throws Illegal invocation on them.
-                        el.value = '';
-                    } else {
-                        el.textContent = '';
-                    }
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                    return true;
-                })()
-                "#,
-        )
-        .await
-        .context("failed to clear focused element")?;
-
-        Ok(())
-    }
-
-    /// Selects an option in a native `<select>` element by value, label text,
-    /// or index.
-    ///
-    /// Native `<select>` dropdowns cannot be operated by synthetic mouse clicks
-    /// under CDP: the popup requires a real user gesture flag that
-    /// `Input.dispatchMouseEvent` doesn't satisfy, so the option list never
-    /// renders and no option is ever chosen. Typing doesn't work either —
-    /// `InsertText` rejects `<select>` and the per-character `Char` key-event
-    /// fallback can't emit ArrowDown/Enter.
-    ///
-    /// Instead this focuses the element (via CDP `Focus`, like
-    /// `clear_backend_node_id`) and evaluates a script that sets the value
-    /// through the DOM property and dispatches the framework-facing
-    /// `input`/`change`/`blur` events. The script combines two proven patterns:
-    /// (1) the React prototype-setter bypass from `clear_backend_node_id`
-    /// (`Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')
-    /// .set.call(...)`) so React-controlled selects don't revert, and (2) the
-    /// triple-set + event sequence from the Python watchdog's select handler
-    /// (`default_action_watchdog.py`), which is what makes Vue/Svelte controlled
-    /// selects see the change.
-    pub async fn select_option_backend_node_id(
-        &self,
-        backend_node_id: i64,
-        value: Option<&str>,
-        label: Option<&str>,
-        option_index: Option<usize>,
-    ) -> Result<SelectOptionOutcome> {
-        let element = self
-            .current_element_by_backend_node_id(backend_node_id)
-            .await?;
-
-        self.page
-            .execute(
-                FocusParams::builder()
-                    .backend_node_id(element.backend_node_id)
-                    .build(),
-            )
-            .await
-            .with_context(|| format!("failed to focus backend node id {backend_node_id}"))?;
-
-        // Inject the requested selectors as JSON literals (serde_json::to_string
-        // escapes safely), or `undefined` when absent so the JS `||` chain skips
-        // them. Exactly one of value/label/option_index is expected to be Some.
-        let value_literal = match value {
-            Some(v) => serde_json::to_string(v)?,
-            None => "undefined".to_owned(),
-        };
-        let label_literal = match label {
-            Some(l) => serde_json::to_string(l)?,
-            None => "undefined".to_owned(),
-        };
-        let index_literal = match option_index {
-            Some(i) => i.to_string(),
-            None => "undefined".to_owned(),
-        };
-        let script = format!(
-            r#"
-            (() => {{
-                const valueArg = {value_literal};
-                const labelArg = {label_literal};
-                const indexArg = {index_literal};
-                const el = document.activeElement;
-                if (!el) return {{ ok: false, error: "no active element" }};
-                if (el.tagName.toLowerCase() !== "select") {{
-                    return {{ ok: false, error: "element is " + el.tagName + ", not a <select>" }};
-                }}
-                const select = el;
-                if (select.disabled) return {{ ok: false, error: "select element is disabled" }};
-                const options = Array.from(select.options);
-
-                const findByValue = (v) => options.find(o => o.value === v);
-                const findByLabel = (l) => {{
-                    const lower = String(l).trim().toLowerCase();
-                    return options.find(o => o.text.trim().toLowerCase() === lower)
-                        || options.find(o => o.text.trim().toLowerCase().includes(lower));
-                }};
-                const findByIndex = (i) => options[i] || null;
-
-                let target = null;
-                if (valueArg !== undefined) target = findByValue(valueArg);
-                if (!target && labelArg !== undefined) target = findByLabel(labelArg);
-                if (!target && indexArg !== undefined) target = findByIndex(indexArg);
-
-                if (!target) {{
-                    return {{
-                        ok: false,
-                        error: "no matching option",
-                        available: options.map(o => ({{ value: o.value, text: o.text.trim() }}))
-                    }};
-                }}
-                if (target.disabled || target.parentElement.disabled) {{
-                    return {{ ok: false, error: "option is disabled" }};
-                }}
-
-                // 1. Focus (already focused via CDP, but some frameworks re-check).
-                select.focus();
-
-                // 2. Set the value three ways for maximum framework compatibility.
-                // 2a. Native prototype setter bypass (React patches the instance
-                //     value setter on controlled components; going through the
-                //     prototype's native setter defeats the patch, same trick as
-                //     clear_backend_node_id for inputs).
-                const proto = window.HTMLSelectElement.prototype;
-                const desc = Object.getOwnPropertyDescriptor(proto, "value");
-                try {{ desc.set.call(select, target.value); }} catch (e) {{ select.value = target.value; }}
-                // 2b. option.selected + selectedIndex (the Python watchdog's
-                //     triple-set, reliable for Vue/Svelte).
-                target.selected = true;
-                select.selectedIndex = target.index;
-
-                // 3. Dispatch input + change + blur. bubbles:true + cancelable:true
-                //    so framework listeners and validators fire (clear_backend_node_id
-                //    omits cancelable; the watchdog includes it).
-                select.dispatchEvent(new Event("input", {{ bubbles: true, cancelable: true }}));
-                select.dispatchEvent(new Event("change", {{ bubbles: true, cancelable: true }}));
-                select.blur();
-
-                // 4. Verify the value stuck — React/Vue can revert a programmatic
-                //    write on the next tick if the setter bypass missed.
-                if (select.value !== target.value) {{
-                    return {{
-                        ok: false,
-                        error: "selection reverted by page framework",
-                        reverted: true,
-                        finalValue: select.value,
-                        expectedValue: target.value
-                    }};
-                }}
-
-                return {{ ok: true, value: select.value, label: target.text.trim() }};
-            }})()
-            "#
-        );
-
-        let result = self
-            .eval(script)
-            .await
-            .context("failed to evaluate select option script")?
-            .into_value::<serde_json::Value>()
-            .context("failed to decode select option result")?;
-
-        let ok = result.get("ok").and_then(serde_json::Value::as_bool) == Some(true);
-        if ok {
-            return Ok(SelectOptionOutcome {
-                selected: true,
-                value: result
-                    .get("value")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                label: result
-                    .get("label")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            });
-        }
-
-        // Build a useful error. For "no matching option" include the available
-        // options so the caller can retry with a valid value/label.
-        let error = result
-            .get("error")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown select error")
-            .to_owned();
-        if let Some(available) = result
-            .get("available")
-            .and_then(serde_json::Value::as_array)
-        {
-            let opts: Vec<String> = available
-                .iter()
-                .map(|o| {
-                    let v = o
-                        .get("value")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let t = o
-                        .get("text")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    format!("{t:?} (value {v:?})")
-                })
-                .collect();
-            return Err(anyhow!("{error}; available options: {}", opts.join(", ")));
-        }
-        if let Some(final_value) = result.get("finalValue").and_then(serde_json::Value::as_str) {
-            return Err(anyhow!("{error} (final value: {final_value})"));
-        }
-        Err(anyhow!(error))
     }
 
     /// Resolves `href` as a browser URL using the page's current base URI.
@@ -1987,6 +1688,9 @@ mod live_tests;
 
 #[cfg(all(test, feature = "live-chrome"))]
 mod session_tests;
+
+#[cfg(test)]
+mod surrogate_tests;
 
 #[cfg(test)]
 mod focus_scope_tests {

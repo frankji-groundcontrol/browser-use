@@ -146,13 +146,9 @@ impl Host {
         state.lost = false;
         state.unreachable = false;
         drop(state);
-        self.hold_dialogs(true);
+        // A cell is told of an open dialog and answers it itself, maybe only in the next cell.
+        self.actor.hold_dialogs(true);
     }
-
-    /// HOOK for the browser slice's switch: while a cell runs, JavaScript dialogs must not be
-    /// auto-accepted, because the cell gets the "A JavaScript confirm is open" error and answers
-    /// itself. Called with `true` when a cell starts and `false` once none is running.
-    pub fn hold_dialogs(&self, _hold: bool) {}
 
     /// Forgets the browser, after `browser_close_all`.
     pub fn disconnect(&self) {

@@ -59,6 +59,11 @@ pub(crate) fn plan_key_press(combo: &str) -> Result<Vec<(KeyPhase, KeyEvent)>> {
         bits |= bit;
     }
 
+    // A US keyboard types `@` or `A` with Shift held, unless this is a shortcut.
+    if bits == 0 && single_char(main).is_some_and(needs_shift) {
+        bits = SHIFT;
+    }
+
     // A lone "Cmd" must reach the page as "Meta", the same as inside a combo.
     let main = canonical_modifier(main).map_or(main, |(key, _)| key);
     let mut press = KeyEvent::named(main, bits);
@@ -214,11 +219,49 @@ fn resolve_key(name: &str, modifiers: i64) -> (String, String, Option<i64>) {
                 Some(char) if char.is_ascii_digit() => {
                     (char.to_string(), format!("Digit{char}"), Some(char as i64))
                 }
-                // Punctuation and anything unnamed already is its own code.
-                _ => (other.to_owned(), other.to_owned(), None),
+                Some(char) => match punctuation_key(char) {
+                    Some((code, vk)) => named(other, code, vk),
+                    // `é`, CJK, emoji: typed by their text, with no key to name.
+                    None => (other.to_owned(), String::new(), None),
+                },
+                None => (other.to_owned(), other.to_owned(), None),
             }
         }
     }
+}
+
+/// Whether a US keyboard needs Shift for this character.
+fn needs_shift(char: char) -> bool {
+    char.is_ascii_uppercase() || r#"~!@#$%^&*()_+{}|:"<>?"#.contains(char)
+}
+
+/// The physical US key of an ASCII punctuation character, as `code` and Windows
+/// virtual key code. Shifted characters share the key of the unshifted one.
+fn punctuation_key(char: char) -> Option<(&'static str, i64)> {
+    Some(match char {
+        '`' | '~' => ("Backquote", 192),
+        '-' | '_' => ("Minus", 189),
+        '=' | '+' => ("Equal", 187),
+        '[' | '{' => ("BracketLeft", 219),
+        ']' | '}' => ("BracketRight", 221),
+        '\\' | '|' => ("Backslash", 220),
+        ';' | ':' => ("Semicolon", 186),
+        '\'' | '"' => ("Quote", 222),
+        ',' | '<' => ("Comma", 188),
+        '.' | '>' => ("Period", 190),
+        '/' | '?' => ("Slash", 191),
+        '!' => ("Digit1", 49),
+        '@' => ("Digit2", 50),
+        '#' => ("Digit3", 51),
+        '$' => ("Digit4", 52),
+        '%' => ("Digit5", 53),
+        '^' => ("Digit6", 54),
+        '&' => ("Digit7", 55),
+        '*' => ("Digit8", 56),
+        '(' => ("Digit9", 57),
+        ')' => ("Digit0", 48),
+        _ => return None,
+    })
 }
 
 /// `F1`..`F12` as 1..=12.
@@ -354,6 +397,35 @@ mod tests {
         }
         // Outside F1..F12 a name is passed through rather than invented a code.
         assert_eq!(main_events("F13").0.windows_virtual_key_code, None);
+    }
+
+    #[test]
+    fn punctuation_reports_its_physical_us_key() {
+        for (combo, key, code, vk, modifiers) in [
+            (".", ".", "Period", Some(190), 0),
+            ("/", "/", "Slash", Some(191), 0),
+            ("?", "?", "Slash", Some(191), SHIFT),
+            ("@", "@", "Digit2", Some(50), SHIFT),
+            ("+", "+", "Equal", Some(187), SHIFT),
+            ("A", "A", "KeyA", Some(65), SHIFT),
+            ("a", "a", "KeyA", Some(65), 0),
+            // In a shortcut the caller's modifiers stand as given.
+            ("Control+/", "/", "Slash", Some(191), CONTROL),
+            ("Meta+?", "?", "Slash", Some(191), META),
+            ("é", "é", "", None, 0),
+        ] {
+            let (down, up) = main_events(combo);
+            let got = (
+                down.key.as_str(),
+                down.code.as_str(),
+                down.windows_virtual_key_code,
+                down.modifiers,
+            );
+            assert_eq!(got, (key, code, vk, modifiers), "{combo}");
+            assert_eq!(up.modifiers, modifiers, "{combo}");
+        }
+        assert_eq!(main_events("@").0.text.as_deref(), Some("@"));
+        assert_eq!(main_events("é").0.text.as_deref(), Some("é"));
     }
 
     #[test]

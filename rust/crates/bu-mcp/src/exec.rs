@@ -142,6 +142,10 @@ impl Exec {
         })
     }
 
+    pub fn yield_browser(&self) {
+        self.repl.yield_browser();
+    }
+
     pub async fn stop(&self) {
         self.repl.close().await;
     }

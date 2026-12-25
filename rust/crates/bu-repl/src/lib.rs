@@ -212,6 +212,13 @@ impl Repl {
         worker.is_some_and(|worker| !worker.is_idle())
     }
 
+    /// Another tool drives the browser next: unless a cell still runs, dialogs are accepted for it.
+    pub fn yield_browser(&self) {
+        if !self.is_running() {
+            self.0.actor.hold_dialogs(false);
+        }
+    }
+
     /// The value last saved with `checkpoint(..., partial=True)`: `{"file", "value"}`.
     pub fn partial(&self) -> Option<Value> {
         let path = self.session().as_ref()?.state.path().join("partial.json");
