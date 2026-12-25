@@ -62,7 +62,7 @@ use page_events::PageEvents;
 
 pub use downloads::Downloads;
 pub use input::TypeOutcome;
-pub use navigation::require_full_url;
+pub use navigation::{refuse_app_url, require_full_url};
 pub use page_events::DialogSwitch;
 pub use repl::BrowserKind;
 pub use security::UrlPolicy;

@@ -51,7 +51,7 @@ async fn a_navigation_that_opens_no_page_fails_at_once_and_spares_the_next() -> 
             host.replace("127.0.0.1", "localhost") + "/2",
             "start it with https://",
         ),
-        ("ftp://x/".to_owned(), "opened no page"),
+        ("ftp://x/".to_owned(), "open in another app"),
         ("http://".to_owned(), "invalid URL"),
         (format!("{base}/empty"), "opened no page"),
     ] {
@@ -67,6 +67,33 @@ async fn a_navigation_that_opens_no_page_fails_at_once_and_spares_the_next() -> 
             assert_eq!(text_content(&heading), format!("<h1>Page {page}</h1>"));
         }
     }
+    Ok(())
+}
+
+/// Chrome's prompt for such a link would swallow every later click on the site.
+#[tokio::test]
+async fn clicks_still_land_after_a_link_to_another_app_was_refused() -> anyhow::Result<()> {
+    let page = "data:text/html,<button onclick=\"this.textContent='hit'\">Go</button>";
+    let server = BrowserUseMcpServer::new();
+    at_once(&server, "browser_navigate", json!({ "url": page })).await?;
+    let code = json!({"code": "for f in (goto_url, new_tab):\n    try: f('ftp://x/')\n    except RuntimeError as e: print(e)"});
+    for (tool, arguments) in [
+        ("browser_navigate", json!({"url": "ftp://x/"})),
+        ("browser_exec", code),
+    ] {
+        let refused = at_once(&server, tool, arguments).await?;
+        let refused = text_content(&refused);
+        let times = if tool == "browser_exec" { 2 } else { 1 };
+        assert_eq!(
+            refused.matches("open in another app").count(),
+            times,
+            "{refused}"
+        );
+    }
+    at_once(&server, "browser_get_state", json!({})).await?;
+    at_once(&server, "browser_click", json!({"index": 0})).await?;
+    let button = at_once(&server, "browser_get_html", json!({"selector": "button"})).await?;
+    assert!(text_content(&button).contains(">hit<"), "{button:?}");
     Ok(())
 }
 

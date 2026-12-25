@@ -52,6 +52,37 @@ pub fn require_full_url(url: &str) -> Result<()> {
         "{:?} is not a full URL: start it with https:// (or http://)",
         url.chars().take(100).collect::<String>()
     );
+    refuse_app_url(url)
+}
+
+/// Refuses a link that Chrome hands to another app, such as `ftp:` or `slack:`. It asks first, in a
+/// prompt no command can see or close, and until the tab leaves the site its page gets no input.
+pub fn refuse_app_url(url: &str) -> Result<()> {
+    let Ok(url) = Url::parse(url) else {
+        return Ok(());
+    };
+    ensure!(
+        matches!(
+            url.scheme(),
+            "http"
+                | "https"
+                | "file"
+                | "data"
+                | "blob"
+                | "about"
+                | "javascript"
+                | "view-source"
+                | "filesystem"
+                | "devtools"
+                | "chrome"
+                | "chrome-extension"
+                | "chrome-untrusted"
+                | "edge"
+                | "brave"
+        ),
+        "{}: links open in another app, not in the browser",
+        url.scheme()
+    );
     Ok(())
 }
 
@@ -199,6 +230,10 @@ mod tests {
             "chrome://version",
         ] {
             require_full_url(url).expect(url);
+        }
+        for url in ["ftp://x/", "mailto:a@example.com", "SLACK://open"] {
+            let error = require_full_url(url).expect_err(url).to_string();
+            assert!(error.contains("open in another app"), "{error}");
         }
     }
 }

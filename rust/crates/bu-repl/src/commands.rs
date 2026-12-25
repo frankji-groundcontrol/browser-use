@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bu_actor::refuse_app_url;
 use serde_json::{json, Value};
 
 use crate::{
@@ -25,6 +26,12 @@ const SETTLE: Duration = Duration::from_secs(2);
 impl Host {
     pub(crate) fn check(&self, url: &str) -> Result<(), Failure> {
         blocked(&self.actor.policy(), url).map_or(Ok(()), |why| Err(Failure::Blocked(why)))
+    }
+
+    /// For a URL about to be opened.
+    pub(crate) fn check_new(&self, url: &str) -> Result<(), Failure> {
+        self.check(url)?;
+        refuse_app_url(url).map_err(|why| Failure::Runtime(why.to_string()))
     }
 
     /// Refuses to act on a tab that shows a disallowed page, however it got there.
@@ -149,7 +156,7 @@ impl Host {
         let timeout = Duration::try_from_secs_f64(request["timeout"].as_f64().unwrap_or(20.0))
             .map_err(|_| Failure::Runtime("the timeout must be a positive number".into()))?;
         if matches!(method, "Page.navigate" | "Target.createTarget") {
-            self.check(params["url"].as_str().unwrap_or_default())?;
+            self.check_new(params["url"].as_str().unwrap_or_default())?;
         }
         let cdp = self.link().await?;
         let session = request["session_id"].as_str();

@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 mod repl;
 
+pub use bu_cdp::refuse_app_url;
 pub use bu_cdp::BrowserKind;
 pub use bu_cdp::ScreenshotFormat;
 pub use bu_cdp::SelectOptionOutcome;

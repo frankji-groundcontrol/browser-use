@@ -51,8 +51,8 @@ See [issues/2026-08-26-installed-binary-drift-from-build-tree.md](../issues/2026
    must print an rmcp error and exit `1`. Exit `137` = broken signature.
 2. **Protocol probe** — pipe `initialize` + `tools/list` JSON-RPC lines over
    stdio; assert serverInfo `name=browser-use` and the expected tool count
-   (**23**, or **22** when `BROWSER_USE_DISABLE_EXEC=true` removes `browser_exec`;
-   it was 21 from `3c6a553e7` and 19 on 2026-08-26. 15 match the Python 0.x server,
+   (**23**, or **21** when `BROWSER_USE_DISABLE_EXEC=true` removes `browser_exec` and
+   `retry_with_browser_use_agent`; it was 21 from `3c6a553e7` and 19 on 2026-08-26. 15 match the Python 0.x server,
    `browser_type` with Python's schema plus coordinate mode, and 6 additions:
    `browser_set_viewport`, `browser_read_clipboard`, `browser_select_option`,
    `browser_paste_at_coordinates`, `browser_press_key`, `browser_upload_file`. The

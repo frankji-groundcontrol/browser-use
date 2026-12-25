@@ -58,10 +58,12 @@ gives `browser-use-rs` the same capabilities without removing any existing tool.
   told apart. Errors name their cause and never the gateway address or the key.
 - A reply that the provider withheld (`content_filter`, Claude's `refusal`) is an error
   and no longer passes for the answer.
-
 - `browser_navigate` reported success for a URL without a scheme, a download or a
   server that never answered, and then lost the next navigation too. These are errors
   now, and the next navigation works.
+- Opening a link to another app, such as `ftp:`, made every later click on the site do
+  nothing. It is refused now; a *clicked* one
+  [still does that](../../issues/2026-12-25-app-links-swallow-clicks.md).
 - `browser_go_back` took 5 s whenever the page came from the back/forward cache.
 - Passwords, one-time codes and card data showed in the `text` of `browser_get_state`.
 - `browser_type` wrote into the previously focused field when the target was a slider

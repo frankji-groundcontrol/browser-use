@@ -182,7 +182,7 @@ impl Host {
     }
 
     pub(crate) async fn new_tab(self: &Arc<Self>, url: &str) -> Result<Value, Failure> {
-        self.check(url)?;
+        self.check_new(url)?;
         let cdp = self.link().await?;
         let _one = self.choosing.lock().await;
         let reuse = {
