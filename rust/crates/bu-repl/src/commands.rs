@@ -140,9 +140,13 @@ impl Host {
             let sent = cdp
                 .call(Some(&session), "Page.navigate", params, OPTIONAL)
                 .await?;
-            if let Some(tab) = self.state().tabs.get_mut(tab) {
+            // Or the other tools still judge the tab by the page it has just left.
+            self.shown_frame(cdp, &session, &sent["loaderId"]).await;
+            let mut state = self.state();
+            if let Some(tab) = state.tabs.get_mut(tab) {
                 tab.navigated = false;
             }
+            state.navigated.insert(tab.to_owned());
             Ok::<_, Failure>(sent)
         };
         match blank.await {
@@ -342,23 +346,29 @@ impl Host {
         if done["errorText"] != "net::ERR_BLOCKED_BY_ADMINISTRATOR" || !self.own() {
             return;
         }
-        // The answer comes a little before the error page, which knows the link.
+        let frame = self.shown_frame(cdp, session, &done["loaderId"]).await;
+        let link = frame["unreachableUrl"].as_str().unwrap_or_default();
+        if refuse_app_url(link).is_err() {
+            done["errorText"] = leads_to_app(link).into();
+        }
+    }
+
+    /// The tab's frame once it shows the document that `Page.navigate` has announced: the answer
+    /// comes a little before the document.
+    async fn shown_frame(&self, cdp: &Cdp, session: &str, loader: &Value) -> Value {
         let began = Instant::now();
         while began.elapsed() < OPTIONAL {
-            let tree = cdp
+            let mut tree = cdp
                 .call(Some(session), "Page.getFrameTree", json!({}), OPTIONAL)
                 .await
                 .unwrap_or_default();
-            let frame = &tree["frameTree"]["frame"];
-            if frame["loaderId"] == done["loaderId"] {
-                let link = frame["unreachableUrl"].as_str().unwrap_or_default();
-                if refuse_app_url(link).is_err() {
-                    done["errorText"] = leads_to_app(link).into();
-                }
-                return;
+            let frame = tree["frameTree"]["frame"].take();
+            if frame["loaderId"] == *loader {
+                return frame;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        Value::Null
     }
 
     /// An open dialog freezes the page, so a call it holds fails within seconds and names the
