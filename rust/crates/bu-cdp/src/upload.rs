@@ -28,6 +28,8 @@ pub struct UploadOutcome {
     /// Whether the input still holds them. Many uploaders take the files in their
     /// change handler and empty the input again.
     pub held: bool,
+    /// How many other files it holds, as when a page adds each pick to the earlier ones.
+    pub others: usize,
 }
 
 const FIND: &str = "(selector => { \
@@ -63,21 +65,16 @@ impl BrowserPage {
         // A page that navigates on change cannot be asked any more.
         let sizes = "function() { return Array.from(this.files || [], file => file.size) }";
         let held = self.call_on(&input, sizes, &[]).await.unwrap_or_default();
-        let held = held.as_array().cloned().unwrap_or_default();
+        let held: Vec<u64> = serde_json::from_value(held).unwrap_or_default();
         self.release_objects().await;
         let wanted = files
             .iter()
-            .map(|file| Ok(Value::from(std::fs::metadata(file)?.len())))
+            .map(|file| Ok(std::fs::metadata(file)?.len()))
             .collect::<Result<Vec<_>>>()?;
-        if !held.is_empty() && held != wanted {
-            bail!(
-                "the input holds files of {held:?} bytes instead of {wanted:?}: it takes only one \
-                 file, or the browser runs on another machine and cannot read local paths"
-            );
-        }
         Ok(UploadOutcome {
             files,
             held: !held.is_empty(),
+            others: files_beside(&held, &wanted)?,
         })
     }
 
@@ -99,6 +96,37 @@ impl BrowserPage {
     }
 }
 
+/// How many files an input holds besides those just sent, given their sizes. An empty input is no
+/// failure: the page has taken the files.
+fn files_beside(held: &[u64], wanted: &[u64]) -> Result<usize> {
+    let mut others = held.to_vec();
+    let missing = wanted
+        .iter()
+        .filter(
+            |size| match others.iter().position(|other| other == *size) {
+                Some(at) => {
+                    others.swap_remove(at);
+                    false
+                }
+                None => true,
+            },
+        )
+        .count();
+    if held.is_empty() || missing == 0 {
+        return Ok(others.len());
+    }
+    ensure!(
+        others.is_empty(),
+        "the browser could not read the files: it probably runs on another machine, where these \
+         paths do not exist"
+    );
+    bail!(
+        "the input took only {} of {} files; it may accept just one at a time",
+        held.len(),
+        wanted.len()
+    )
+}
+
 /// Chrome takes any string as a path and holds an empty file when it is wrong.
 fn local_files(paths: &[String]) -> Result<Vec<PathBuf>> {
     paths
@@ -114,4 +142,29 @@ fn local_files(paths: &[String]) -> Result<Vec<PathBuf>> {
             Ok(file)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::files_beside;
+
+    #[test]
+    fn an_upload_fails_only_when_a_file_sent_is_missing() {
+        for (held, wanted, others) in [
+            (&[11][..], &[11][..], 0),
+            (&[], &[11], 0),
+            (&[1, 4], &[4], 1),
+            (&[4, 4, 4], &[4], 2),
+        ] {
+            assert_eq!(files_beside(held, wanted).unwrap(), others, "{held:?}");
+        }
+        for (held, wanted, why) in [
+            (&[3][..], &[3, 3][..], "took only 1 of 2 files"),
+            (&[0], &[11], "another machine"),
+            (&[1, 0], &[11], "another machine"),
+        ] {
+            let error = files_beside(held, wanted).unwrap_err().to_string();
+            assert!(error.contains(why), "{held:?}: {error}");
+        }
+    }
 }

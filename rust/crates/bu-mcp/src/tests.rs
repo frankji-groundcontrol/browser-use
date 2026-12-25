@@ -27,6 +27,8 @@ mod extract_tests;
 #[cfg(feature = "live-chrome")]
 mod forms;
 #[cfg(feature = "live-chrome")]
+mod navigation;
+#[cfg(feature = "live-chrome")]
 mod page_events;
 
 /// The one place that states how many tools the server lists.
@@ -273,6 +275,17 @@ async fn set_viewport_changes_css_width_and_clears() -> anyhow::Result<()> {
         ))
         .await?;
     assert_eq!(text_content(&applied), "Viewport set to 377x844");
+    let one_side = server
+        .call_browser_tool(call(
+            "browser_set_viewport",
+            json!({"width": 377, "height": 0}),
+        ))
+        .await?;
+    let height = server.actor().evaluate("innerHeight").await?;
+    assert_eq!(
+        text_content(&one_side),
+        format!("Viewport set to 377x{height}")
+    );
 
     server
         .call_browser_tool(call(REPORTER, width_page.clone()))
@@ -330,7 +343,18 @@ async fn set_viewport_changes_css_width_and_clears() -> anyhow::Result<()> {
             json!({"width": 0, "height": 0}),
         ))
         .await?;
-    assert_eq!(text_content(&cleared), "Viewport override cleared");
+    // The window has a size of its own, so the reply names it.
+    let inner = server
+        .actor()
+        .evaluate("innerWidth + 'x' + innerHeight")
+        .await?;
+    assert_eq!(
+        text_content(&cleared),
+        format!(
+            "Viewport override cleared; the window is {}",
+            inner.as_str().unwrap()
+        )
+    );
 
     server.call_browser_tool(call(REPORTER, width_page)).await?;
     let restored = server
@@ -2380,6 +2404,13 @@ async fn navigate_enforces_allowed_domains_policy() -> anyhow::Result<()> {
         text_content(&blocked).contains("security policy"),
         "block message should mention the policy: {blocked:?}"
     );
+    let hostless = server
+        .call_browser_tool(call("browser_navigate", json!({"url": "example.com"})))
+        .await?;
+    assert_eq!(
+        text_content(&hostless),
+        "browser_navigate failed: \"example.com\" is not a full URL: start it with https:// (or http://)"
+    );
 
     Ok(())
 }
@@ -3117,6 +3148,14 @@ mod without_chrome {
             Some(rmcp::model::ContentBlock::Text(text)) if text.text
                 == "browser_navigate failed: failed to navigate: net::ERR_CONNECTION_REFUSED"
         ));
+        // As chromiumoxide's errors do, which name themselves as their cause.
+        let error = anyhow::anyhow!("gone").context("gone").context("failed");
+        let result = browser_tool_error("browser_click failed", error);
+        assert!(matches!(
+            result.content.first(),
+            Some(rmcp::model::ContentBlock::Text(text)) if text.text
+                == "browser_click failed: failed: gone"
+        ));
     }
 
     #[tokio::test]
@@ -3128,6 +3167,10 @@ mod without_chrome {
             (json!({"index": 1, "paths": "a.txt"}), "paths"),
             (json!({"index": 1, "paths": ["a.txt", 2]}), "paths"),
             (json!({"paths": ["a.txt"]}), "index or selector"),
+            (
+                json!({"index": null, "selector": null, "paths": ["a.txt"]}),
+                "index or selector",
+            ),
             (
                 json!({"index": 1, "selector": "input", "paths": ["a.txt"]}),
                 "index or selector",

@@ -78,17 +78,21 @@ impl BrowserPage {
         })
     }
 
-    /// In an attached browser, activates a hidden tab only when it cannot be captured
-    /// otherwise: that switches the tab its user is looking at.
-    async fn capture(&self, params: CaptureScreenshotParams) -> Result<String> {
+    /// Whether another tab covers this one.
+    pub(crate) async fn is_hidden(&self) -> bool {
         let visibility = self.eval("document.visibilityState");
-        let hidden = tokio::time::timeout(Duration::from_secs(5), visibility)
+        tokio::time::timeout(Duration::from_secs(5), visibility)
             .await
             .ok()
             .and_then(Result::ok)
             .and_then(|state| state.into_value::<String>().ok())
-            .is_some_and(|state| state == "hidden");
-        if hidden {
+            .is_some_and(|state| state == "hidden")
+    }
+
+    /// In an attached browser, activates a hidden tab only when it cannot be captured
+    /// otherwise: that switches the tab its user is looking at.
+    async fn capture(&self, params: CaptureScreenshotParams) -> Result<String> {
+        if self.is_hidden().await {
             if self.attached {
                 let attempt = self.page.execute(params.clone());
                 if let Ok(shot) = tokio::time::timeout(HIDDEN_CAPTURE_TRY, attempt).await {

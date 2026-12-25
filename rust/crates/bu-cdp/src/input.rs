@@ -2,7 +2,7 @@
 //! document's `activeElement`: for a field in a frame or a shadow root that is the
 //! frame or the host.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use chromiumoxide::cdp::{
     browser_protocol::{
         dom::{BackendNodeId, FocusParams, ResolveNodeParams},
@@ -33,26 +33,46 @@ pub enum TypeOutcome {
 
 const OBJECT_GROUP: &str = "browser-use-input";
 
-/// The element that takes the text once `this` has focus. A combobox often moves
-/// focus to an overlay input of its own.
+/// The field that takes the text once `this` has focus: `this`, or the one its page moved focus
+/// to, as a combobox does with an input inside it or in an overlay. Chrome gives text for anything
+/// else to the field that had focus before.
 const FIELD: &str = r#"function() {
+    const custom = el => el === this && el.tagName.includes('-') && 'value' in el;
+    const takes = el => el.isContentEditable || el.tagName === 'TEXTAREA' || custom(el)
+        || el.tagName === 'INPUT' && !['button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'reset', 'submit'].includes(el.type);
     let active = this.ownerDocument.activeElement;
     while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
-    for (let up = active; up; up = up.parentNode || up.host) if (up === this) return this;
-    const text = active && (['INPUT', 'TEXTAREA'].includes(active.tagName) || active.isContentEditable);
-    return text ? active : this;
+    let up = active;
+    while (up && up !== this) up = up.parentNode || up.host;
+    const field = [up, active, this].find(el => el && takes(el));
+    if (!field) {
+        const kind = this.tagName === 'INPUT' ? this.type + ' input' : '<' + this.tagName.toLowerCase() + '>';
+        throw new Error('a ' + kind + ' takes no text' + (this.type === 'file' ? ': give it files with browser_upload_file' : ''));
+    }
+    if (field.disabled || field.readOnly) throw new Error('the field is ' + (field.disabled ? 'disabled' : 'read-only'));
+    return field;
 }"#;
 
-/// True when `this` is a date or time input, which takes a value but no typed text.
+/// Why `this` cannot take focus.
+const NO_FOCUS: &str = r#"function() {
+    if (this.matches(':disabled')) return 'the field is disabled';
+    const label = this.tagName === 'LABEL' ? '; use the index of the field it names' : '';
+    return 'a <' + this.tagName.toLowerCase() + '> cannot take focus, so it takes no text' + label;
+}"#;
+
+/// True when `this` is an input such as a date or a slider, which takes a value but no typed text.
 const FILL_NATIVE: &str = r#"function(value) {
-    if (this.tagName !== 'INPUT' || !['date', 'time', 'datetime-local', 'month', 'week'].includes(this.type))
+    if (this.tagName !== 'INPUT' || !['date', 'time', 'datetime-local', 'month', 'week', 'range', 'color'].includes(this.type))
         return false;
-    if (this.disabled || this.readOnly) throw new Error('input is disabled or read-only');
     const view = this.ownerDocument.defaultView;
     const setter = Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, 'value').set;
     const probe = this.cloneNode(false);
     setter.call(probe, value);
-    if (value !== '' && probe.value === '') throw new Error('invalid native input value');
+    // These two are never empty: they turn what they cannot read into a default.
+    const unread = this.type === 'range' ? !value.trim() || !isFinite(value)
+        : this.type === 'color' ? probe.value === '#000000' && value !== '#000000'
+        : value !== '' && probe.value === '';
+    if (unread) throw new Error('invalid native input value');
     setter.call(this, value);
     this.dispatchEvent(new view.Event('input', { bubbles: true }));
     this.dispatchEvent(new view.Event('change', { bubbles: true }));
@@ -75,12 +95,12 @@ const CLEAR: &str = r#"function() {
         } catch (e) {
             this.value = '';
         }
-    } else if ('value' in this) {
+    } else if (this.isContentEditable) {
+        this.textContent = '';
+    } else {
         // Web components keep their own setter; the HTMLInputElement one throws
         // Illegal invocation on them.
         this.value = '';
-    } else {
-        this.textContent = '';
     }
     this.dispatchEvent(new view.Event('input', { bubbles: true }));
     this.dispatchEvent(new view.Event('change', { bubbles: true }));
@@ -95,8 +115,9 @@ const NOTIFY: &str = r#"function() {
     this.dispatchEvent(new view.Event('change', { bubbles: true }));
 }"#;
 
+/// What the field holds, and whether it hides that.
 const READ: &str = "function() { \
-    return this.isContentEditable ? this.innerText : 'value' in this ? this.value : null; }";
+    return [this.isContentEditable ? this.innerText : this.value, this.type === 'password']; }";
 
 /// The focused element, through shadow roots and same-origin frames.
 const FOCUSED: &str = r#"(() => {
@@ -105,6 +126,10 @@ const FOCUSED: &str = r#"(() => {
         active = inner;
     return active;
 })()"#;
+
+/// Controls that take focus but no typing, as a quoted selector.
+const NO_CARET: &str = "'button, select, input:is([type=button], [type=checkbox], [type=color], \
+    [type=file], [type=image], [type=radio], [type=range], [type=reset], [type=submit])'";
 
 impl BrowserPage {
     /// Empties a field so that `text` can replace what it held.
@@ -125,15 +150,15 @@ impl BrowserPage {
                 .await?;
             return Ok(Some(TypeOutcome::Selected(picked.label)));
         }
-        let node = self.focused_node(backend_node_id).await?;
-        if self.call_on(&node, FILL_NATIVE, &[text.into()]).await? == true {
+        let field = self.focused_field(backend_node_id).await?;
+        if self.call_on(&field, FILL_NATIVE, &[text.into()]).await? == true {
+            let held = self.call_on(&field, READ, &[]).await.unwrap_or_default();
             self.release_objects().await;
             return Ok(Some(TypeOutcome::Typed {
                 sensitive: false,
-                shown: None,
+                shown: differing(&held[0], text),
             }));
         }
-        let field = self.field(&node).await?;
         self.call_on(&field, CLEAR, &[])
             .await
             .context("failed to clear focused element")?;
@@ -146,8 +171,7 @@ impl BrowserPage {
         backend_node_id: i64,
         text: &str,
     ) -> Result<TypeOutcome> {
-        let node = self.focused_node(backend_node_id).await?;
-        let field = self.field(&node).await?;
+        let field = self.focused_field(backend_node_id).await?;
         if !text.is_empty() {
             self.insert_text(text).await?;
             // Typing may have moved on to another page or replaced the field.
@@ -156,14 +180,12 @@ impl BrowserPage {
         let held = self.call_on(&field, READ, &[]).await.unwrap_or_default();
         self.release_objects().await;
         Ok(TypeOutcome::Typed {
-            sensitive: self
-                .sensitive_nodes_guard()
-                .get(self.page.target_id().inner())
-                .is_some_and(|nodes| nodes.contains(&backend_node_id)),
-            shown: held
-                .as_str()
-                .filter(|held| !same_text(held, text))
-                .map(str::to_owned),
+            sensitive: held[1] == true
+                || self
+                    .sensitive_nodes_guard()
+                    .get(self.page.target_id().inner())
+                    .is_some_and(|nodes| nodes.contains(&backend_node_id)),
+            shown: differing(&held[0], text),
         })
     }
 
@@ -177,6 +199,26 @@ impl BrowserPage {
         .context("failed to dispatch framework input events after typing")?
         .into_value()
         .context("failed to read the focused element")
+    }
+
+    /// Fails when the focused control takes no typing: Chrome would give the text, and a clear
+    /// before it, to the field that had focus earlier.
+    pub(crate) async fn require_typing_focus(&self) -> Result<()> {
+        let control: String = self
+            .eval(format!(
+                "(el => !el?.matches({NO_CARET}) ? '' : el.tagName === 'INPUT' ? el.type + ' input' \
+                    : '<' + el.tagName.toLowerCase() + '>')({FOCUSED})"
+            ))
+            .await
+            .context("failed to read the focused element")?
+            .into_value()
+            .context("failed to read the focused element")?;
+        ensure!(
+            control.is_empty(),
+            "a {control} has focus at these coordinates, and it takes no typed text; use its index \
+             from browser_get_state"
+        );
+        Ok(())
     }
 
     /// Whether a password field has focus.
@@ -197,20 +239,20 @@ impl BrowserPage {
         Ok(())
     }
 
-    async fn focused_node(&self, backend_node_id: i64) -> Result<RemoteObjectId> {
-        self.page
-            .execute(
-                FocusParams::builder()
-                    .backend_node_id(BackendNodeId::new(backend_node_id))
-                    .build(),
-            )
-            .await
-            .with_context(|| format!("failed to focus backend node id {backend_node_id}"))?;
-        self.node_object(backend_node_id).await
-    }
-
-    async fn field(&self, node: &RemoteObjectId) -> Result<RemoteObjectId> {
-        self.call(node, FIELD, &[], false)
+    /// Focuses a node and finds the field that takes text now.
+    async fn focused_field(&self, backend_node_id: i64) -> Result<RemoteObjectId> {
+        let node = self.node_object(backend_node_id).await?;
+        let focus = FocusParams::builder()
+            .backend_node_id(BackendNodeId::new(backend_node_id))
+            .build();
+        if let Err(error) = self.page.execute(focus).await {
+            let why = self.call_on(&node, NO_FOCUS, &[]).await.unwrap_or_default();
+            return Err(match why.as_str() {
+                Some(why) => anyhow!("{why}"),
+                None => anyhow!(error).context("failed to focus the element"),
+            });
+        }
+        self.call(&node, FIELD, &[], false)
             .await?
             .object_id
             .context("the focused field has no remote object")
@@ -287,6 +329,12 @@ pub(crate) fn exception_text(details: &ExceptionDetails) -> &str {
         .unwrap_or(&details.text);
     let line = text.lines().next().unwrap_or(text);
     line.strip_prefix("Error: ").unwrap_or(line)
+}
+
+/// What a field holds, when that is not the text typed.
+fn differing(held: &Value, typed: &str) -> Option<String> {
+    let held = held.as_str().filter(|held| !same_text(held, typed))?;
+    Some(held.to_owned())
 }
 
 /// Whether a field holds what was typed, apart from what every field changes:

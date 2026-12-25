@@ -185,6 +185,49 @@ fn a_prohibited_scheme_pattern_without_a_port_blocks_every_port() {
 }
 
 #[test]
+fn a_prohibited_path_covers_everything_that_starts_with_it() {
+    check(
+        &prohibit(&[
+            "https://site.test/admin",
+            "https://site.test/find?q=",
+            "https://glob.test/x?*",
+            "https://glob.test/*/private",
+            "https://all.test/",
+            "https://mark.test/a#b",
+        ]),
+        &[
+            "https://site.test/",
+            "https://site.test/find",
+            "https://site.test/find?p=1",
+            "https://glob.test/",
+            "https://glob.test/private",
+        ],
+        &[
+            "https://site.test/admin",
+            "https://site.test/admin/x",
+            "https://site.test/admin.php",
+            "https://site.test/admin-panel?a=1",
+            "https://site.test/x/../admin.php",
+            "https://site.test/find?q=abc",
+            "https://glob.test/x?a=1",
+            "https://glob.test/a/b/private",
+            "https://all.test",
+            "https://all.test/any?x",
+            "https://mark.test/a",
+        ],
+    );
+    // An allowlist keeps the strict reading.
+    check(
+        &allow(&["https://site.test/admin", "https://site.test/find?q="]),
+        &["https://site.test/admin/x", "https://site.test/find?q="],
+        &[
+            "https://site.test/admin.php",
+            "https://site.test/find?q=abc",
+        ],
+    );
+}
+
+#[test]
 fn prohibited_is_ignored_when_an_allowlist_is_set() {
     let policy = UrlPolicy {
         prohibited_domains: owned(&["https://example.com"]),

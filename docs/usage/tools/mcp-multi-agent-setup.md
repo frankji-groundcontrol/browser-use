@@ -106,7 +106,10 @@ come back empty. Provision one with playwright or the Python package's
 
 Chromium's sandbox stays on. If a launch fails for any reason, the server retries
 once with `--no-sandbox` and logs a warning; Ubuntu 23.10+/24.04 needs that
-(`apparmor_restrict_unprivileged_userns=1`). Headless
+(`apparmor_restrict_unprivileged_userns=1`). Inside another sandbox (`sandbox-exec` on
+macOS) Chromium starts but its pages crash, which is no failed launch, so every tool
+times out: run the server outside it, or point `CHROME` at a script that starts the
+browser with `--no-sandbox`. Headless
 is the default; set `BROWSER_USE_HEADLESS=true` explicitly if you want to be sure.
 
 Unlike the Python server, **each process gets its own unique `user_data_dir`**,

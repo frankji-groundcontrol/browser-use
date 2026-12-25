@@ -83,6 +83,10 @@ into it). For your own headed Chrome it does not, since the state would outlive
 the agent's visit. If a Flutter field drops text there, bring that tab to the
 front with `browser_switch_tab`.
 
+JavaScript dialogs in a tab you opened are yours to answer. The server accepts one
+there only while a tool is acting on that tab; a tool called while yours is open
+fails at once and names it.
+
 > **Weigh this one.** The agent gets your real cookies and can act as you on
 > every site you are signed into. Prefer a dedicated persistent profile unless
 > you specifically need existing logins.

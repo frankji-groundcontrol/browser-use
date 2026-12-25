@@ -116,7 +116,7 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
                 .upload_files(None, Some("input"), &["Cargo.toml".into()])
                 .await
                 .map(|_| ()),
-            "viewport" => actor.set_viewport(400, 300, false).await,
+            "viewport" => actor.set_viewport(400, 300, false).await.map(|_| ()),
             _ => actor.get_html(None).await.map(|_| ()),
         };
         assert!(result.is_err(), "{action} acted on a forbidden page");
@@ -238,6 +238,77 @@ async fn popups_left_on_a_forbidden_page_are_reset_and_named() -> Result<()> {
         urls.iter().all(|url| !url.contains("localhost")),
         "{urls:?}"
     );
+    Ok(())
+}
+
+/// In a tab the user opened, a dialog is ours only while a command of ours acts on that tab.
+#[tokio::test]
+async fn a_users_dialog_waits_for_the_user_in_a_tab_we_have_used() -> Result<()> {
+    let owner = BrowserSession::launch_headless().await?;
+    // The owner is a person who has not answered yet.
+    owner.dialog_switch().accept(false);
+    let theirs = owner.primary_page().await?;
+    theirs
+        .navigate(
+            "data:text/html,<title>-</title><button onclick=\"document.title = 'deleted:' + \
+             confirm('Delete?')\">Delete</button>",
+        )
+        .await?;
+
+    let (tx, rx) = mpsc::channel(8);
+    let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
+    let mut actor = BrowserActor::new(None);
+    actor.policy = UrlPolicy::default();
+    let session = BrowserSession::attach(&owner.websocket_url().await).await?;
+    actor.shared.watch_dialogs(session.dialog_switch());
+    actor.session = Some(session);
+    let shared = actor.shared.clone();
+    let task = tokio::spawn(actor.run(rx, shutdown_rx));
+    let actor = ActorHandle {
+        tx,
+        shutdown_tx,
+        shared,
+    };
+
+    // It drives their tab, and is done.
+    let elements = actor.get_state(false).await?.elements;
+    assert_eq!(elements[0].text, "Delete");
+    let click = "setTimeout(() => document.querySelector('button').click(), 50); true";
+    theirs.evaluate_json(click).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(actor.take_notices().await?, Vec::<String>::new());
+
+    // The tools say so instead of hanging, and other tabs work.
+    let quick = std::time::Duration::from_secs(5);
+    let held = tokio::time::timeout(quick, actor.get_state(false)).await?;
+    let held = held.expect_err("their dialog is open").to_string();
+    assert!(
+        held.contains(r#"a JavaScript confirm is open: "Delete?""#),
+        "{held}"
+    );
+    let tabs = tokio::time::timeout(quick, actor.list_tabs()).await??;
+    assert_eq!(tabs.len(), 1, "still listed: {tabs:?}");
+
+    owner.dialog_switch().accept(true);
+    tokio::time::timeout(quick, async {
+        while theirs.state().await?.title != "deleted:true" {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        anyhow::Ok(())
+    })
+    .await??;
+    let answered = owner.take_notices();
+    owner.dialog_switch().accept(false);
+
+    // Our own click there raises our own dialog.
+    tokio::time::timeout(quick, actor.click(0, false)).await??;
+    let accepted = actor.take_notices().await?;
+    actor.shutdown().await?;
+    task.await?;
+    owner.close().await?;
+    let line = r#"[dialog confirm] "Delete?" (accepted)"#;
+    assert_eq!(answered, [line], "the owner answered");
+    assert_eq!(accepted, [line]);
     Ok(())
 }
 

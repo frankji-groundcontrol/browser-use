@@ -10,7 +10,8 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use bu_cdp::{
-    BrowserPage, BrowserSession, FileInput, PageState, SelectorMapElement, TabInfo, UrlPolicy,
+    require_full_url, BrowserPage, BrowserSession, FileInput, PageState, SelectorMapElement,
+    TabInfo, UrlPolicy,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -306,8 +307,9 @@ impl ActorHandle {
         .await
     }
 
-    /// Sets the CSS viewport of the active page (0x0 clears the override).
-    pub async fn set_viewport(&self, width: u32, height: u32, mobile: bool) -> Result<()> {
+    /// Sets the CSS viewport of the active page (0x0 clears the override). Returns the size in
+    /// force.
+    pub async fn set_viewport(&self, width: u32, height: u32, mobile: bool) -> Result<(u32, u32)> {
         self.request(|reply| Command::SetViewport {
             width,
             height,
@@ -504,7 +506,7 @@ enum Command {
         width: u32,
         height: u32,
         mobile: bool,
-        reply: Reply<()>,
+        reply: Reply<(u32, u32)>,
     },
     ReadClipboard {
         reply: Reply<String>,
@@ -631,6 +633,9 @@ impl BrowserActor {
                         self.selector_cache.clear();
                         tracing::warn!("browser command timed out; dropping it and continuing");
                     }
+                    if let Some(session) = &self.session {
+                        session.rest();
+                    }
                 }
             }
         }
@@ -690,7 +695,10 @@ impl BrowserActor {
                 let _ = reply.send(self.page_state().await);
             }
             Command::TakeNotices { reply } => {
-                let _ = reply.send(Ok(self.take_notices()));
+                // A caller that gave up would take them along; the next one still wants them.
+                if !reply.is_closed() {
+                    let _ = reply.send(Ok(self.take_notices()));
+                }
             }
             Command::Click {
                 index,
@@ -836,6 +844,7 @@ impl BrowserActor {
     }
 
     async fn navigate(&mut self, url: &str, new_tab: bool) -> Result<Option<String>> {
+        require_full_url(url)?;
         // Enforcement point #1: block disallowed targets before navigating.
         self.ensure_url_allowed(url)?;
         let page = if new_tab {
@@ -1059,7 +1068,7 @@ impl BrowserActor {
         self.guard_active_url().await?.read_clipboard().await
     }
 
-    async fn set_viewport(&mut self, width: u32, height: u32, mobile: bool) -> Result<()> {
+    async fn set_viewport(&mut self, width: u32, height: u32, mobile: bool) -> Result<(u32, u32)> {
         self.guard_active_url()
             .await?
             .set_viewport(width, height, mobile)
@@ -1120,6 +1129,7 @@ impl BrowserActor {
     async fn switch_tab(&mut self, tab: &str) -> Result<PageState> {
         let session = self.active_session().await?;
         let page = session.tab(tab).await?;
+        session.drive(&page)?;
         self.selector_cache.clear();
         // A refused tab does not become the active one.
         self.guard_page_url(&page).await?;
@@ -1142,16 +1152,19 @@ impl BrowserActor {
         }
 
         self.selector_cache.clear();
+        let Some(session) = &self.session else {
+            return Ok(String::new());
+        };
         // Reset a disallowed active page before returning its URL.
         let current_url = match self.page.clone() {
-            Some(page) => {
+            Some(page) if session.drive(&page).is_ok() => {
                 self.guard_page_url(&page).await?;
                 page.state()
                     .await
                     .map(|state| state.url)
                     .unwrap_or_default()
             }
-            None => String::new(),
+            _ => String::new(),
         };
         Ok(current_url)
     }
@@ -1210,7 +1223,16 @@ impl BrowserActor {
             .with_context(|| format!("interactive element index {index} not found"))
     }
 
+    /// The active tab, for a command that acts on it.
     async fn active_page(&mut self) -> Result<BrowserPage> {
+        let page = self.active_tab().await?;
+        if let Some(session) = &self.session {
+            session.drive(&page)?;
+        }
+        Ok(page)
+    }
+
+    async fn active_tab(&mut self) -> Result<BrowserPage> {
         self.active_session().await?;
         if let Some(page) = self.page.clone() {
             return Ok(page);

@@ -409,3 +409,265 @@ async fn a_hidden_file_input_is_not_clicked() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn an_upload_to_a_page_that_keeps_earlier_picks_works_twice() -> anyhow::Result<()> {
+    let server = open(
+        "<title>Merge</title><input id=many type=file multiple onchange=\"const all = new DataTransfer(); \
+         for (const file of [...(window.kept || []), ...this.files]) all.items.add(file); \
+         this.files = all.files; kept = [...all.files]\"><input id=one type=file>",
+    )
+    .await?;
+    let dir = std::env::temp_dir().join(format!("bu-merge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "a")?;
+    std::fs::write(&b, "bbbb")?;
+    let upload = |selector: &'static str, paths: Value| {
+        tool(
+            &server,
+            "browser_upload_file",
+            // Some clients send every optional argument.
+            json!({"index": null, "selector": selector, "paths": paths}),
+        )
+    };
+    let first = upload("#many", json!([a])).await?;
+    let second = upload("#many", json!([b])).await?;
+    let held = eval(&server, "[...many.files].map(file => file.name).join()").await?;
+    let refused = upload("#one", json!([a, b])).await?;
+    std::fs::remove_dir_all(&dir)?;
+    assert_ne!(first.is_error, Some(true), "{first:?}");
+    assert_ne!(second.is_error, Some(true), "{second:?}");
+    assert_eq!(held, "a.txt,b.txt");
+    assert!(
+        text_content(&second).contains("also kept 1 file(s)"),
+        "{second:?}"
+    );
+    assert_eq!(refused.is_error, Some(true));
+    assert!(
+        text_content(&refused).contains("took only 1 of 2 files"),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn typing_into_a_wrapper_fills_the_field_it_moves_focus_to() -> anyhow::Result<()> {
+    let server = open(
+        "<title>Combobox</title><div id=box role=combobox tabindex=-1 \
+         onfocus=\"this.querySelector('input').focus()\"><span>Tags</span><input id=q value=old></div>\
+         <div id=pick role=combobox tabindex=0>Pick <b>one</b></div>",
+    )
+    .await?;
+    let found = elements(&server).await?;
+    let typed = tool(
+        &server,
+        "browser_type",
+        json!({"index": nth(&found, "div", 0), "text": "new"}),
+    )
+    .await?;
+    assert_eq!(text_content(&typed), "Typed 'new' into element 0");
+    assert_eq!(
+        eval(&server, "[box.innerText.trim(), q.value]").await?,
+        json!(["Tags", "new"])
+    );
+    // No field takes focus here, and what it shows is not a text to clear.
+    let refused = tool(
+        &server,
+        "browser_type",
+        json!({"index": nth(&found, "div", 1), "text": "x"}),
+    )
+    .await?;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(
+        text_content(&refused).contains("a <div> takes no text"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        eval(&server, "[pick.innerHTML, q.value]").await?,
+        json!(["Pick <b>one</b>", "new"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slider_or_colour_is_set_and_no_other_field_gets_the_text() -> anyhow::Result<()> {
+    let server = open(
+        "<title>Trip</title><input id=g><input id=b type=range value=50 step=5 \
+         style='position:absolute;left:0;top:100px;width:200px;height:30px'>\
+         <input id=c type=color><input id=agree type=checkbox>",
+    )
+    .await?;
+    let found = elements(&server).await?;
+    let type_into = |n: usize, text: &'static str| {
+        let index = nth(&found, "input", n);
+        tool(
+            &server,
+            "browser_type",
+            json!({"index": index, "text": text}),
+        )
+    };
+    type_into(0, "3").await?;
+    let slid = type_into(1, "81").await?;
+    assert_eq!(
+        text_content(&slid),
+        r#"Typed '81' into element 1 (field now shows "80")"#
+    );
+    let coloured = type_into(2, "#ff0000").await?;
+    assert_eq!(text_content(&coloured), "Typed '#ff0000' into element 2");
+    for (n, text) in [(1, "wide"), (1, ""), (2, "nothing"), (3, "yes")] {
+        let refused = type_into(n, text).await?;
+        assert_eq!(refused.is_error, Some(true), "{text:?}: {refused:?}");
+    }
+    let refused = tool(
+        &server,
+        "browser_type",
+        json!({"coordinate_x": 100, "coordinate_y": 115, "text": "9"}),
+    )
+    .await?;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(
+        text_content(&refused).contains("a range input has focus"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        eval(&server, "[g.value, c.value, agree.checked]").await?,
+        json!(["3", "#ff0000", false])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_field_that_takes_no_text_keeps_its_value_and_says_why() -> anyhow::Result<()> {
+    let server = open(
+        "<title>Order</title><input id=o readonly value=A-1234><input id=d disabled value=B>\
+         <label>Notes <textarea id=t readonly>kept</textarea></label><input id=f type=file>",
+    )
+    .await?;
+    let found = elements(&server).await?;
+    for (tag, n, why) in [
+        ("input", 0, "browser_type failed: the field is read-only"),
+        ("input", 1, "browser_type failed: the field is disabled"),
+        ("textarea", 0, "browser_type failed: the field is read-only"),
+        (
+            "label",
+            0,
+            "browser_type failed: a <label> cannot take focus, so it takes no text; use the index \
+             of the field it names",
+        ),
+        (
+            "input",
+            2,
+            "browser_type failed: a file input takes no text: give it files with browser_upload_file",
+        ),
+    ] {
+        let refused = tool(
+            &server,
+            "browser_type",
+            json!({"index": nth(&found, tag, n), "text": "x"}),
+        )
+        .await?;
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert_eq!(text_content(&refused), why);
+    }
+    assert_eq!(
+        eval(&server, "[o.value, d.value, t.value]").await?,
+        json!(["A-1234", "B", "kept"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn what_a_secret_field_holds_is_nowhere_in_the_state() -> anyhow::Result<()> {
+    let server = open(
+        r#"<title>Secrets</title><label>Pw <input type=password></label>
+        <label>Code <input autocomplete=one-time-code></label>
+        <label><input autocomplete=cc-number></label>
+        <label for=set>Set by the server</label><input id=set type=password value=preset-secret>
+        <label>Month <select autocomplete=cc-exp-month><option>--</option><option>April</option></select></label>
+        <iframe width=400 height=80 srcdoc="<label>Framed <input type=password></label>"></iframe>
+        <input type=submit name=change_password value="Change password">"#,
+    )
+    .await?;
+    let found = elements(&server).await?;
+    // In document order: the one inside the frame comes before the button.
+    for (n, secret) in [
+        (0, "hunter2"),
+        (1, "998877"),
+        (2, "4111111111111111"),
+        (4, "swordfish"),
+    ] {
+        let typed = tool(
+            &server,
+            "browser_type",
+            json!({"index": nth(&found, "input", n), "text": secret}),
+        )
+        .await?;
+        assert!(
+            text_content(&typed).contains("characters, hidden>"),
+            "{typed:?}"
+        );
+    }
+    eval(
+        &server,
+        "document.querySelector('select').selectedIndex = 1",
+    )
+    .await?;
+
+    let found = elements(&server).await?;
+    let shown = serde_json::to_string(&found)?;
+    for secret in [
+        "hunter2",
+        "998877",
+        "4111",
+        "preset-secret",
+        "swordfish",
+        "April",
+    ] {
+        assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+    }
+    // The fields can still be told apart.
+    let texts: Vec<&str> = found
+        .iter()
+        .filter(|element| element["tag"] != "label")
+        .map(|element| element["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Pw",
+            "Code",
+            "",
+            "Set by the server",
+            "Month",
+            "Framed",
+            "Change password"
+        ]
+    );
+    assert_eq!(found[0]["text"], "Pw", "the label itself");
+    Ok(())
+}
+
+#[tokio::test]
+async fn elements_in_an_iframe_have_their_labels_and_states() -> anyhow::Result<()> {
+    let server = open(
+        r#"<title>Framed</title><iframe width=500 height=120 srcdoc="<button aria-expanded=true>Menu</button>
+        <button disabled>Off</button><label>Nm <input></label>
+        <iframe width=200 height=60 srcdoc='<button aria-expanded=false>Deep</button>'></iframe>"></iframe>"#,
+    )
+    .await?;
+    let found = elements(&server).await?;
+    let states = |text: &str| {
+        found
+            .iter()
+            .find(|element| element["tag"] == "button" && element["text"] == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {found:?}"))["states"]
+            .clone()
+    };
+    assert_eq!(states("Menu"), json!(["expanded"]));
+    assert_eq!(states("Off"), json!(["disabled"]));
+    assert_eq!(states("Deep"), json!(["collapsed"]));
+    let input = found.iter().find(|element| element["tag"] == "input");
+    assert_eq!(input.expect("the input")["text"], "Nm");
+    Ok(())
+}

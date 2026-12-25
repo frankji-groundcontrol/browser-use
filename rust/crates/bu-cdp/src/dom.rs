@@ -47,6 +47,8 @@ pub(crate) struct EnhancedNode {
     pub(crate) input_checked: Option<bool>,
     /// Whether this `<option>` is the one its `<select>` currently shows.
     pub(crate) option_selected: bool,
+    /// This field holds a secret; see [`is_secret_field`].
+    pub(crate) secret_field: bool,
 }
 /// Input types whose live value never enters the snapshot, so it cannot reach a
 /// caller, a log, or an LLM prompt by any later serialization.
@@ -63,6 +65,12 @@ const SENSITIVE_AUTOCOMPLETE_PREFIXES: &[&str] =
 /// It deliberately over-matches: hiding a harmless value costs a re-read, leaking
 /// a credential does not have an undo.
 const SENSITIVE_NAME_MARKERS: &[&str] = &["password", "passwd", "pwd", "passcode", "cvv", "cvc"];
+
+/// Inputs nobody types a secret into, whatever they are called:
+/// `<input type=submit name=change_password value="Change password">`.
+const UNTYPED_INPUT_TYPES: &[&str] = &[
+    "button", "checkbox", "file", "hidden", "image", "radio", "reset", "submit",
+];
 
 /// Longest live `value` kept, in characters. A pasted document in a textarea
 /// should not be able to flood `browser_get_state`.
@@ -123,12 +131,18 @@ impl SelectorMapCandidate {
         }
     }
 }
-pub(crate) fn collect_enhanced_dom_nodes(node: &Node, nodes: &mut HashMap<i64, EnhancedNode>) {
+
+/// Adds `node` and everything below it to `nodes`. `sensitive_seen` is as in [`merge_snapshot`].
+pub(crate) fn collect_enhanced_dom_nodes(
+    node: &Node,
+    nodes: &mut HashMap<i64, EnhancedNode>,
+    sensitive_seen: &HashSet<i64>,
+) {
     let backend_node_id = *node.backend_node_id.inner();
     let tag = node_tag(node);
     let attributes = node_attributes(node);
     let text = if node.node_type == 1 {
-        short_text(node_label(node))
+        short_text(node_label(node, sensitive_seen))
     } else if node.node_type == 3 {
         short_text(node.node_value.trim().to_owned())
     } else {
@@ -137,6 +151,7 @@ pub(crate) fn collect_enhanced_dom_nodes(node: &Node, nodes: &mut HashMap<i64, E
 
     let enhanced = nodes.entry(backend_node_id).or_default();
     enhanced.backend_node_id = Some(node.backend_node_id);
+    enhanced.secret_field = is_secret_field(node, sensitive_seen);
     if !tag.is_empty() {
         enhanced.tag = tag;
     }
@@ -147,18 +162,34 @@ pub(crate) fn collect_enhanced_dom_nodes(node: &Node, nodes: &mut HashMap<i64, E
         enhanced.text = text;
     }
 
-    for child in node.children.iter().flatten() {
-        collect_enhanced_dom_nodes(child, nodes);
+    let children = node.children.iter().flatten();
+    for child in children
+        .chain(node.shadow_roots.iter().flatten())
+        .chain(node.content_document.as_deref())
+        .chain(node.template_content.as_deref())
+    {
+        collect_enhanced_dom_nodes(child, nodes, sensitive_seen);
     }
-    for shadow_root in node.shadow_roots.iter().flatten() {
-        collect_enhanced_dom_nodes(shadow_root, nodes);
-    }
-    if let Some(content_document) = &node.content_document {
-        collect_enhanced_dom_nodes(content_document, nodes);
-    }
-    if let Some(template_content) = &node.template_content {
-        collect_enhanced_dom_nodes(template_content, nodes);
-    }
+}
+
+/// Whether what this element holds is a password, a one-time code or payment data, by its
+/// attributes now or in an earlier snapshot.
+fn is_secret_field(node: &Node, sensitive_seen: &HashSet<i64>) -> bool {
+    let kind = attr_value(node, "type").unwrap_or_default();
+    let holds_value = match node_tag(node).as_str() {
+        "input" => !UNTYPED_INPUT_TYPES
+            .iter()
+            .any(|untyped| kind.eq_ignore_ascii_case(untyped)),
+        "textarea" | "select" => true,
+        _ => attr_value(node, "contenteditable").is_some_and(|value| value != "false"),
+    };
+    holds_value
+        && (sensitive_seen.contains(node.backend_node_id.inner())
+            || node
+                .attributes
+                .iter()
+                .flat_map(|attributes| attributes.chunks_exact(2))
+                .any(|pair| attribute_is_sensitive(&pair[0], &pair[1])))
 }
 
 /// `sensitive_seen` is the backend node ids of this target that looked sensitive
@@ -482,7 +513,7 @@ pub(crate) fn collect_interactive_elements(
                     (enhanced.backend_node_id, enhanced.bounds)
                 {
                     let mut text = enhanced.text.clone();
-                    if enhanced.tag == "select" {
+                    if enhanced.tag == "select" && !enhanced.secret_field {
                         text = select_text(node, enhanced_nodes).unwrap_or(text);
                     }
                     let image_context = image_context(node);
@@ -504,6 +535,10 @@ pub(crate) fn collect_interactive_elements(
                         hidden: false,
                     });
                 }
+            }
+            // Its parts show what it holds: the editor inside an input, the chosen option.
+            if enhanced.secret_field {
+                return;
             }
         }
     }
@@ -851,13 +886,33 @@ fn node_attributes(node: &Node) -> HashMap<String, String> {
         .collect()
 }
 
-fn node_label(node: &Node) -> String {
+/// The ids of the frames below `node` whose documents are part of this tree.
+pub(crate) fn collect_frame_ids(node: &Node, frame_ids: &mut Vec<String>) {
+    if node.content_document.is_some() {
+        frame_ids.extend(node.frame_id.as_ref().map(|id| id.inner().clone()));
+    }
+    let children = node.children.iter().flatten();
+    for child in children
+        .chain(node.shadow_roots.iter().flatten())
+        .chain(node.content_document.as_deref())
+    {
+        collect_frame_ids(child, frame_ids);
+    }
+}
+
+fn node_label(node: &Node, sensitive_seen: &HashSet<i64>) -> String {
+    let secret = is_secret_field(node, sensitive_seen);
     ["aria-label", "title", "placeholder", "value", "alt"]
         .into_iter()
+        .filter(|name| !(secret && *name == "value"))
         .filter_map(|name| attr_value(node, name))
         .find(|value| !value.trim().is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| descendant_text(node))
+        .unwrap_or_else(|| {
+            let mut parts = Vec::new();
+            collect_text(node, sensitive_seen, &mut parts);
+            parts.join(" ")
+        })
 }
 
 /// Image clues supplement a control's label, including directly clickable images.
@@ -936,13 +991,12 @@ fn image_file_name(src: &str) -> Option<String> {
     (!file_name.is_empty()).then(|| file_name.to_owned())
 }
 
-fn descendant_text(node: &Node) -> String {
-    let mut parts = Vec::new();
-    collect_text(node, &mut parts);
-    parts.join(" ")
-}
-
-fn collect_text(node: &Node, parts: &mut Vec<String>) {
+/// The text below `node`, without what secret fields hold: Chrome keeps the live value of a field
+/// as text in its shadow root.
+fn collect_text(node: &Node, sensitive_seen: &HashSet<i64>, parts: &mut Vec<String>) {
+    if is_secret_field(node, sensitive_seen) {
+        return;
+    }
     if node.node_type == 3 {
         let text = node.node_value.trim();
         if !text.is_empty() {
@@ -951,10 +1005,10 @@ fn collect_text(node: &Node, parts: &mut Vec<String>) {
     }
 
     for child in node.children.iter().flatten() {
-        collect_text(child, parts);
+        collect_text(child, sensitive_seen, parts);
     }
     for shadow_root in node.shadow_roots.iter().flatten() {
-        collect_text(shadow_root, parts);
+        collect_text(shadow_root, sensitive_seen, parts);
     }
 }
 

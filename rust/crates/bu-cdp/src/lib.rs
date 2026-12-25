@@ -26,7 +26,7 @@ use chromiumoxide::{
             DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams,
             DispatchMouseEventType, MouseButton,
         },
-        page::{BringToFrontParams, StopLoadingParams},
+        page::BringToFrontParams,
         target::GetTargetsParams,
     },
     cdp::js_protocol::runtime::{CallFunctionOnParams, EvaluateParams, ReleaseObjectParams},
@@ -45,6 +45,7 @@ mod element_info;
 mod geometry;
 mod input;
 mod keys;
+mod navigation;
 mod page_events;
 mod repl;
 mod security;
@@ -58,6 +59,7 @@ use keys::{editing_command_events, plan_key_press, KeyEvent, KeyPhase};
 use page_events::PageEvents;
 
 pub use input::TypeOutcome;
+pub use navigation::require_full_url;
 pub use page_events::DialogSwitch;
 pub use repl::BrowserKind;
 pub use security::UrlPolicy;
@@ -81,8 +83,8 @@ use discovery::{
 };
 use dom::{
     apply_bounding_box_containment_filter, apply_paint_order_occlusion_filter,
-    collect_enhanced_dom_nodes, collect_interactive_elements, is_click_like_event, merge_snapshot,
-    visible_backend_node_ids, REQUIRED_COMPUTED_STYLES,
+    collect_enhanced_dom_nodes, collect_frame_ids, collect_interactive_elements,
+    is_click_like_event, merge_snapshot, visible_backend_node_ids, REQUIRED_COMPUTED_STYLES,
 };
 
 /// Browser launch options used by the thin CDP session wrapper.
@@ -195,7 +197,8 @@ pub struct SelectorMapElement {
     pub backend_node_id: BackendNodeId,
     /// Lowercase tag name.
     pub tag: String,
-    /// Short label or visible descendant text.
+    /// Short label or visible descendant text, without what a field that hides its `value`
+    /// holds.
     pub text: String,
     /// Raw href attribute for anchor-like elements, if present.
     pub href: Option<String>,
@@ -411,7 +414,6 @@ impl BrowserSession {
     /// any typing without raising an OS window. Why Flutter drops the text was not
     /// traced into its engine.
     async fn driven(&self, page: Page) -> BrowserPage {
-        self.events.add_page(page.target_id().inner());
         if self.focus_emulation {
             if let Err(err) = page
                 .execute(SetFocusEmulationEnabledParams::new(true))
@@ -506,6 +508,7 @@ impl BrowserSession {
             .await
             .context("failed to create Chromium page")?;
         self.opened_guard().insert(page.target_id().inner().clone());
+        self.events.add_page(page.target_id().inner());
 
         Ok(self.driven(page).await)
     }
@@ -560,6 +563,26 @@ impl BrowserSession {
         self.events.take_notices()
     }
 
+    /// A command starts to act on this tab: until [`Self::rest`] the dialogs it raises are
+    /// ours to accept, also in a tab the user opened. Fails while a dialog of theirs holds it.
+    pub fn drive(&self, page: &BrowserPage) -> Result<()> {
+        let target_id = page.target_id();
+        self.events.drive(Some(target_id.clone()));
+        match self.events.their_dialog(&target_id) {
+            Some(dialog) => bail!(
+                "this tab waits for an answer: a JavaScript {dialog}. The user opened the tab and \
+                 no browser_* tool raised the dialog, so it was left alone; answer it in the \
+                 browser, or in browser_exec with cdp(\"Page.handleJavaScriptDialog\", accept=...)"
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// The command is over: what a tab the user opened raises now is theirs.
+    pub fn rest(&self) {
+        self.events.drive(None);
+    }
+
     /// Dialogs are accepted as they open unless this is turned off.
     pub fn dialog_switch(&self) -> DialogSwitch {
         DialogSwitch(self.events.clone())
@@ -610,13 +633,25 @@ impl BrowserSession {
         let mut tabs = Vec::with_capacity(pages.len());
         for page in pages {
             let browser_page = self.wrap(page);
+            let target_id = browser_page.target_id();
+            let state = if self.events.their_dialog(&target_id).is_some() {
+                // Its dialog holds every script until the user answers.
+                let url = browser_page.page.url().await;
+                url.map(|url| PageState {
+                    url: url.unwrap_or_default(),
+                    title: String::new(),
+                    load_error: None,
+                })
+                .map_err(Into::into)
+            } else {
+                browser_page.state().await
+            };
             // A page that is mid-close/detached (or chrome:// mid-nav) can fail its
             // state read with "receiver is gone"; skip it rather than failing the
             // whole listing. (Review item 2.5 — brittle tab listing.)
-            let Ok(state) = browser_page.state().await else {
+            let Ok(state) = state else {
                 continue;
             };
-            let target_id = browser_page.target_id();
             tabs.push(TabInfo {
                 id: short_tab_id(&target_id),
                 active: active_target_id.as_ref() == Some(&target_id),
@@ -649,6 +684,8 @@ impl BrowserSession {
     pub async fn close_tab(&self, tab_ref: &str) -> Result<String> {
         let page = self.resolve_tab(tab_ref).await?;
         let target_id = page.target_id().as_ref().to_string();
+        // It may ask before it goes, and closing it was asked for here.
+        self.events.drive(Some(target_id.clone()));
         page.close()
             .await
             .with_context(|| format!("failed to close tab {tab_ref}"))?;
@@ -720,45 +757,6 @@ pub struct BrowserPage {
 }
 
 impl BrowserPage {
-    /// Navigates this page to `url`.
-    ///
-    /// Returns `Ok(None)` when the page reached `load` within the readiness
-    /// budget, or `Ok(Some(status))` when it did not. A readiness timeout is NOT
-    /// a navigation failure: the document is committed and the DOM is usable, the
-    /// page just never finished fetching every subresource — the everyday case of
-    /// a hanging analytics beacon or a long-poll. Treating that as an error made
-    /// `browser_navigate` fail after 30s on a page the agent could have worked
-    /// with. Only a real failure (bad host, blocked scheme) is still `Err`.
-    ///
-    /// Mirrors upstream's `_navigate_and_wait` -> `NavigationCompleteEvent.loading_status`.
-    pub async fn navigate(&self, url: &str) -> Result<Option<String>> {
-        // Upstream waits 3s same-domain / 8s cross-domain; one flat budget is enough.
-        const READINESS_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
-
-        // A new document has new nodes; ids from another renderer can collide.
-        self.sensitive_nodes_guard()
-            .remove(self.page.target_id().inner());
-
-        match tokio::time::timeout(READINESS_BUDGET, self.page.goto(url)).await {
-            Ok(result) => {
-                result.with_context(|| format!("failed to navigate to {url}"))?;
-                Ok(None)
-            }
-            Err(_) => {
-                // chromiumoxide resolves `goto` only on the `load` lifecycle event
-                // and keeps the watcher armed until its own 30s deadline, queueing
-                // any later navigation behind it. stopLoading makes Chrome emit
-                // frameStoppedLoading, which retires the watcher now. Best effort:
-                // if it does not land we still report the partial load.
-                let _ = self.page.execute(StopLoadingParams::default()).await;
-                Ok(Some(format!(
-                    "page did not finish loading within {}s; the DOM is committed and usable but some subresources are still pending",
-                    READINESS_BUDGET.as_secs()
-                )))
-            }
-        }
-    }
-
     /// Makes this the tab the browser shows. A hidden tab may drop input.
     pub async fn activate(&self) -> Result<()> {
         self.page.activate().await?;
@@ -870,27 +868,38 @@ impl BrowserPage {
     /// `setDeviceMetricsOverride`: despite the protocol docs saying 0 disables a
     /// dimension, a 0x0 set leaves the previous override in force (verified — the
     /// page stayed at the emulated width), and leaves `mobile` applied too.
-    pub async fn set_viewport(&self, width: u32, height: u32, mobile: bool) -> Result<()> {
+    ///
+    /// Returns the size in force; a side given as 0 is as the page measures it.
+    pub async fn set_viewport(&self, width: u32, height: u32, mobile: bool) -> Result<(u32, u32)> {
         if width == 0 && height == 0 {
             self.page
                 .execute(ClearDeviceMetricsOverrideParams::default())
                 .await
                 .context("failed to clear device metrics override")?;
-            return Ok(());
+        } else {
+            let params = SetDeviceMetricsOverrideParams::builder()
+                .mobile(mobile)
+                .width(width as i64)
+                .height(height as i64)
+                .device_scale_factor(1.0)
+                .build()
+                .map_err(|error| anyhow!("invalid device metrics: {error}"))?;
+            self.page
+                .execute(params)
+                .await
+                .context("failed to set device metrics override")?;
         }
-
-        let params = SetDeviceMetricsOverrideParams::builder()
-            .mobile(mobile)
-            .width(width as i64)
-            .height(height as i64)
-            .device_scale_factor(1.0)
-            .build()
-            .map_err(|error| anyhow!("invalid device metrics: {error}"))?;
-        self.page
-            .execute(params)
+        if width > 0 && height > 0 {
+            return Ok((width, height));
+        }
+        let (measured_width, measured_height): (u32, u32) = self
+            .eval("[window.innerWidth, window.innerHeight]")
             .await
-            .context("failed to set device metrics override")?;
-        Ok(())
+            .context("failed to measure the viewport")?
+            .into_value()
+            .context("failed to decode the viewport size")?;
+        let side = |asked: u32, measured: u32| if asked == 0 { measured } else { asked };
+        Ok((side(width, measured_width), side(height, measured_height)))
     }
 
     /// Scrolls the page by one standard MCP increment.
@@ -929,6 +938,10 @@ impl BrowserPage {
         if window_moved {
             return Ok(());
         }
+        // Chrome never answers a wheel event sent to a tab it does not paint.
+        if self.is_hidden().await {
+            self.activate().await.context("failed to show the tab")?;
+        }
         self.page
             .execute(
                 DispatchMouseEventParams::builder()
@@ -961,22 +974,6 @@ impl BrowserPage {
             .context("failed to read scroll position")?
             .into_value()
             .context("failed to decode scroll position")
-    }
-
-    /// Navigates back in browser history.
-    pub async fn go_back(&self) -> Result<()> {
-        self.eval("window.history.back()")
-            .await
-            .context("failed to navigate back")?;
-        // Back navigation may not fire a lifecycle event (SPA hash routes, data:
-        // URLs, no history entry); wait briefly but never hang or hard-fail if it
-        // doesn't. (Review item 1.6 — robust go_back.)
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.page.wait_for_navigation(),
-        )
-        .await;
-        Ok(())
     }
 
     /// Returns this page's full Chromium target id.
@@ -1087,19 +1084,16 @@ impl BrowserPage {
             .page
             .execute(chromiumoxide::cdp::browser_protocol::accessibility::EnableParams::default())
             .await;
-        let ax_tree = self
-            .page
-            .execute(GetFullAxTree {})
-            .await
-            .map(|tree| tree.result)
-            .unwrap_or_else(|err| {
-                tracing::warn!(%err, "accessibility tree unavailable; continuing without AX roles");
-                serde_json::Value::Null
-            });
         let scroll_x = self.scroll_x().await.unwrap_or(0.0);
         let scroll_y = self.scroll_y().await.unwrap_or(0.0);
         let mut enhanced_nodes = HashMap::new();
-        collect_enhanced_dom_nodes(&dom_tree, &mut enhanced_nodes);
+        collect_enhanced_dom_nodes(
+            &dom_tree,
+            &mut enhanced_nodes,
+            self.sensitive_nodes_guard()
+                .entry(self.page.target_id().inner().clone())
+                .or_default(),
+        );
         merge_snapshot(
             &snapshot,
             scroll_x,
@@ -1109,7 +1103,16 @@ impl BrowserPage {
                 .entry(self.page.target_id().inner().clone())
                 .or_default(),
         );
-        merge_ax_tree(&ax_tree, &mut enhanced_nodes);
+        let mut frame_ids = Vec::new();
+        collect_frame_ids(&dom_tree, &mut frame_ids);
+        for frame_id in std::iter::once(None).chain(frame_ids.into_iter().map(Some)) {
+            match self.page.execute(GetFullAxTree { frame_id }).await {
+                Ok(tree) => merge_ax_tree(&tree.result, &mut enhanced_nodes),
+                Err(err) => {
+                    tracing::warn!(%err, "accessibility tree unavailable; continuing without AX roles");
+                }
+            }
+        }
         // The JS click-listener probe does per-node CDP round-trips, so on very
         // large pages it would stall get_state for tens of seconds. Skip it past
         // a threshold (Python similarly bails on huge DOMs); AX roles, interactive
@@ -1385,6 +1388,7 @@ impl BrowserPage {
         clear: bool,
     ) -> Result<bool> {
         self.click_coordinates(x, y).await?;
+        self.require_typing_focus().await?;
         if clear {
             self.clear_focused_element_by_keyboard().await?;
         }
@@ -1458,6 +1462,7 @@ impl BrowserPage {
         clear: bool,
     ) -> Result<bool> {
         self.click_coordinates(x, y).await?;
+        self.require_typing_focus().await?;
         let previous = self.read_clipboard().await.ok();
         self.write_clipboard(text).await?;
         let pasted = async {

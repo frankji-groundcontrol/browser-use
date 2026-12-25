@@ -6,7 +6,7 @@ use rmcp::{
 };
 use serde_json::{Map, Value};
 
-use crate::{browser_tool_error, optional_str, required_usize, BrowserUseMcpServer};
+use crate::{browser_tool_error, given, optional_str, required_usize, BrowserUseMcpServer};
 
 const TOOL: &str = "browser_upload_file";
 
@@ -30,7 +30,7 @@ impl BrowserUseMcpServer {
             })
             .ok_or_else(|| invalid("requires paths, a non-empty list of file paths"))?;
         let selector = optional_str(arguments, "selector").map(str::to_owned);
-        let has_index = arguments.is_some_and(|args| args.contains_key("index"));
+        let has_index = given(arguments, "index").is_some();
         if has_index == selector.is_some() {
             return Err(invalid("requires exactly one of index or selector"));
         }
@@ -57,6 +57,12 @@ impl BrowserUseMcpServer {
                 " (the page then emptied the input, as uploaders do once they take a file; check \
                  that it shows the upload)",
             );
+        }
+        if done.others > 0 {
+            message.push_str(&format!(
+                " (the page also kept {} file(s) it already had)",
+                done.others
+            ));
         }
         Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
     }

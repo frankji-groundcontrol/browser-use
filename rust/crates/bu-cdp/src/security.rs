@@ -6,12 +6,13 @@
 //! | `example.com` | that host and `www.` (one-dot names only), http and https, any port; as a prohibited domain also every subdomain |
 //! | `*.example.com` | `example.com` and every subdomain, http and https |
 //! | `localhost:3000` | that host on that port |
-//! | `https://example.com` | that scheme and host on the default port (prohibited: every port); a path is a path prefix |
+//! | `https://example.com` | that scheme and host on the default port (prohibited: every port) |
+//! | `https://example.com/docs` | that path and what is below it; prohibited: every path and query that starts with it, so `/docs-old` and `/docs?x` too |
 //! | `http*://*.example.com/*`, `http://localhost:*` | globs on scheme, host, port and path |
 
 use std::net::IpAddr;
 
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
 /// Domain/IP access policy applied to every navigation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -153,7 +154,8 @@ fn canonical_host(host: &str) -> String {
 }
 
 /// `prohibited` widens a pattern so that a denylist does not fail open: a bare host
-/// covers its subdomains, and a scheme pattern without a port covers every port.
+/// covers its subdomains, a scheme pattern without a port covers every port, and a path
+/// covers everything that starts with it.
 fn pattern_matches(pattern: &str, url: &Url, host: &str, prohibited: bool) -> bool {
     let pattern = pattern.trim();
     let port_matches = |pattern: &str| {
@@ -175,7 +177,7 @@ fn pattern_matches(pattern: &str, url: &Url, host: &str, prohibited: bool) -> bo
             } else {
                 port_matches(port)
             }
-            && tail_matches(tail, url);
+            && tail_matches(tail, url, prohibited);
     }
     if !matches!(url.scheme(), "http" | "https") {
         return false;
@@ -235,10 +237,20 @@ fn host_matches(pattern: &str, host: &str) -> bool {
 }
 
 /// Path, query and fragment of a full-URL pattern.
-fn tail_matches(tail: &str, url: &Url) -> bool {
+fn tail_matches(tail: &str, url: &Url, prohibited: bool) -> bool {
     let Ok(expected) = Url::parse(&format!("http://pattern{tail}")) else {
         return false;
     };
+    if prohibited {
+        // Upstream's rule for both lists. A fragment never reaches the server.
+        let expected = &expected[Position::BeforePath..Position::AfterQuery];
+        let shown = &url[Position::BeforePath..Position::AfterQuery];
+        return if expected.contains('*') {
+            glob_match(expected, shown)
+        } else {
+            shown.starts_with(expected)
+        };
+    }
     if expected.query().is_some_and(|q| Some(q) != url.query())
         || expected
             .fragment()

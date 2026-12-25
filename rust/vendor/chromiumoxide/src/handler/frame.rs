@@ -351,6 +351,16 @@ impl FrameManager {
         self.pending_navigations.push_back((req, watcher))
     }
 
+    /// vendored change: stops waiting for the navigations `keep` refuses, so the next one can start
+    pub fn retain_navigations(&mut self, mut keep: impl FnMut(NavigationId) -> bool) {
+        self.navigation = self
+            .navigation
+            .take()
+            .filter(|(watcher, _)| keep(watcher.id));
+        self.pending_navigations
+            .retain(|(_, watcher)| keep(watcher.id));
+    }
+
     /// Fired when a frame moved to another session
     pub fn on_attached_to_target(&mut self, _event: &EventAttachedToTarget) {
         // _onFrameMoved

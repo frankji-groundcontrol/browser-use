@@ -19,7 +19,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `page_events.rs` (dialogs, failed loads), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `page_events.rs` (dialogs, failed loads), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -85,12 +85,33 @@ drives the browser owns its dialogs:
 - Calling another browser tool, or stopping the worker, hands them back and accepts
   one that is still open.
 
-In an attached browser only dialogs of our own tabs are touched.
+In an attached browser the tabs we opened, and their popups, stay ours. In a tab the
+user opened a dialog is ours only while a `browser_*` command acts on that tab, its
+click settle time included. One that opens at another time, or that a cell raises
+there, is left open, and a command on that tab fails at once and names it.
+
+Reports are capped: repeats in a row become one line with a count, and only the last
+20 lines are kept.
+
+## Navigation
+
+`browser_navigate` waits up to 20 s for a page to arrive and then 8 s for it to load.
+Only the second wait may end in a success, with a note. A URL without a scheme, a
+download, an empty answer or a silent server is an error, and the tab keeps its page.
+`browser_go_back` watches the tab's history instead of a load event, which a page
+from the back/forward cache never fires.
+
+## Secret fields
+
+Password, one-time-code and card fields are recognised by their attributes, or by an
+earlier snapshot of the same page (`dom.rs`, `is_secret_field`). `browser_get_state`
+shows neither their value nor any text derived from it: the shadow text of the field,
+the label around it, the option a `<select>` shows, or a computed name that quotes it.
 
 ## Vendored `chromiumoxide`
 
 [`rust/vendor/chromiumoxide`](../../rust/vendor/chromiumoxide) is the published
-0.7.0 with two fixes inside the crate; its `Cargo.toml` explains them. See the
+0.7.0 with three fixes inside the crate; its `Cargo.toml` explains them. See the
 [follow-up](../issues/2026-12-25-vendored-chromiumoxide.md).
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))

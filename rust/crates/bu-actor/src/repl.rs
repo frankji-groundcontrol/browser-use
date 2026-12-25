@@ -97,6 +97,15 @@ impl ActorHandle {
         }
     }
 
+    /// The REPL opened this tab, so its dialogs are ours, also in someone else's browser.
+    pub fn opened_tab(&self, target_id: &str) {
+        let dialogs = &self.shared.dialogs;
+        let dialogs = dialogs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(switch) = &dialogs.switch {
+            switch.add_tab(target_id);
+        }
+    }
+
     /// Tells the actor that somebody else acted on the page, so an element index from an earlier
     /// snapshot is looked up again instead of hitting an old node.
     pub fn mark_page_changed(&self) {
@@ -117,7 +126,8 @@ impl BrowserActor {
             });
         }
         let page = match adopt {
-            true => Some(self.active_page().await?),
+            // Even while a dialog of its user holds it: a cell can answer that.
+            true => Some(self.active_tab().await?),
             false => self.page.clone(),
         };
         let session = self.session.as_ref();
