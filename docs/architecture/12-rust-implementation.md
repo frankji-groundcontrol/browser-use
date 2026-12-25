@@ -19,7 +19,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`dialogs.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `page_events.rs` (dialogs, failed loads), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -261,7 +261,7 @@ Deployment (install + per-agent registration + env, incl. the required `/v1` bas
 URL) is in [usage/tools/mcp-multi-agent-setup.md](../usage/tools/mcp-multi-agent-setup.md).
 CI ([`rust.yml`](../../.github/workflows/rust.yml)) runs all of this on Linux and macOS,
 and one session in a visible window; see
-[deploying](../practices/deploy-browser-use-rs.md#build--install).
+[deploying](../practices/deploy-browser-use-rs.md#what-ci-covers).
 
 ## Prior art
 
