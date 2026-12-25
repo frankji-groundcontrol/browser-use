@@ -82,6 +82,23 @@ async fn a_middle_click_opens_no_tab_for_another_app() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_raw_new_tab_does_not_wait_for_its_server() -> Result<()> {
+    // Chrome gets a connection and no answer.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let actor = ActorHandle::spawn();
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let code = format!(
+        "import time; js('1'); began = time.time()\n\
+         cdp('Target.createTarget', url='http://{}/')\nprint(time.time() - began < 5, len(list_tabs()))",
+        silent.local_addr()?
+    );
+    let cell = repl.exec(&code, Duration::from_secs(60)).await;
+    assert_eq!(cell.output, "True 2\n");
+    actor.shutdown().await?;
+    Ok(())
+}
+
 /// Somebody else's browser and their own tab: nothing is stopped, but the cell is told.
 #[tokio::test]
 async fn a_cell_hears_that_chrome_was_asked_to_open_another_app() -> Result<()> {
