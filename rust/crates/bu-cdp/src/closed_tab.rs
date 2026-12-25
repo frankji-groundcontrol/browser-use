@@ -1,5 +1,7 @@
 //! What takes the place of a tab that has closed.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result};
 
 use crate::{short_tab_id, BrowserPage, BrowserSession};
@@ -30,19 +32,27 @@ impl BrowserSession {
     }
 
     /// The tab to go on in after `closed`: the one that opened it, which Chrome shows again too, or
-    /// else any. In somebody else's browser that is a new one, since the others are theirs.
-    pub async fn tab_after(&self, closed: &BrowserPage) -> Result<BrowserPage> {
-        if let Some(opener) = closed.page.opener_id() {
-            if let Ok(page) = self.tab(opener.inner()).await {
+    /// else any. In somebody else's browser only a tab that is ours or was `chosen`, or else a new
+    /// one, since the others are theirs.
+    pub async fn tab_after(
+        &self,
+        closed: &BrowserPage,
+        chosen: &HashSet<String>,
+    ) -> Result<BrowserPage> {
+        let opener = closed.page.opener_id().as_ref().map(|id| id.inner());
+        if let Some(opener) = opener.filter(|id| self.guard.holds(id) || chosen.contains(*id)) {
+            if let Ok(page) = self.tab(opener).await {
                 return Ok(page);
             }
         }
-        if self.attached {
-            return self.new_page().await;
+        if !self.attached {
+            // Not `primary_page`, which waits for the first tab of a browser that has just started.
+            if let Some(page) = self.first_page().await? {
+                page.activate().await?;
+                return Ok(page);
+            }
         }
-        let page = self.primary_page().await?;
-        page.activate().await?;
-        Ok(page)
+        self.new_page().await
     }
 }
 

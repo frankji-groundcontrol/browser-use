@@ -389,3 +389,69 @@ async fn in_somebody_elses_browser_a_new_tab_takes_the_place_of_ours() -> Result
     assert_eq!(kept, "/theirs");
     Ok(())
 }
+
+/// The page behind a popup can hold what its user has half written.
+#[tokio::test]
+async fn a_popup_that_closes_leads_to_its_users_page_only_if_that_was_chosen() -> Result<()> {
+    let (base, server) = serve().await?;
+    let owner = BrowserSession::launch_headless().await?;
+    let theirs = owner.primary_page().await?;
+    theirs.navigate(&format!("{base}/theirs")).await?;
+    theirs.evaluate_json("draft.value = 'unsent'; true").await?;
+
+    let mut actor = BrowserActor::new(None);
+    actor.session = Some(BrowserSession::attach(&owner.websocket_url().await).await?);
+    for chosen in [false, true] {
+        if chosen {
+            actor.switch_tab(&theirs.target_id()).await?;
+        }
+        theirs.evaluate_json("open('/popup'); true").await?;
+        let popup = async {
+            loop {
+                let mut tabs = actor.list_tabs().await?.into_iter();
+                if let Some(tab) = tabs.find(|tab| tab.title == "/popup") {
+                    return anyhow::Ok(tab.target_id);
+                }
+            }
+        };
+        let popup = tokio::time::timeout(std::time::Duration::from_secs(20), popup).await??;
+        actor.switch_tab(&popup).await?;
+        owner.close_tab(&popup).await?;
+        // The actor's own connection hears of it a little later.
+        let session = actor.session.as_ref().expect("session");
+        while session.tab(&popup).await.is_ok() {}
+        if chosen {
+            assert_eq!(actor.get_state(false).await?.page.title, "/theirs");
+        } else {
+            actor.navigate(&format!("{base}/next"), false).await?;
+        }
+    }
+    let draft = theirs.evaluate_json("[location.pathname, draft.value]");
+    let draft = draft.await?;
+    actor.close_all().await?;
+    owner.close().await?;
+    server.abort();
+    assert_eq!(draft, serde_json::json!(["/theirs", "unsent"]));
+    Ok(())
+}
+
+/// Opening the next tab can take longer than a reply waits for its notices.
+#[tokio::test]
+async fn notices_stay_for_the_next_caller_when_this_one_gives_up_meanwhile() -> Result<()> {
+    let session = BrowserSession::launch_headless().await?;
+    let page = session.primary_page().await?;
+    session.close_tab(&page.target_id()).await?;
+    session.note("[dialog alert]".into());
+    let mut actor = BrowserActor::new(None);
+    (actor.session, actor.page) = (Some(session), Some(page));
+    let (reply, caller) = oneshot::channel();
+    tokio::join!(actor.dispatch(Command::TakeNotices { reply }), async {
+        drop(caller)
+    });
+    let notices = actor.take_notices();
+    actor.close_all().await?;
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(notices[0], "[dialog alert]");
+    assert!(notices[1].contains("has closed"), "{notices:?}");
+    Ok(())
+}

@@ -36,6 +36,7 @@ impl BrowserActor {
             bail!("nothing was sent: {line}. Call browser_get_state before you act on it");
         }
         let page = self.active_page().await?;
+        self.chosen.insert(page.target_id());
         Ok(page)
     }
 
@@ -58,11 +59,14 @@ impl BrowserActor {
             return Ok(None);
         };
         let closed = match (&self.page, &self.closed) {
-            (Some(page), _) if session.has_tab(page).await? => return Ok(None),
+            (Some(page), _) if session.has_tab(page).await? => {
+                self.closed = None;
+                return Ok(None);
+            }
             (Some(page), _) | (None, Some(page)) => page.clone(),
             (None, None) => return Ok(None),
         };
-        let page = session.tab_after(&closed).await?;
+        let page = session.tab_after(&closed, &self.chosen).await?;
         let line = format!(
             "tab {}, which was the current one, has closed; tab {} is the current one now",
             closed.short_id(),

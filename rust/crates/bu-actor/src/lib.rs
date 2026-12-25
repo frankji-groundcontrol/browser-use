@@ -1,7 +1,7 @@
 //! Single-owner browser actor for serialized browser-use operations.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -584,6 +584,8 @@ struct BrowserActor {
     page: Option<BrowserPage>,
     /// Was the current tab until it closed during a cell, if no other has taken its place yet.
     closed: Option<BrowserPage>,
+    /// Target ids of the tabs the caller switched to or sent input to.
+    chosen: HashSet<String>,
     selector_cache: SelectorCache,
     launch_counter: Option<Arc<AtomicUsize>>,
     policy: UrlPolicy,
@@ -610,6 +612,7 @@ impl BrowserActor {
             session: None,
             page: None,
             closed: None,
+            chosen: HashSet::new(),
             selector_cache: SelectorCache::default(),
             launch_counter,
             policy,
@@ -717,6 +720,9 @@ impl BrowserActor {
                     if self.page.is_some() {
                         let _ = self.note_closed_tab().await;
                     }
+                }
+                // That can take longer than the caller waits.
+                if !reply.is_closed() {
                     let _ = reply.send(Ok(self.take_notices()));
                 }
             }
@@ -1146,6 +1152,7 @@ impl BrowserActor {
             .await
             .with_context(|| format!("failed to activate tab {tab}"))?;
         self.page = Some(page.clone());
+        self.chosen.insert(page.target_id());
         page.state().await
     }
 

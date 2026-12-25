@@ -25,7 +25,7 @@ use serde::Serialize;
 use serde_json::Value;
 use url::{ParseError, Url};
 
-use crate::BrowserPage;
+use crate::{closed_tab::has_closed, BrowserPage};
 
 /// Upstream's budgets: for a page to arrive, and then for it to load.
 const COMMIT_BUDGET: Duration = Duration::from_secs(20);
@@ -257,24 +257,24 @@ impl BrowserPage {
             let why = why.unwrap_or("Chrome shows an error page");
             bail!("failed to navigate to {previous}: {why}");
         }
+        // A page that is closing its tab stops loading, and then counts as complete.
+        let ready = "document.readyState === 'complete' && window.closed !== true";
         let loaded = async {
-            while self
-                .eval("document.readyState")
-                .await
-                .ok()
-                .and_then(|state| state.into_value::<String>().ok())
-                .is_none_or(|state| state != "complete")
-            {
-                tokio::time::sleep(POLL).await;
+            loop {
+                match self.eval(ready).await {
+                    Err(error) if has_closed(&error) => {
+                        bail!("failed to navigate to {previous}: the tab has closed")
+                    }
+                    Ok(ready) if ready.value() == Some(&true.into()) => return Ok(()),
+                    _ => tokio::time::sleep(POLL).await,
+                }
             }
         };
-        if tokio::time::timeout(READINESS_BUDGET, loaded)
-            .await
-            .is_err()
-        {
+        let Ok(loaded) = tokio::time::timeout(READINESS_BUDGET, loaded).await else {
             let _ = self.page.execute(StopLoadingParams::default()).await;
             return Ok(Some(still_loading()));
-        }
+        };
+        loaded?;
         self.catch_up().await;
         Ok(None)
     }

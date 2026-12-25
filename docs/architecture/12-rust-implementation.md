@@ -119,11 +119,12 @@ earlier page, or if the URL policy refused where it led.
 ## When the current tab closes
 
 A sign-in window closes itself, and in an attached browser its user can close any tab. The
-tab that opened it is the current one then, or else any other; in an attached browser a new
-blank one, because the others are the user's. The reply says so once, usually that of the
-command during which it happened (`bu-actor/current.rs`). A click, a key, text or
-`browser_go_back` that comes later was meant for the page that is gone: it fails once, and
-nothing is sent. A cell gets its own `tab-closed` error instead.
+tab that opened it is the current one then, or else any other. In an attached browser the
+others are the user's, so there the opener takes over only if browser-use opened it, or if
+the model switched to it or sent it input before; otherwise a new blank tab does. The reply
+says so once, usually that of the command during which it happened (`bu-actor/current.rs`). A
+click, a key, text or `browser_go_back` that comes later was meant for the page that is gone:
+it fails once, and nothing is sent. A cell gets its own `tab-closed` error instead.
 
 Text that makes the page close its tab, as a one-time code does, has arrived, and the command
 succeeds. What `browser_paste_at_coordinates` put on the clipboard is then replaced by what was

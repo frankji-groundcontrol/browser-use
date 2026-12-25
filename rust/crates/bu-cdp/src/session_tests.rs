@@ -391,6 +391,23 @@ async fn a_launched_browser_shows_the_tab_being_driven() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// It waited a second for a tab that nobody was opening.
+#[tokio::test]
+async fn a_new_tab_takes_the_place_of_the_last_one_at_once() -> anyhow::Result<()> {
+    let session = BrowserSession::launch_headless().await?;
+    let mut last = session.primary_page().await?;
+    let mut fastest = std::time::Duration::MAX;
+    for _ in 0..5 {
+        session.close_tab(&last.target_id()).await?;
+        let began = std::time::Instant::now();
+        last = session.tab_after(&last, &Default::default()).await?;
+        fastest = fastest.min(began.elapsed());
+    }
+    session.close().await?;
+    assert!(fastest < std::time::Duration::from_secs(1), "{fastest:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn dialogs_in_someone_elses_tabs_stay_theirs() -> anyhow::Result<()> {
     let owner = BrowserSession::launch_headless().await?;
