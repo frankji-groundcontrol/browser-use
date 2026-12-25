@@ -332,80 +332,6 @@ mod recovery_policy {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    struct OwnedChrome {
-        child: std::process::Child,
-        profile: std::path::PathBuf,
-    }
-
-    impl Drop for OwnedChrome {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = std::fs::remove_dir_all(&self.profile);
-        }
-    }
-
-    async fn chrome_endpoint() -> Result<(OwnedChrome, String)> {
-        let executable = bu_cdp::BrowserLaunchOptions::from_env()
-            .executable_path
-            .or_else(|| {
-                [
-                    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                    "/usr/bin/chromium",
-                    "/usr/bin/google-chrome",
-                    "/usr/bin/chromium-browser",
-                ]
-                .into_iter()
-                .map(std::path::PathBuf::from)
-                .find(|path| path.is_file())
-            })
-            .context("local Chrome executable required for reconnect policy regression")?;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
-        let profile = std::env::temp_dir().join(format!(
-            "bu-policy-recovery-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        std::fs::create_dir(&profile)?;
-        let child = std::process::Command::new(executable)
-            .arg(format!("--remote-debugging-port={port}"))
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .args([
-                "--headless=new",
-                "--no-sandbox",
-                "--no-first-run",
-                "about:blank",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        let chrome = OwnedChrome { child, profile };
-        let websocket = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let mut stream = loop {
-                if let Ok(stream) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await { break stream; }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            };
-            stream.write_all(format!("GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
-            let mut response = Vec::new();
-            loop {
-                let mut bytes = [0; 4096];
-                let read = stream.read(&mut bytes).await?;
-                anyhow::ensure!(read > 0, "DevTools closed before providing its endpoint");
-                response.extend_from_slice(&bytes[..read]);
-                if let Some(end) = response.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&response[end + 4..]) {
-                        return Ok::<_, anyhow::Error>(value["webSocketDebuggerUrl"].as_str().context("missing DevTools endpoint")?.to_owned());
-                    }
-                }
-            }
-        }).await??;
-        Ok((chrome, websocket))
-    }
-
     async fn websocket_frame(
         stream: &mut tokio::net::tcp::OwnedReadHalf,
     ) -> std::io::Result<(Vec<u8>, Option<serde_json::Value>)> {
@@ -521,7 +447,8 @@ mod recovery_policy {
     }
 
     async fn guarded_observation(snapshot: bool) -> Result<()> {
-        let (_chrome, websocket) = chrome_endpoint().await?;
+        let owner = BrowserSession::launch_headless().await?;
+        let websocket = owner.websocket_url().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
@@ -538,7 +465,6 @@ mod recovery_policy {
                 });
             }
         });
-        let owner = BrowserSession::attach(&websocket).await?;
         let first = owner.primary_page().await?;
         let second = owner.new_page().await?;
         let (denied, allowed) = if first.target_id() < second.target_id() {
@@ -569,6 +495,7 @@ mod recovery_policy {
             tokio::time::timeout(std::time::Duration::from_secs(15), actor.get_html(None)).await?
         };
         actor.close_all().await?;
+        owner.close().await?;
         server.abort();
         assert!(
             observed.as_ref().is_ok_and(|content| if snapshot {
