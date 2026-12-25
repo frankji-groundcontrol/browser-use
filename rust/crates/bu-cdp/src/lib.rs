@@ -49,6 +49,7 @@ mod input;
 mod keys;
 mod navigation;
 mod page_events;
+mod read;
 mod repl;
 mod security;
 mod select;
@@ -298,7 +299,9 @@ impl BrowserSession {
 
         let mut config = BrowserConfig::builder()
             .user_data_dir(&user_data_dir)
-            .arg("--disable-dev-shm-usage");
+            .arg("--disable-dev-shm-usage")
+            // Or a page drops clicks until its first paint, which a new window can take seconds for.
+            .arg("--allow-pre-commit-input");
 
         if options.disable_security {
             config = config.args([
@@ -823,7 +826,7 @@ impl BrowserPage {
             .context("failed to read page URL")?
             .filter(|url| !url.is_empty());
         let (title, document_url): (String, String) = self
-            .eval("[document.title, location.href]")
+            .read("[document.title, location.href]")
             .await
             .context("failed to read page title")?
             .into_value()
@@ -844,7 +847,7 @@ impl BrowserPage {
     /// Returns the current page HTML.
     pub async fn content(&self) -> Result<String> {
         // Same script as `Page::content`, which is pinned to a cached context.
-        self.eval(
+        self.read(
             "(() => { let html = ''; \
              if (document.doctype) html = new XMLSerializer().serializeToString(document.doctype); \
              if (document.documentElement) html += document.documentElement.outerHTML; \
@@ -912,7 +915,7 @@ impl BrowserPage {
             return Ok((width, height));
         }
         let (measured_width, measured_height): (u32, u32) = self
-            .eval("[window.innerWidth, window.innerHeight]")
+            .read("[window.innerWidth, window.innerHeight]")
             .await
             .context("failed to measure the viewport")?
             .into_value()
@@ -979,7 +982,7 @@ impl BrowserPage {
 
     /// Returns the current vertical scroll offset.
     pub async fn scroll_y(&self) -> Result<f64> {
-        self.eval("window.scrollY")
+        self.read("window.scrollY")
             .await
             .context("failed to read scroll position")?
             .into_value()
@@ -988,7 +991,7 @@ impl BrowserPage {
 
     /// Returns the current horizontal scroll offset.
     pub async fn scroll_x(&self) -> Result<f64> {
-        self.eval("window.scrollX")
+        self.read("window.scrollX")
             .await
             .context("failed to read scroll position")?
             .into_value()

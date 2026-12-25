@@ -253,10 +253,12 @@ async fn elements_report_their_states() -> anyhow::Result<()> {
     let server = open(
         "<title>States</title><button aria-expanded=false>Details</button>\
          <button disabled>Unavailable</button><input aria-label=Works aria-disabled=true>\
-         <input type=checkbox aria-label=Agree checked><input aria-label=Here autofocus>\
+         <input type=checkbox aria-label=Agree checked><input id=here aria-label=Here>\
          <div role=tab aria-selected=true tabindex=0>Tab one</div><button>Plain</button>",
     )
     .await?;
+    // Not `autofocus`: Chromium applies that when it first paints, which can be after the load.
+    eval(&server, "here.focus()").await?;
     let found = elements(&server).await?;
     let states = |text: &str| {
         found

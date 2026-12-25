@@ -31,6 +31,13 @@ Measured by stashing all working changes and running against clean `HEAD`:
 `wait_for_network_idle()` returns `False` after a cross-site iframe moved to its
 own process (4 of 60 runs on the code before the agent change, 3 of 31 after it).
 
+2026-12-26: that fourth one was a fault of the product, not of the test, and is fixed.
+The iframe had nothing to do with it. When a tab moves to another site, its old process
+goes, and Chrome never reports the end of the requests the old page still had in flight.
+`wait_for_network_idle()` waited for them until its time was up. In the test it was a
+script of the new-tab page. It now forgets the requests of a page once another one has
+replaced it.
+
 The failing tests are exactly the ones that deliberately induce a *timeout* or a
 *wedged command*, so they assert on timing. Under full-suite load — other crates'
 Chromium instances still shutting down, CPU contended — the timing budget they

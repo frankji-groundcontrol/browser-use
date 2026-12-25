@@ -373,6 +373,31 @@ async fn frames_uploads_and_network_idle() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn idle_does_not_wait_for_requests_of_the_page_before() -> Result<()> {
+    let server = Server::start(|path| {
+        Some(match path {
+            "/busy" => html("<title>busy</title><script>fetch('/never')</script>"),
+            "/never" => html("done").after(Duration::from_secs(60)),
+            "/next" => html("<title>next</title>"),
+            _ => return None,
+        })
+    })
+    .await;
+    let actor = ActorHandle::spawn();
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    // Another site gets another process, and Chrome says nothing of what the old one had in flight.
+    let code = format!(
+        "new_tab({:?}); wait_for_load(); goto_url({:?}); wait_for_load(); print(js('document.title'), wait_for_network_idle(timeout=5))",
+        server.url("/busy"),
+        server.other_site("/next"),
+    );
+    let output = ok(&repl, &code).await;
+    assert!(output.ends_with("\nnext True\n"), "{output}");
+    actor.shutdown().await?;
+    Ok(())
+}
+
 fn png_size(path: &str) -> (u32, u32) {
     let data = std::fs::read(path).unwrap();
     assert_eq!(&data[..4], b"\x89PNG");
@@ -834,26 +859,23 @@ async fn sessions_reattach_and_only_the_current_tab_reports_network() -> Result<
         .collect();
     assert_eq!(lines, ["[]", "True", "True", "2 True", "True"]);
 
-    let crashed = run(
-        &repl,
-        "try: cdp('Page.crash', _response_timeout=1)\nexcept Exception: pass\nwait(0.5)\njs('1')",
-    )
-    .await;
-    assert!(
-        crashed
-            .output
-            .contains("RuntimeError: tab-crashed: your tab "),
-        "{}",
-        crashed.output
-    );
-    assert_eq!(ok(&repl, "_ = goto_url('data:text/html,<title>alive</title>'); wait_for_load(); print(js('document.title'))").await, "alive\n");
+    // A command that waits when the tab crashes, and one sent after a crash nobody waited for.
+    let crash = "def crash():\n    drain_events()\n    try: cdp('Page.crash', _response_timeout=0.001)\n    except Exception: pass\n    # Linux writes a dump first, which takes seconds\n    while not any(e['method'] == 'Inspector.targetCrashed' for e in drain_events()): wait(0.05)\n    wait(0.2)";
+    ok(&repl, crash).await;
+    for (code, sent) in [
+        ("cdp('Page.crash')", "This command got no answer."),
+        ("crash(); js('1')", "Nothing was sent."),
+    ] {
+        let crashed = run(&repl, code).await.output;
+        assert!(
+            crashed.contains("RuntimeError: tab-crashed: your tab ") && crashed.contains(sent),
+            "{crashed}"
+        );
+        assert_eq!(ok(&repl, "_ = goto_url('data:text/html,<title>alive</title>'); wait_for_load(); print(js('document.title'))").await, "alive\n");
+    }
 
     // Another tool has brought the crashed tab back already: nothing is left to say about it.
-    ok(
-        &repl,
-        "try: cdp('Page.crash', _response_timeout=1)\nexcept Exception: pass\nwait(0.5)",
-    )
-    .await;
+    ok(&repl, "crash()").await;
     actor
         .navigate("data:text/html,<title>back</title>".into(), false)
         .await?;

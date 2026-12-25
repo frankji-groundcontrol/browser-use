@@ -561,7 +561,7 @@ def wait_for_network_idle(timeout=10.0, idle_ms=500):
     """Wait until no request is in flight and no Network event arrived for idle_ms. False on timeout. Consumes
     drain_events(). Workers' scripts and cross-origin iframes finish elsewhere and are not waited for."""
     start = last = time.monotonic()
-    inflight = {}  # requestId -> frameId
+    inflight = {}  # requestId -> (frameId, loaderId)
     remote = set()  # frames now in another process
     session = _ask('session')
     while time.monotonic() < start + timeout:
@@ -573,14 +573,22 @@ def wait_for_network_idle(timeout=10.0, idle_ms=500):
                 last = time.monotonic()
             if method == 'Network.requestWillBeSent':
                 if params.get('loaderId') != '' and params.get('frameId') not in remote:
-                    inflight[params.get('requestId')] = params.get('frameId')
+                    inflight[params.get('requestId')] = params.get('frameId'), params.get('loaderId')
             elif method in ('Network.loadingFinished', 'Network.loadingFailed'):
                 inflight.pop(params.get('requestId'), None)
             elif method == 'Page.frameDetached' and params.get('reason') == 'swap':
                 remote.add(params.get('frameId'))
-                inflight = {r: f for r, f in inflight.items() if f != params.get('frameId')}
+                inflight = {r: of for r, of in inflight.items() if of[0] != params.get('frameId')}
             elif method == 'Page.frameAttached':
                 remote.discard(params.get('frameId'))
+            elif method == 'Page.frameNavigated':
+                # Chrome does not say what became of the requests of a page whose process went with it.
+                frame = params['frame']
+                inflight = {
+                    r: of
+                    for r, of in inflight.items()
+                    if of[1] == frame['loaderId'] or (frame.get('parentId') and of[0] != frame['id'])
+                }
         if not inflight and (time.monotonic() - last) * 1000 >= idle_ms:
             return True
         time.sleep(0.1)

@@ -60,6 +60,7 @@ impl Host {
                     state.gone = Some(format!(
                         "tab-crashed: your tab {target} {url} crashed. Nothing was sent. Call goto_url(url) to reload it or new_tab(url)."
                     ));
+                    self.dialogs.send_replace(());
                 }
             }
             "Target.attachedToTarget" => {

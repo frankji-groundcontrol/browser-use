@@ -278,26 +278,25 @@ async fn serve_files() -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move {
-        let mut unanswered = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = [0; 2048];
-            let read = stream.read(&mut request).await.unwrap_or(0);
-            let head = String::from_utf8_lossy(&request[..read]).into_owned();
-            let path = head.split(' ').nth(1).unwrap_or("/");
-            let kind = match path {
-                "/never" => {
-                    unanswered.push(stream);
-                    continue;
-                }
-                "/file" => "application/zip\r\nContent-Disposition: attachment; filename=a.zip",
-                _ => "text/html",
-            };
-            let body = format!("<title>{path}</title>");
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
+            // Side by side: Chrome also opens connections that it sends nothing on.
+            tokio::spawn(async move {
+                let mut request = [0; 2048];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&request[..read]).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("/");
+                let kind = match path {
+                    "/never" => std::future::pending().await,
+                    "/file" => "application/zip\r\nContent-Disposition: attachment; filename=a.zip",
+                    _ => "text/html",
+                };
+                let body = format!("<title>{path}</title>");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
         }
     });
     Ok(base)
@@ -340,6 +339,34 @@ async fn a_download_or_a_silent_server_is_no_page_and_spares_the_next_one() -> a
     assert!(said[0].contains("its download has started"), "{said:?}");
     assert!(said[1].contains("sent no page within 20s"), "{said:?}");
     Ok(())
+}
+
+/// Chromium ends a script that waits while the next document takes over.
+#[tokio::test]
+async fn a_page_that_moves_on_while_it_is_read_is_read_again() -> anyhow::Result<()> {
+    let base = serve_files().await?;
+    let next = base.replace("127.0.0.1", "localhost") + "/next";
+    let session = BrowserSession::launch_headless().await?;
+    let page = session.primary_page().await?;
+    let read = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        for whole in [false, true] {
+            page.navigate(&format!("{base}/first")).await?;
+            // Busy, so that a script has to wait, until another process shows the next page.
+            page.evaluate_json(&format!(
+                "setTimeout(() => {{ location.href = '{next}'; \
+                 const end = Date.now() + 3000; while (Date.now() < end); }}, 50); true"
+            ))
+            .await?;
+            while !match whole {
+                true => page.content().await?.contains("/next"),
+                false => page.state().await?.title == "/next",
+            } {}
+        }
+        anyhow::Ok(())
+    })
+    .await;
+    session.close().await?;
+    read?
 }
 
 #[tokio::test]

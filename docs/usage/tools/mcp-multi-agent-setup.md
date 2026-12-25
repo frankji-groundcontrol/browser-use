@@ -99,7 +99,8 @@ then restart the agent to pick it up.
 Chromium is **not bundled**. The binary uses the first set of
 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, `PLAYWRIGHT_CHROME_EXECUTABLE_PATH`,
 `CHROMIUM_PATH` or `CHROME` that names a file; else the newest full Chromium under
-`~/.cache/ms-playwright`; else an installed Chrome. A `chromium_headless_shell-*` is
+`~/.cache/ms-playwright`, then `~/Library/Caches/ms-playwright` (Playwright's folder on
+macOS); else an installed Chrome. A `chromium_headless_shell-*` is
 used only when that directory has no full build, because the shell's clipboard reads
 come back empty. Provision one with playwright or the Python package's
 `browser-use install`.

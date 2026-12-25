@@ -109,7 +109,7 @@ pub(crate) struct Host {
     /// Where the agent's workspace shows the downloads, and since when.
     pub workspace_downloads: Option<(PathBuf, SystemTime)>,
     pub state: Mutex<State>,
-    /// Bumped whenever a dialog opens.
+    /// Bumped whenever a dialog opens or the current tab crashes.
     pub dialogs: watch::Sender<()>,
     pub connecting: AsyncMutex<()>,
     pub attaching: AsyncMutex<()>,
