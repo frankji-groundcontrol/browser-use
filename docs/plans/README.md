@@ -14,6 +14,7 @@ growing this table.
 
 | Task | Status | Owner | Depends on / blocker | Next action | Updated | Plan |
 | --- | --- | --- | --- | --- | --- | --- |
+| Close the gaps left by the 1.0 release | in progress | Claude | None | Build the five slices, then integrate and review | 2026-12-25 | [plan](2026-12-25-close-release-gaps/2026-12-25-close-release-gaps.md) |
 | Upstream 1.0 sync and Rust feature alignment | complete | Claude | None | Owner decides whether `browser_exec` stays on by default | 2026-12-25 | [plan](2026-12-25-upstream-1-0-sync/2026-12-25-upstream-1-0-sync.md) |
 | Local installation and remote sync | complete | Codex | Existing Codex client needs reload | Restart Codex to load the verified 21-tool registration; build cache remains clean | 2026-10-25 | [plan](2026-10-25-local-install-sync/2026-10-25-local-install-sync.md) |
 | Close the review gaps (skill-sync drift, sticky redaction, stale execution context, live Flutter check) | complete locally | Claude | Installed locally 2026-10-25; other hosts separate | Deploy remaining hosts per the practice | 2026-10-25 | [changelog](../changelogs/2026-10-15-close-review-gaps.md) |
@@ -35,6 +36,7 @@ growing this table.
 
 One entry per detailed plan, so historical plans stay discoverable.
 
+- [2026-12-25 — Close the 1.0 release gaps](2026-12-25-close-release-gaps/2026-12-25-close-release-gaps.md)
 - [2026-12-25 — Upstream 1.0 sync](2026-12-25-upstream-1-0-sync/2026-12-25-upstream-1-0-sync.md)
   — merge Python 1.0.12, align `browser-use-rs` with its features, and install on both Macs.
 

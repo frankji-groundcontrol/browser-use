@@ -1,0 +1,21 @@
+version: 2
+task: Close the gaps left by the 1.0 release
+coordinator: Claude
+history_file: 2026-12-25-close-release-gaps.track.history.jsonl
+main:
+  outcome: App links, navigation guard, upstream catch-up and CI released to both Macs
+  owner: Claude
+  status: in_progress
+  next_evidence: Each slice's failing test first, then the whole suite on Linux and macOS
+side_tracks:
+- {name: App links, owner: Claude, status: in_progress}
+- {name: Navigation guard, owner: Claude, status: in_progress}
+- {name: Upstream catch-up, owner: Claude, status: in_progress}
+- {name: CI on Linux and macOS, owner: Claude, status: in_progress}
+- {name: Judge limit and flaky test, owner: Claude, status: in_progress}
+updated_at: '2026-12-25T16:20:00Z'
+plan:
+- {step: Measure what Chrome allows, owner: Claude, status: completed}
+- {step: Build the five slices, owner: Claude, status: in_progress}
+- {step: Integrate and review once, owner: Claude, status: pending}
+- {step: Release gates and push and install on both Macs, owner: Claude, status: pending}
