@@ -8,14 +8,17 @@ struct Head {
     id: u64,
 }
 
-/// Parses `text`. serde_json refuses lone surrogate escapes such as `\ud83d`, which JavaScript
-/// strings may hold; those become U+FFFD instead of losing the whole message.
-///
-/// It also refuses more than 128 levels. Of such a message its `id` is left, and an `error` that
-/// says so: somebody waits for it.
+/// Reads a value. serde_json refuses lone surrogate escapes such as `\ud83d`, which JavaScript
+/// strings may hold; those become U+FFFD instead of losing the whole text. It also refuses more
+/// than 128 levels, and numbers beyond a float.
+pub(crate) fn value(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(text).or_else(|_| serde_json::from_str(&without_lone_surrogates(text)))
+}
+
+/// Reads a message. Of one that [`value`] refuses its `id` is left, and an `error` that says so:
+/// somebody waits for it.
 pub(crate) fn parse(text: &str) -> Option<Value> {
-    serde_json::from_str(text)
-        .or_else(|_| serde_json::from_str(&without_lone_surrogates(text)))
+    value(text)
         .or_else(|error| {
             let Head { id } = serde_json::from_str(text)?;
             Ok::<_, serde_json::Error>(
