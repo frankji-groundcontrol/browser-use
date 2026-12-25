@@ -327,6 +327,14 @@ impl Host {
             if let Some(open) = self.dialog_over(tab) {
                 return Err(self.held_by(tab, open, None));
             }
+            // A crashed page never answers. Its tab stays the current one; a closed one does not.
+            let mut state = self.state();
+            if state.current.as_deref() == Some(tab) {
+                if let Some(crash) = state.gone.take() {
+                    let told = crash.replace("Nothing was sent.", "This command got no answer.");
+                    return Err(Failure::Runtime(told));
+                }
+            }
         };
         match result {
             Err(Failure::Timeout(text)) => match open.or_else(|| self.dialog_over(tab)) {

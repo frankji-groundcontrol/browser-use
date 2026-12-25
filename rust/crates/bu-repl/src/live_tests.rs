@@ -834,26 +834,23 @@ async fn sessions_reattach_and_only_the_current_tab_reports_network() -> Result<
         .collect();
     assert_eq!(lines, ["[]", "True", "True", "2 True", "True"]);
 
-    let crashed = run(
-        &repl,
-        "try: cdp('Page.crash', _response_timeout=1)\nexcept Exception: pass\nwait(0.5)\njs('1')",
-    )
-    .await;
-    assert!(
-        crashed
-            .output
-            .contains("RuntimeError: tab-crashed: your tab "),
-        "{}",
-        crashed.output
-    );
-    assert_eq!(ok(&repl, "_ = goto_url('data:text/html,<title>alive</title>'); wait_for_load(); print(js('document.title'))").await, "alive\n");
+    // A command that waits when the tab crashes, and one sent after a crash nobody waited for.
+    let crash = "def crash():\n    drain_events()\n    try: cdp('Page.crash', _response_timeout=0.001)\n    except Exception: pass\n    # Linux writes a dump first, which takes seconds\n    while not any(e['method'] == 'Inspector.targetCrashed' for e in drain_events()): wait(0.05)\n    wait(0.2)";
+    ok(&repl, crash).await;
+    for (code, sent) in [
+        ("cdp('Page.crash')", "This command got no answer."),
+        ("crash(); js('1')", "Nothing was sent."),
+    ] {
+        let crashed = run(&repl, code).await.output;
+        assert!(
+            crashed.contains("RuntimeError: tab-crashed: your tab ") && crashed.contains(sent),
+            "{crashed}"
+        );
+        assert_eq!(ok(&repl, "_ = goto_url('data:text/html,<title>alive</title>'); wait_for_load(); print(js('document.title'))").await, "alive\n");
+    }
 
     // Another tool has brought the crashed tab back already: nothing is left to say about it.
-    ok(
-        &repl,
-        "try: cdp('Page.crash', _response_timeout=1)\nexcept Exception: pass\nwait(0.5)",
-    )
-    .await;
+    ok(&repl, "crash()").await;
     actor
         .navigate("data:text/html,<title>back</title>".into(), false)
         .await?;
