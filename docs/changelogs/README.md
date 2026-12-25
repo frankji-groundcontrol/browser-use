@@ -3,6 +3,9 @@
 - [2026-12-25 — Upstream 1.0 sync and Rust feature alignment](2026-12-25-upstream-1-0-sync/index.md)
   — Python 1.0.12 merged; `browser_exec`, uploads, dialogs and the 1.0 agent loop in Rust.
 
+- [2026-12-25 — MBP-local: the `chromium` command works again](2026-12-25-mbp-local-chromium-wrapper.md)
+  — the wrapper follows the newest Playwright build instead of a deleted one.
+
 - [2026-10-25 — Upstream sync and Rust contract ports](2026-10-25-upstream-rust-sync/index.md) — current upstream source plus tested ports, fork hardening and local installation.
 
 - [2026-10-16 — Page focus, Flutter scrolling, and context-free script evaluation](2026-10-16-page-focus-and-flutter-gaps.md)

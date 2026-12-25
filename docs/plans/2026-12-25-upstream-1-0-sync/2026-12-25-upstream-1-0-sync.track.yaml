@@ -6,13 +6,18 @@ main:
   outcome: Upstream 1.0.12 merged, 1.0 features in Rust, both Macs on one build
   owner: Claude
   status: in_progress
-  next_evidence: Merge commit with Python gates compared against pristine upstream
-side_tracks: []
-updated_at: '2026-12-25T11:05:00Z'
+  next_evidence: Full Rust suite on sync/integ with sync/fixrepl merged, then the
+    clipboard check against the installed binary on MBP-local
+side_tracks:
+- {name: REPL review fixes on sync/fixrepl, owner: Claude, status: in_progress}
+updated_at: '2026-12-25T14:41:00Z'
 plan:
-- {step: Merge upstream and reapply fork policies, owner: Claude, status: in_progress}
-- {step: Align the LLM layer, owner: Claude, status: pending}
-- {step: Align the browser layer, owner: Claude, status: pending}
-- {step: Add the REPL and browser_exec, owner: Claude, status: pending}
-- {step: Align the agent loop, owner: Claude, status: pending}
-- {step: Review, release gates, push and install on both Macs, owner: Claude, status: pending}
+- {step: Merge upstream and reapply fork policies, owner: Claude, status: completed}
+- {step: Align the LLM layer, owner: Claude, status: completed}
+- {step: Align the browser layer, owner: Claude, status: completed}
+- {step: Add the REPL and browser_exec, owner: Claude, status: completed}
+- {step: Align the agent loop, owner: Claude, status: completed}
+- {step: Independent review and black-box test, owner: Claude, status: completed}
+- {step: Fix the confirmed review findings, owner: Claude, status: in_progress}
+- {step: Repair the chromium command on MBP-local, owner: Claude, status: completed}
+- {step: Release gates and push and install on both Macs, owner: Claude, status: pending}
