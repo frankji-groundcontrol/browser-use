@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chromiumoxide_cdp::cdp::browser_protocol::target::DetachFromTargetParams;
 use futures::channel::oneshot::Sender;
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
@@ -12,7 +11,10 @@ use chromiumoxide_cdp::cdp::browser_protocol::page::{FrameId, GetFrameTreeParams
 use chromiumoxide_cdp::cdp::browser_protocol::{
     browser::BrowserContextId,
     log as cdplog, performance,
-    target::{AttachToTargetParams, SessionId, SetAutoAttachParams, TargetId, TargetInfo},
+    target::{
+        AttachToTargetParams, FilterEntry, SessionId, SetAutoAttachParams, TargetFilter, TargetId,
+        TargetInfo,
+    },
 };
 use chromiumoxide_cdp::cdp::events::CdpEvent;
 use chromiumoxide_cdp::cdp::CdpEventMessage;
@@ -264,18 +266,6 @@ impl Target {
                         method: runtime_cmd.identifier(),
                         session_id: Some(ev.session_id.clone().into()),
                         params: serde_json::to_value(runtime_cmd).unwrap(),
-                    }));
-                }
-
-                if "service_worker" == &ev.target_info.r#type {
-                    let detach_command = DetachFromTargetParams::builder()
-                        .session_id(ev.session_id.clone())
-                        .build();
-
-                    self.queued_events.push_back(TargetEvent::Request(Request {
-                        method: detach_command.identifier(),
-                        session_id: self.session_id.clone().map(Into::into),
-                        params: serde_json::to_value(detach_command).unwrap(),
                     }));
                 }
             }
@@ -581,13 +571,21 @@ impl Target {
         self.initiator = Some(tx);
     }
 
+    /// vendored change: a page or frame attaches to all it starts but service workers. One that was
+    /// let run and detached from right after stayed held, and one that we stay attached to never ends.
+    pub(crate) fn attach_to_parts() -> SetAutoAttachParams {
+        let exclude = |r#type: &str| FilterEntry::builder().exclude(true).r#type(r#type).build();
+        // The first two are what Chrome leaves out by itself.
+        let mut filter = ["browser", "tab", "service_worker"].map(exclude).to_vec();
+        filter.push(FilterEntry::default());
+        let mut attach = SetAutoAttachParams::new(true, true);
+        attach.flatten = Some(true);
+        attach.filter = Some(TargetFilter::new(filter));
+        attach
+    }
+
     pub(crate) fn page_init_commands(timeout: Duration) -> CommandChain {
-        let attach = SetAutoAttachParams::builder()
-            .flatten(true)
-            .auto_attach(true)
-            .wait_for_debugger_on_start(true)
-            .build()
-            .unwrap();
+        let attach = Self::attach_to_parts();
         let enable_performance = performance::EnableParams::default();
         let enable_log = cdplog::EnableParams::default();
         CommandChain::new(

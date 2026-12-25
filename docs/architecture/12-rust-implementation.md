@@ -148,7 +148,7 @@ own settings and its downloads are not reported.
 ## Vendored `chromiumoxide`
 
 [`rust/vendor/chromiumoxide`](../../rust/vendor/chromiumoxide) is the published
-0.7.0 with six changes inside the crate; its `Cargo.toml` explains them. See the
+0.7.0 with seven changes inside the crate; its `Cargo.toml` explains them. See the
 [follow-up](../issues/2026-12-25-vendored-chromiumoxide.md).
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))

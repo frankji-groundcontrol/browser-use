@@ -1738,6 +1738,12 @@ mod live_tests;
 #[cfg(all(test, feature = "live-chrome"))]
 mod session_tests;
 
+#[cfg(all(test, feature = "live-chrome"))]
+mod test_help;
+
+#[cfg(all(test, feature = "live-chrome"))]
+mod worker_tests;
+
 #[cfg(test)]
 mod surrogate_tests;
 

@@ -183,9 +183,7 @@ impl Handler {
         let id = &event.session_id;
         if event.target_info.r#type == "iframe" {
             self.set_up(id);
-            let mut attach = SetAutoAttachParams::new(true, true);
-            attach.flatten = Some(true);
-            self.send_on(Some(id), attach);
+            self.send_on(Some(id), Target::attach_to_parts());
             self.sessions
                 .insert(id.clone(), Session::new(id.clone(), page));
             self.frames.insert(id.clone());
