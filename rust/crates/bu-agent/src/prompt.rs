@@ -7,7 +7,7 @@ use std::path::Path;
 
 use bu_actor::BrowserUrlPolicy;
 use bu_llm::ToolDefinition;
-use bu_repl::listed;
+use bu_repl::{explained, ONLY_IN_OUR_TABS};
 use serde_json::json;
 
 pub(crate) const PYTHON: &str = "python";
@@ -71,14 +71,15 @@ pub(crate) const NO_TIME: &str =
     "Not run: the time budget is spent. The next turn is delivery-only: finish or \
 finish_from_repl with what you have.";
 
-pub(crate) fn system(workspace: &Path, policy: &BrowserUrlPolicy) -> String {
+/// `attached`: the browser is somebody else's.
+pub(crate) fn system(workspace: &Path, policy: &BrowserUrlPolicy, attached: bool) -> String {
     let mut text = format!(
         "{SYSTEM}\n\nWorkspace directory (JSON string): {}. The REPL working directory starts here. Save deliverables \
          inside this directory; files outside it are not delivered. Use relative paths or the exact workspace value, \
          not a guessed parent directory.",
         json!(workspace.to_string_lossy()),
     );
-    if let Some(line) = limits(policy) {
+    if let Some(line) = limits(policy, attached) {
         text.push_str("\n\n");
         text.push_str(&line);
     }
@@ -86,7 +87,7 @@ pub(crate) fn system(workspace: &Path, policy: &BrowserUrlPolicy) -> String {
 }
 
 /// The domain rules, if there are any.
-fn limits(policy: &BrowserUrlPolicy) -> Option<String> {
+fn limits(policy: &BrowserUrlPolicy, attached: bool) -> Option<String> {
     if policy.is_unrestricted() {
         return None;
     }
@@ -95,19 +96,20 @@ fn limits(policy: &BrowserUrlPolicy) -> Option<String> {
     if !policy.allowed_domains.is_empty() {
         parts.push(format!(
             "The browser may only open these domains: {}.",
-            listed(&policy.allowed_domains)
+            explained(&policy.allowed_domains)
         ));
         rest = "Other navigation is blocked by the browser";
     } else if !policy.prohibited_domains.is_empty() {
         parts.push(format!(
             "The browser must not open these domains: {}.",
-            listed(&policy.prohibited_domains)
+            explained(&policy.prohibited_domains)
         ));
     }
     if policy.block_ip_addresses {
         parts.push("IP-address URLs are blocked.".to_owned());
     }
-    parts.push(format!("{rest}; do not try to get around it."));
+    let scope = if attached { ONLY_IN_OUR_TABS } else { "" };
+    parts.push(format!("{rest}{scope}; do not try to get around it."));
     Some(parts.join(" "))
 }
 
@@ -162,7 +164,7 @@ mod tests {
     #[test]
     fn the_domain_rules_are_one_line_and_absent_without_restrictions() {
         let workspace = Path::new("/w");
-        let plain = system(workspace, &BrowserUrlPolicy::default());
+        let plain = system(workspace, &BrowserUrlPolicy::default(), true);
         assert!(plain.starts_with(SYSTEM) && plain.ends_with("not a guessed parent directory."));
         let list = |domain: &str| vec![domain.to_owned()];
         for (policy, line) in [
@@ -189,8 +191,16 @@ mod tests {
                 "IP-address URLs are blocked. The browser blocks them; do not try to get around it.",
             ),
         ] {
-            assert_eq!(system(workspace, &policy), format!("{plain}\n\n{line}"));
+            assert_eq!(system(workspace, &policy, false), format!("{plain}\n\n{line}"));
         }
+        let globs = BrowserUrlPolicy {
+            prohibited_domains: list("127.*"),
+            ..Default::default()
+        };
+        assert_eq!(
+            system(workspace, &globs, true),
+            format!("{plain}\n\nThe browser must not open these domains: 127.* (a * inside a host stays within one part between dots). The browser blocks them, but only in tabs you open (new_tab): in a tab the user opened, a link or redirect can still lead there, and the tab stays on that page; do not try to get around it.")
+        );
     }
 
     /// Every helper the prompt promises has to exist in the worker, and none of upstream's others.

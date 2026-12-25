@@ -87,6 +87,11 @@ pub struct DebugTarget {
     pub lost: Option<&'static str>,
 }
 
+/// Whether this server drives somebody else's browser, also before it has attached to it.
+pub fn attaches() -> bool {
+    BrowserLaunchOptions::from_env().cdp_url.is_some()
+}
+
 impl ActorHandle {
     /// The browser and its active tab, launching or attaching if needed. `adopt` takes the
     /// browser's existing tab when none is active yet. An error is one line for the model.
@@ -192,7 +197,7 @@ impl BrowserActor {
             let reason = format!("{error:#}");
             let reason: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
             let reason: String = reason.chars().take(300).collect();
-            return Err(if BrowserLaunchOptions::from_env().cdp_url.is_some() {
+            return Err(if attaches() {
                 anyhow!("No browser to drive: the Chrome at BROWSER_USE_CDP_URL could not be attached: {reason}")
             } else {
                 anyhow!("No browser to drive: this server's own Chromium could not start: {reason}. Install Google Chrome or Chromium on this machine (or run `uvx playwright install chromium`).")

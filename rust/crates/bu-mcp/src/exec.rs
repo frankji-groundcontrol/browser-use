@@ -3,7 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use bu_actor::{ActorHandle, BrowserUrlPolicy};
-use bu_repl::{listed, Mode, Repl};
+use bu_repl::{explained, Mode, Repl, ONLY_IN_OUR_TABS};
 use rmcp::model::{CallToolResult, ContentBlock, Tool, ToolAnnotations};
 use serde_json::{json, Map, Value};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
@@ -152,7 +152,8 @@ fn error(text: String) -> CallToolResult {
 }
 
 /// What a model should know before its first call. Short: clients cut long instructions.
-pub(crate) fn instructions(exec: &Exec, policy: &BrowserUrlPolicy) -> String {
+/// `attached`: the browser is somebody else's.
+pub(crate) fn instructions(exec: &Exec, policy: &BrowserUrlPolicy, attached: bool) -> String {
     let mut text = String::from(
         "Drives one real browser. Which tool:\n\
          - browser_* tools for single actions: browser_navigate, browser_get_state (element indexes), browser_click, \
@@ -181,19 +182,23 @@ pub(crate) fn instructions(exec: &Exec, policy: &BrowserUrlPolicy) -> String {
     if !policy.is_unrestricted() {
         let mut rules = Vec::new();
         if !policy.allowed_domains.is_empty() {
-            rules.push(format!("may only open {}", listed(&policy.allowed_domains)));
+            rules.push(format!(
+                "may only open {}",
+                explained(&policy.allowed_domains)
+            ));
         } else if !policy.prohibited_domains.is_empty() {
             rules.push(format!(
                 "must not open {}",
-                listed(&policy.prohibited_domains)
+                explained(&policy.prohibited_domains)
             ));
         }
         if policy.block_ip_addresses {
             rules.push("must not open IP addresses".into());
         }
+        let scope = if attached { ONLY_IN_OUR_TABS } else { "" };
         text.push_str(&format!(
-            "The browser {}. A navigation that breaks this is blocked, and the tab keeps its page; do not try to get around \
-             it.\n",
+            "The browser {}. A navigation that breaks this is blocked, and the tab keeps its page{scope}; do not try to get \
+             around it.\n",
             rules.join(" and ")
         ));
     }

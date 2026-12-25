@@ -1,6 +1,6 @@
 //! The one-line reason a URL is refused, worded for the model. The rules themselves are `UrlPolicy`'s.
 
-use bu_actor::BrowserUrlPolicy;
+use bu_actor::{has_inner_star, BrowserUrlPolicy};
 
 /// `None` when the policy lets the browser open `url`.
 pub(crate) fn blocked(policy: &BrowserUrlPolicy, url: &str) -> Option<String> {
@@ -56,8 +56,22 @@ fn scope(policy: &BrowserUrlPolicy) -> String {
     }
 }
 
+/// To add to what the policy blocks where the browser is somebody else's.
+pub const ONLY_IN_OUR_TABS: &str =
+    ", but only in tabs you open (new_tab): in a tab the user opened, \
+    a link or redirect can still lead there, and the tab stays on that page";
+
+/// [`listed`] for a model that is told the rules and nothing else about them.
+pub fn explained(patterns: &[String]) -> String {
+    let mut text = listed(patterns);
+    if patterns.iter().any(|pattern| has_inner_star(pattern)) {
+        text.push_str(" (a * inside a host stays within one part between dots)");
+    }
+    text
+}
+
 /// At most ten patterns: a list can hold thousands.
-pub fn listed(patterns: &[String]) -> String {
+fn listed(patterns: &[String]) -> String {
     let shown = patterns[..patterns.len().min(10)].join(", ");
     match patterns.len() {
         0..=10 => shown,

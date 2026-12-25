@@ -2,13 +2,16 @@
 //!
 //! The policy allows `localhost`; `Sites::secret` is the server that must hear nothing, at 127.0.0.1.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use anyhow::Result;
 use bu_actor::{ActorHandle, BrowserUrlPolicy};
 
 use crate::{
-    test_server::{html, redirect, Server},
+    test_server::{answer, html, redirect, Server},
     Mode, Repl,
 };
 
@@ -26,8 +29,16 @@ impl Sites {
     async fn start() -> Self {
         let secret = Server::start(|_| Some(html("<title>secret</title>"))).await;
         let bad = secret.url("");
+        let expired = AtomicBool::new(false);
         let open = Server::start(move |path| {
             Some(match path {
+                "/once" if expired.swap(true, Ordering::Relaxed) => {
+                    redirect(&format!("{bad}/expired"))
+                }
+                "/once" => answer("200 OK", "Content-Type: text/html\r\nCache-Control: no-store", "ok"),
+                "/later" => html(format!(
+                    "<title>later</title><script>setTimeout(() => {{ location.href = '{bad}/later' }}, 1500)</script>"
+                )),
                 "/hop" => redirect(&format!("{bad}/hopped")),
                 "/start" => html(format!(
                     "<title>start</title><a href='{bad}/link'>a</a> <a href=/hop>b</a> \
@@ -85,6 +96,18 @@ async fn told(actor: &ActorHandle) -> Result<Vec<String>> {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Ok(Vec::new())
+}
+
+/// A server that drives somebody else's browser.
+async fn attach_to(person: &ActorHandle) -> Result<ActorHandle> {
+    let address = person.debug_target(true).await?.websocket_url;
+    std::env::set_var("BROWSER_USE_CDP_URL", address);
+    let actor = ActorHandle::spawn();
+    let attached = actor.debug_target(false).await;
+    std::env::remove_var("BROWSER_USE_CDP_URL");
+    attached?;
+    actor.set_policy(localhost_only()).await?;
+    Ok(actor)
 }
 
 async fn cell(repl: &Repl, code: &str) -> String {
@@ -279,14 +302,7 @@ async fn in_somebody_elses_browser_only_our_tabs_are_guarded() -> Result<()> {
     let theirs = Repl::new(person.clone(), Mode::Mcp);
     let start = sites.page("/start");
     person.navigate(start.clone(), false).await?;
-    std::env::set_var(
-        "BROWSER_USE_CDP_URL",
-        person.debug_target(true).await?.websocket_url,
-    );
-    let actor = ActorHandle::spawn();
-    actor.set_policy(localhost_only()).await?;
-    actor.debug_target(false).await?;
-    std::env::remove_var("BROWSER_USE_CDP_URL");
+    let actor = attach_to(&person).await?;
 
     // A tab of ours, opened by a browser tool, and one opened by a cell.
     actor.navigate(start.clone(), true).await?;
@@ -302,6 +318,7 @@ async fn in_somebody_elses_browser_only_our_tabs_are_guarded() -> Result<()> {
     ] {
         let output = cell(&repl, &code).await;
         assert!(output.contains(&sites.refusal("/hopped")), "{output}");
+        assert_eq!(person.list_tabs().await?.len(), 2, "no tab is left behind");
     }
     let leave = |path: &str| format!("js(\"location.href = '{}'\")", sites.secret.url(path));
     let popup = format!(
@@ -328,5 +345,100 @@ switch_tab([t for t in list_tabs() if t['url'].endswith('/popup')][0]); {}; wait
 
     actor.shutdown().await?;
     person.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn in_somebody_elses_browser_new_tab_leaves_their_blank_tab_alone() -> Result<()> {
+    let sites = Sites::start().await;
+    let person = ActorHandle::spawn();
+    let actor = attach_to(&person).await?;
+    let hop = sites.page("/hop");
+    // Asked to use their tab we do, but we may not hold its pages.
+    let error = actor.navigate(hop.clone(), false).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("The tab shows it: browser-use did not open"),
+        "{error}"
+    );
+    assert_eq!(person.page_state().await?.title, "secret");
+    person.navigate("about:blank".into(), false).await?;
+
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let output = cell(&repl, &format!("new_tab({hop:?})")).await;
+    assert!(output.contains(&sites.refusal("/hopped")), "{output}");
+    let start = sites.page("/start");
+    let code = format!("new_tab({start:?}); wait_for_load(); print(len(list_tabs()))");
+    let output = cell(&repl, &code).await;
+    assert!(
+        output.ends_with("\n2\n"),
+        "our own blank tab is used again: {output}"
+    );
+    assert_eq!(person.page_state().await?.url, "about:blank");
+    assert_eq!(sites.leaked(), ["/hopped"], "only from their tab");
+
+    // A tab that a browser tool opened is ours in a cell as well.
+    let base = actor.set_policy(BrowserUrlPolicy::default()).await?;
+    actor.navigate(sites.secret.url("/before"), true).await?;
+    actor.set_policy(base).await?;
+    let output = cell(&repl, "js('1')").await;
+    assert!(
+        output.contains("navigated that tab to about:blank"),
+        "{output}"
+    );
+    actor.shutdown().await?;
+    person.shutdown().await?;
+    Ok(())
+}
+
+/// Sign-in windows and download links open and close at once.
+#[tokio::test]
+async fn in_somebody_elses_browser_a_popup_that_closed_does_not_delay_the_guard() -> Result<()> {
+    let sites = Sites::start().await;
+    let person = ActorHandle::spawn();
+    let actor = attach_to(&person).await?;
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let code = format!(
+        "new_tab({:?}); wait_for_load()
+for _ in range(3): js(\"window.open('/brief').close()\")
+js(\"void window.open('/later')\"); wait(3)
+print([t['title'] for t in list_tabs() if t['url'].endswith('/later')])",
+        sites.page("/start")
+    );
+    let outcome = repl.exec(&code, Duration::from_secs(60)).await;
+    assert!(outcome.output.ends_with("\n['later']\n"), "{outcome:?}");
+    let refused = format!("[{}]", sites.refusal("/later"));
+    assert!(outcome.notices.contains(&refused), "{outcome:?}");
+    assert_eq!(sites.leaked(), Vec::<String>::new());
+    actor.shutdown().await?;
+    person.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn going_back_to_a_page_that_leads_to_a_forbidden_site_by_now_is_an_error() -> Result<()> {
+    let sites = Sites::start().await;
+    let actor = ActorHandle::spawn();
+    actor.set_policy(localhost_only()).await?;
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let start = sites.page("/start");
+    // A page with a popup is not kept in the back/forward cache.
+    let code = format!(
+        "goto_url({:?}); wait_for_load(); js('void window.open()'); goto_url({start:?}); wait_for_load()",
+        sites.page("/once")
+    );
+    cell(&repl, &code).await;
+    let error = actor.go_back().await.unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        format!(
+            "navigation blocked by security policy: {}",
+            sites.refusal("/expired")
+        )
+    );
+    assert_eq!(actor.take_notices().await?, Vec::<String>::new());
+    assert_eq!(actor.page_state().await?.url, start);
+    assert_eq!(sites.leaked(), Vec::<String>::new());
+    actor.shutdown().await?;
     Ok(())
 }

@@ -185,13 +185,18 @@ impl Host {
         self.check_new(url)?;
         let cdp = self.link().await?;
         let _one = self.choosing.lock().await;
+        let guard = self.actor.nav_guard();
         let reuse = {
             let mut state = self.state();
             state.gone = None;
             let current = state.current.clone();
             // Chrome reports a new URL some milliseconds after it answered the navigation.
             let sent = |tab: &String| state.tabs.get(tab).is_some_and(|tab| tab.navigated);
-            current.filter(|tab| url != "about:blank" && is_blank(state.url_of(tab)) && !sent(tab))
+            // Not a tab of the user: the URL policy cannot hold its pages.
+            let held = |tab: &String| guard.is_some_and(|guard| guard.holds(tab));
+            current
+                .filter(|tab| url != "about:blank" && is_blank(state.url_of(tab)) && !sent(tab))
+                .filter(held)
         };
         let tab = match reuse {
             Some(tab) => {

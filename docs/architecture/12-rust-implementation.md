@@ -105,8 +105,9 @@ Reports are capped: repeats in a row become one line with a count, and only the 
 `browser_navigate` waits up to 20 s for a page to arrive and then 8 s for it to load.
 Only the second wait may end in a success, with a note. A URL without a scheme, a
 download, an empty answer or a silent server is an error, and the tab keeps its page.
-`browser_go_back` watches the tab's history instead of a load event, which a page
-from the back/forward cache never fires.
+`browser_go_back` waits up to 5 s for the tab's next document instead of a load event,
+which a page from the back/forward cache never fires. It is an error if the URL policy
+refused where it led.
 
 ## Links to other apps
 
@@ -247,24 +248,29 @@ globs, ports, paths and root-domain www handling, and `block_ip_addresses`
 covering dotted/decimal/hex/octal IPv4 (exotic Unicode forms are canonicalized
 by the `url` crate's IDNA). A `*` inside a host stays within one label: `app*.example.com`
 does not match `app1.eu.example.com`. Only `*` alone and `*.example.com` span
-several, so a prohibited `*ads*` blocks no host with a dot. The table at the top
+several, so a prohibited `*ads*` blocks no host with a dot, and the server logs a
+warning about such a prohibited pattern when it starts. The table at the top
 of the file lists every form. The policy is sourced from `BROWSER_USE_ALLOWED_DOMAINS` /
 `BROWSER_USE_PROHIBITED_DOMAINS` / `BROWSER_USE_BLOCK_IP_ADDRESSES`, and
 `retry_with_browser_use_agent`'s `allowed_domains` argument scopes an override for
-that run (restored after; agent runs serialized behind a mutex so concurrent runs
-can't corrupt the base policy).
+that run (restored when it ends or is cancelled, even while another command still holds
+the browser; agent runs serialized behind a mutex so concurrent runs can't corrupt the
+base policy).
 
 While the policy restricts anything, `bu-cdp/nav_guard.rs` has Chrome hold each request
 for a document (`Fetch.enable`) until the same rules have judged its URL. A forbidden
 page never gets a request, whether a link, a script, a form, a redirect, a popup, a cell
 or a tool asked for it, and neither does a download from a forbidden site. The tab keeps
 the page it had, and the reply says once `[blocked: <host> is not in allowed_domains
-(...). The browser did not load <url>]`; a `goto_url` or `browser_navigate` that ends
-this way fails with that text instead. Frames and subresources are not filtered. It costs
-one to two milliseconds per page.
+(...). The browser did not load <url>]`; a `goto_url`, `browser_navigate` or
+`browser_go_back` that ends this way fails with that text instead. Frames and
+subresources are not filtered. It costs one to two milliseconds per page.
 
 - **Whose tabs.** In a browser launched here all of them. In an attached one only those we
-  opened, so the user's own navigation is never held. A popup of our tab is guarded once
+  opened, so the user's own navigation is never held, and `new_tab` leaves a blank tab of
+  the user alone. In a tab the user opened, `goto_url`, `browser_navigate` and clicks work,
+  but a link or redirect can load a forbidden page there. It stays, and that call or the
+  next one fails and says that the tab shows it. A popup of our tab is guarded once
   it is known, which is after its first request has left. After a lost connection to an
   attached browser, tabs opened before it are no longer guarded.
 - **No deadlock.** A held page waits for its answer, so the answer waits for nothing: each
