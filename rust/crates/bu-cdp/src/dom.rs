@@ -584,6 +584,10 @@ pub(crate) fn apply_paint_order_occlusion_filter(
             if *document != candidate_document {
                 continue;
             }
+            // Only for speed: each one kept costs the next ones time.
+            if !rect.intersects(candidate.bounds) {
+                continue;
+            }
             union.add(*rect);
             if union.contains(candidate.bounds) {
                 return false;
@@ -976,8 +980,9 @@ pub(crate) fn attr_value<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        attribute_is_sensitive, cap_live_value, collect_interactive_elements, image_file_name,
-        is_toggle_type, DomTree, EnhancedNode, Node, Rect, MAX_LIVE_VALUE_CHARS,
+        apply_paint_order_occlusion_filter, attribute_is_sensitive, cap_live_value,
+        collect_interactive_elements, image_file_name, is_toggle_type, BackendNodeId, DomTree,
+        EnhancedNode, Node, Rect, SelectorMapCandidate, MAX_LIVE_VALUE_CHARS,
     };
     use std::collections::HashMap;
 
@@ -1032,6 +1037,71 @@ mod tests {
             .expect("indexed control")
             .into_element(0)
             .text
+    }
+
+    /// Random layouts on a small grid, where each cell can be checked on its own.
+    #[test]
+    fn a_control_is_dropped_only_when_what_is_painted_above_covers_all_of_it() {
+        let mut seed = 1_u64;
+        let mut below = |limit: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % limit
+        };
+        let mut dropped = 0;
+        for _ in 0..300 {
+            let mut nodes = HashMap::new();
+            for id in 0..25 {
+                let bounds = Rect {
+                    x: below(8) as f64,
+                    y: below(8) as f64,
+                    width: (1 + below(5)) as f64,
+                    height: (1 + below(5)) as f64,
+                };
+                let colour = ["rgb(1, 2, 3)", "rgba(0, 0, 0, 0)"][below(2) as usize].to_owned();
+                let node = EnhancedNode {
+                    bounds: Some(bounds),
+                    paint_order: Some(below(20) as i64),
+                    document_frame_id: Some(["page", "frame"][below(2) as usize].to_owned()),
+                    computed_styles: HashMap::from([("background-color".to_owned(), colour)]),
+                    ..Default::default()
+                };
+                nodes.insert(id, node);
+            }
+            let covered = |node: &EnhancedNode, x: f64, y: f64| {
+                let cell = Rect {
+                    x,
+                    y,
+                    width: 1.0,
+                    height: 1.0,
+                };
+                nodes.values().any(|over| {
+                    over.paint_order > node.paint_order
+                        && over.document_frame_id == node.document_frame_id
+                        && over.computed_styles["background-color"] == "rgb(1, 2, 3)"
+                        && over.bounds.is_some_and(|bounds| bounds.contains(cell))
+                })
+            };
+            let mut candidates: Vec<_> = (0..25)
+                .map(|id| SelectorMapCandidate {
+                    bounds: nodes[&id].bounds.unwrap(),
+                    ..SelectorMapCandidate::hidden_file_input(BackendNodeId::new(id), "")
+                })
+                .collect();
+            apply_paint_order_occlusion_filter(&mut candidates, &nodes);
+            for (id, node) in &nodes {
+                let bounds = node.bounds.unwrap();
+                let all = (0..(bounds.width * bounds.height) as i64).all(|cell| {
+                    let (row, column) = (cell / bounds.width as i64, cell % bounds.width as i64);
+                    covered(node, bounds.x + column as f64, bounds.y + row as f64)
+                });
+                let kept = candidates
+                    .iter()
+                    .any(|candidate| candidate.is_node(BackendNodeId::new(*id)));
+                assert_eq!(kept, !all, "{node:?}");
+                dropped += usize::from(all);
+            }
+        }
+        assert!(dropped > 100, "{dropped}");
     }
 
     #[test]
