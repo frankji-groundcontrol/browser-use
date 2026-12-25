@@ -146,6 +146,22 @@ impl Handler {
 
     /// received a response to a navigation request like `Page.navigate`
     fn on_navigation_response(&mut self, id: NavigationId, resp: Response) {
+        // vendored change: no document follows these answers (a refused URL, a download, an empty
+        // reply, a move within the page), and waiting for one held back the next navigation
+        let no_document = |result: &serde_json::Value| {
+            result["loaderId"].is_null() || result["errorText"] == "net::ERR_ABORTED"
+        };
+        if resp.error.is_some() || resp.result.as_ref().is_some_and(no_document) {
+            for target in self.targets.values_mut() {
+                target
+                    .frame_manager_mut()
+                    .retain_navigations(|other| other != id);
+            }
+            if let Some(NavigationRequest::Navigate(nav)) = self.navigations.remove(&id) {
+                let _ = nav.tx.send(Ok(resp));
+            }
+            return;
+        }
         if let Some(nav) = self.navigations.remove(&id) {
             match nav {
                 NavigationRequest::Navigate(mut nav) => {
@@ -339,6 +355,17 @@ impl Handler {
     fn on_target_message(&mut self, target: &mut Target, msg: CommandMessage, now: Instant) {
         // if let some
         if msg.is_navigation() {
+            // vendored change: one whose caller gave up must not hold this one back
+            let navigations = &mut self.navigations;
+            target.frame_manager_mut().retain_navigations(|id| {
+                let waiting = navigations
+                    .get(&id)
+                    .is_some_and(|NavigationRequest::Navigate(nav)| !nav.tx.is_canceled());
+                if !waiting {
+                    navigations.remove(&id);
+                }
+                waiting
+            });
             let (req, tx) = msg.split();
             let id = self.next_navigation_id();
             target.goto(FrameNavigationRequest::new(id, req));

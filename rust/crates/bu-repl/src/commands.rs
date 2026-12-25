@@ -164,6 +164,7 @@ impl Host {
                 let result = cdp.call(None, method, params.clone(), timeout).await?;
                 if let Some(tab) = result["targetId"].as_str() {
                     self.state().tabs.entry(tab.to_owned()).or_default().ours = true;
+                    self.actor.opened_tab(tab);
                 }
                 Ok(result)
             }

@@ -267,3 +267,47 @@ async fn a_cells_dialog_waits_for_its_answer_until_another_tool_drives() -> anyh
     );
     Ok(())
 }
+
+/// The click's reply waits for its notices behind the next command, and gives up on them after 2 s.
+#[tokio::test]
+async fn a_notice_nobody_waited_for_is_in_the_next_reply() -> anyhow::Result<()> {
+    let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = slow.local_addr()?;
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut stream, _)) = slow.accept().await {
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            // The page comes at once, its image never does.
+            if request[..read].starts_with(b"GET / ") {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 14\r\nConnection: close\r\n\r\n<img src=/img>")
+                    .await;
+            } else {
+                open.push(stream);
+            }
+        }
+    });
+    let server = BrowserUseMcpServer::new();
+    let html = "<title>Ask</title><button onclick=\"confirm('Delete?')\">Go</button>";
+    quick(&server, "browser_navigate", json!({"url": data_url(html)})).await?;
+    let navigate = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let slow = json!({"url": format!("http://{address}/")});
+        server
+            .call_browser_tool(call("browser_navigate", slow))
+            .await
+    };
+    let (clicked, navigated) = tokio::join!(
+        quick(&server, "browser_click", json!({"index": 0})),
+        navigate
+    );
+    let state = quick(&server, "browser_get_state", json!({})).await?;
+    let all = [all_text(&clicked?), all_text(&navigated?), all_text(&state)].join("\n");
+    assert_eq!(
+        all.matches("[dialog confirm]").count(),
+        1,
+        "reported once: {all}"
+    );
+    Ok(())
+}

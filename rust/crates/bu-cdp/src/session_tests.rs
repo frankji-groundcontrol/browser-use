@@ -233,6 +233,115 @@ async fn a_capture_does_not_switch_the_tab_a_user_is_looking_at() -> anyhow::Res
     Ok(())
 }
 
+/// Chrome never answers a wheel event sent to a hidden tab, so the call took 30 s and failed.
+#[tokio::test]
+async fn a_hidden_tab_is_shown_to_scroll_a_container_in_it() -> anyhow::Result<()> {
+    use chromiumoxide::cdp::browser_protocol::target::CreateTargetParams;
+
+    let owner = BrowserSession::launch_headless().await?;
+    let background = CreateTargetParams::builder()
+        .url("about:blank")
+        .background(true)
+        .build()
+        .map_err(anyhow::Error::msg)?;
+    let background = owner.browser.lock().await.new_page(background).await?;
+    let mut attached = BrowserSession::attach(&owner.websocket_url().await).await?;
+    // As in someone's own Chrome; see the capture test above.
+    attached.focus_emulation = false;
+    let driven = attached.tab(background.target_id().inner()).await?;
+    driven
+        .navigate(
+            "data:text/html,<body style='margin:0;overflow:hidden'><div id=s \
+             style='height:100vh;overflow:auto'><div style='height:3000px'></div></div></body>",
+        )
+        .await?;
+    assert_eq!(visibility(&driven).await?, "hidden", "precondition");
+    tokio::time::timeout(std::time::Duration::from_secs(5), driven.scroll("down")).await??;
+    let mut top = serde_json::Value::Null;
+    for _ in 0..40 {
+        top = driven.evaluate_json("s.scrollTop").await?;
+        if top != 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(attached);
+    owner.close().await?;
+    assert_ne!(top, 0);
+    Ok(())
+}
+
+/// Answers `/file` with a download, `/never` not at all, and anything else with a page.
+async fn serve_files() -> anyhow::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        let mut unanswered = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 2048];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&request[..read]).into_owned();
+            let path = head.split(' ').nth(1).unwrap_or("/");
+            let kind = match path {
+                "/never" => {
+                    unanswered.push(stream);
+                    continue;
+                }
+                "/file" => "application/zip\r\nContent-Disposition: attachment; filename=a.zip",
+                _ => "text/html",
+            };
+            let body = format!("<title>{path}</title>");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    Ok(base)
+}
+
+#[tokio::test]
+async fn a_download_or_a_silent_server_is_no_page_and_spares_the_next_one() -> anyhow::Result<()> {
+    use chromiumoxide::cdp::browser_protocol::browser::{
+        SetDownloadBehaviorBehavior, SetDownloadBehaviorParams,
+    };
+
+    let base = serve_files().await?;
+    let session = BrowserSession::launch_headless().await?;
+    let page = session.primary_page().await?;
+    // The test leaves no file behind.
+    let deny = SetDownloadBehaviorParams::new(SetDownloadBehaviorBehavior::Deny);
+    page.page.execute(deny).await?;
+    page.navigate(&format!("{base}/first")).await?;
+    let mut said = Vec::new();
+    for (path, seconds) in [("/file", 4), ("/never", 24)] {
+        let url = format!("{base}{path}");
+        let limit = std::time::Duration::from_secs(seconds);
+        said.push(tokio::time::timeout(limit, page.navigate(&url)).await?);
+        assert_eq!(page.state().await?.title, "/first", "{path}");
+        let limit = std::time::Duration::from_secs(4);
+        for next in ["/second", "/first"] {
+            let url = format!("{base}{next}");
+            assert_eq!(
+                tokio::time::timeout(limit, page.navigate(&url)).await??,
+                None
+            );
+            assert_eq!(page.state().await?.title, next, "after {path}");
+        }
+    }
+    session.close().await?;
+    let said: Vec<String> = said
+        .into_iter()
+        .map(|result| result.expect_err("no page").to_string())
+        .collect();
+    assert!(said[0].contains("its download has started"), "{said:?}");
+    assert!(said[1].contains("sent no page within 20s"), "{said:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_launched_browser_shows_the_tab_being_driven() -> anyhow::Result<()> {
     let session = BrowserSession::launch_headless().await?;

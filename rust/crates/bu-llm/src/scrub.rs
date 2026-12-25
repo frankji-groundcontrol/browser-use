@@ -21,7 +21,7 @@ static KEYS: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// The key a 401 quotes, whatever its form: `API key provided: 1234****5678`.
 static KEY_PROVIDED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(api[ _-]?key(?: provided)?:\s*)[^\s'",]+"#).expect("valid pattern")
+    Regex::new(r#"(?i)(api[ _-]?key(?: provided)?:\s*)[^\s'",;)]+"#).expect("valid pattern")
 });
 static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(authorization["']?\s*[=:]\s*["']?(?:bearer|basic)\s+)[^\s"'<>,;]+"#)
@@ -67,6 +67,7 @@ mod tests {
             ("bad key sk-abc12******************xyz9 used", "bad key", "xyz9"),
             ("API key AIzaSy...Q2w is invalid", "is invalid", "Q2w"),
             ("stored key bu_1234...abcd rejected", "rejected", "abcd"),
+            ("(HTTP 401: Incorrect API key provided: dummy-key); check it", "provided: <credential>); check it", "dummy"),
             ("Your api key: ****f3a1 is invalid", "Your api key: <credential> is invalid", "f3a1"),
             ("keys sk-ant-api03-abcdefgh ghp_abcdefgh1234 end", "keys <credential> <credential> end", "abcdefgh"),
             ("aws AKIAIOSFODNN7EXAMPLE", "aws <credential>", "AKIA"),

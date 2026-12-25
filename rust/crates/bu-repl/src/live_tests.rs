@@ -345,11 +345,11 @@ async fn frames_uploads_and_network_idle() -> Result<()> {
     let big = dir.join(format!("bu-repl-upload-{}.bin", std::process::id()));
     std::fs::write(&big, vec![7_u8; 1_000_003])?;
     let code = format!(
-        "import __main__ as worker, hashlib, os.path\nbig = {big:?}\ngoto_url(base + '/upload'); wait_for_load(); wait(0.3)\nprint(upload_file('#shadow', [big, os.path.relpath(big)]), upload_file('#inner', big))\nread = \"\"\"(async()=>{{const f=document.querySelector('iframe').contentDocument.querySelector('#inner').files[0];const d=await crypto.subtle?.digest('SHA-256',await f.arrayBuffer());return [f.name,f.size,[...new Uint8Array(d)].map(b=>b.toString(16).padStart(2,'0')).join('')]}})()\"\"\"\nplain = js(read)\nnode = cdp('Runtime.evaluate', expression=worker._FIND % '\"#inner\"')['result']['objectId']\nprint(worker._set_files(None, node, big, through_page=True), js(read) == plain, plain[1], plain[2] == hashlib.sha256(open(big,'rb').read()).hexdigest(), js(\"Object.keys(window).filter(k=>k.startsWith('__buUpload')).length\"))\ntry: upload_file('#inner', '/nonexistent')\nexcept FileNotFoundError as e: print(e)\ntry: upload_file('#none', big)\nexcept RuntimeError as e: print(e)"
+        "import __main__ as worker, hashlib, os.path\nbig = {big:?}\ngoto_url(base + '/upload'); wait_for_load(); wait(0.3)\nprint(upload_file('#shadow', [big, os.path.relpath(big)]), upload_file('#inner', big))\nread = \"\"\"(async()=>{{const f=document.querySelector('iframe').contentDocument.querySelector('#inner').files[0];const d=await crypto.subtle?.digest('SHA-256',await f.arrayBuffer());return [f.name,f.size,[...new Uint8Array(d)].map(b=>b.toString(16).padStart(2,'0')).join('')]}})()\"\"\"\nplain = js(read)\nnode = cdp('Runtime.evaluate', expression=worker._FIND % '\"#inner\"')['result']['objectId']\nprint(worker._set_files(None, node, big, through_page=True), js(read) == plain, plain[1], plain[2] == hashlib.sha256(open(big,'rb').read()).hexdigest(), js(\"Object.keys(window).filter(k=>k.startsWith('__buUpload')).length\"))\ntry: upload_file('#inner', '/nonexistent')\nexcept FileNotFoundError as e: print(e)\ntry: upload_file('#none', big)\nexcept RuntimeError as e: print(e)\ntry: upload_file('#h', big)\nexcept RuntimeError as e: print(e)"
     );
     assert_eq!(
         ok(&repl, &code).await,
-        "2 1\n1 True 1000003 True 0\nupload_file: '/nonexistent' is not a file (/nonexistent)\nno element for #none\n"
+        "2 1\n1 True 1000003 True 0\nupload_file: '/nonexistent' is not a file (/nonexistent)\nno element for #none\nupload_file: this element is not a file input\n"
     );
     std::fs::remove_file(big)?;
     actor.shutdown().await?;
@@ -643,6 +643,7 @@ async fn an_attached_browser_keeps_its_own_tabs_and_survives_a_dropped_connectio
     // Somebody's browser, with a page the policy will not allow.
     let person = ActorHandle::spawn();
     person.navigate(blocked.url("/"), false).await?;
+    person.hold_dialogs(true);
     let address = person.debug_target(true).await?.websocket_url;
     let (host, path) = address
         .strip_prefix("ws://")
@@ -689,6 +690,19 @@ async fn an_attached_browser_keeps_its_own_tabs_and_survives_a_dropped_connectio
     .await;
     assert_eq!(person.list_tabs().await?.len(), 2);
     assert_eq!(actor.page_state().await?.title, "open");
+
+    // Its dialogs are ours as well, also between two calls.
+    ok(&repl, "js(\"setTimeout(() => alert('ours'), 100)\")").await;
+    repl.yield_browser();
+    let mut notices = Vec::new();
+    for _ in 0..50 {
+        notices.extend(actor.take_notices().await?);
+        if !notices.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(notices, [r#"[dialog alert] "ours" (accepted)"#]);
 
     ok(&repl, "js(\"window.mark = 'state'\")").await;
     relay.cut_newest();

@@ -20,8 +20,11 @@ gives `browser-use-rs` the same capabilities without removing any existing tool.
   follows a redirect. `browser_extract_content` gives up on the model after 49 s.
 - **Another browser may be used.** Full Chromium now wins over Playwright's headless
   shell, as was always documented.
+- **`browser_upload_file` can send any file you can read to the open page**, and
+  `BROWSER_USE_DISABLE_EXEC` does not turn it off.
 - **Dialogs no longer freeze the tools.** They are accepted and reported, unless Python
-  cells are driving, which answer them themselves.
+  cells are driving, which answer them themselves. In an attached browser, a dialog in
+  a tab you opened is left to you unless a tool is acting on that tab at that moment.
 - **`allowed_domains` of the wrong type is an error.** It used to be ignored, which
   meant no restriction.
 - **The Rust workspace is Unix-only**, because the Python worker uses process groups.
@@ -48,6 +51,18 @@ gives `browser-use-rs` the same capabilities without removing any existing tool.
   browser is refused, never blanked.
 - Rate limits, exhausted quotas, failures inside an HTTP 200 and cut-off responses are
   told apart. Errors name their cause and never the gateway address or the key.
+
+- `browser_navigate` reported success for a URL without a scheme, a download or a
+  server that never answered, and then lost the next navigation too. These are errors
+  now, and the next navigation works.
+- `browser_go_back` took 5 s whenever the page came from the back/forward cache.
+- Passwords, one-time codes and card data showed in the `text` of `browser_get_state`.
+- `browser_type` wrote into the previously focused field when the target was a slider
+  or colour input (they are set now), emptied read-only fields, and could delete a field
+  inside the wrapper it was given.
+- Chromium left by a killed server was never ended on macOS.
+- A prohibited URL with a path covers every path and query that starts with it.
+- Elements in same-origin iframes have their labels and states.
 
 ## Not ported
 

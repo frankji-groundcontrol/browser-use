@@ -107,6 +107,10 @@ impl BrowserUseMcpServer {
             self.exec.yield_browser();
         }
         let mut result = self.dispatch(request, progress, cancelled).await?;
+        // Nobody reads this one: what happened stays for the next reply.
+        if result == cancelled_result() {
+            return Ok(result);
+        }
         // browser_get_state carries these in its JSON. A cell that runs on can keep the actor
         // busy, and its reply must not wait for that.
         let notices = tokio::time::timeout(NOTICE_WAIT, self.actor.take_notices());
@@ -284,10 +288,7 @@ impl BrowserUseMcpServer {
                 "Clicked at coordinates ({x}, {y})"
             ))]));
         }
-        let has_index = arguments
-            .as_ref()
-            .and_then(|args| args.get("index"))
-            .is_some();
+        let has_index = given(arguments.as_ref(), "index").is_some();
         // A single stray coordinate is an error only when no index is given;
         // otherwise fall through to index-based click (matching Python).
         if (coordinate_x.is_some() || coordinate_y.is_some()) && !has_index {
@@ -327,10 +328,7 @@ impl BrowserUseMcpServer {
         let text = required_str(arguments.as_ref(), "text", "browser_type")?.to_owned();
         let coordinate_x = optional_i64(arguments.as_ref(), "coordinate_x");
         let coordinate_y = optional_i64(arguments.as_ref(), "coordinate_y");
-        let has_index = arguments
-            .as_ref()
-            .and_then(|args| args.get("index"))
-            .is_some();
+        let has_index = given(arguments.as_ref(), "index").is_some();
         // Unlike `browser_click`, `browser_type` has no Python precedent for
         // preferring one mode silently, so mixing them is an error rather than a
         // guess about which target the caller meant.
@@ -663,19 +661,20 @@ impl BrowserUseMcpServer {
             ));
         }
 
-        if let Err(error) = self
+        let set = self
             .actor
             .set_viewport(width as u32, height as u32, mobile)
-            .await
-        {
-            return Ok(browser_tool_error("browser_set_viewport failed", error));
-        }
+            .await;
+        let (now_wide, now_high) = match set {
+            Ok(size) => size,
+            Err(error) => return Ok(browser_tool_error("browser_set_viewport failed", error)),
+        };
         Ok(CallToolResult::success(vec![ContentBlock::text(
             if width == 0 && height == 0 {
-                "Viewport override cleared".to_owned()
+                format!("Viewport override cleared; the window is {now_wide}x{now_high}")
             } else {
                 format!(
-                    "Viewport set to {width}x{height}{}",
+                    "Viewport set to {now_wide}x{now_high}{}",
                     if mobile { " (mobile)" } else { "" }
                 )
             },
@@ -867,8 +866,13 @@ impl ServerHandler for BrowserUseMcpServer {
 }
 
 fn browser_tool_error(message: &'static str, error: anyhow::Error) -> CallToolResult {
-    // The alternate form names the causes under the outermost context.
-    CallToolResult::error(vec![ContentBlock::text(format!("{message}: {error:#}"))])
+    // A DevTools error names itself as its own cause.
+    let mut causes: Vec<String> = error.chain().map(ToString::to_string).collect();
+    causes.dedup();
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "{message}: {}",
+        causes.join(": ")
+    ))])
 }
 
 /// Nobody reads it: the client that cancelled has stopped waiting.
@@ -910,6 +914,11 @@ fn write_screenshot(path: &str, image: &[u8]) -> anyhow::Result<String> {
         .canonicalize()
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(path));
     Ok(absolute.display().to_string())
+}
+
+/// An argument that is there and not null: some clients fill in every optional one with null.
+fn given<'a>(arguments: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a Value> {
+    arguments?.get(key).filter(|value| !value.is_null())
 }
 
 fn optional_str<'a>(arguments: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {

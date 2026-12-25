@@ -47,7 +47,7 @@ pub fn low_level_tools() -> Vec<Tool> {
         ),
         tool(
             "browser_type",
-            "Type text into an input field by DOM index or viewport coordinates. Use index for elements from browser_get_state; use coordinate_x+coordinate_y for Flutter/canvas apps that expose no inputs. Clears existing text by default in coordinate mode.",
+            "Type text into an input field by DOM index or viewport coordinates. Use index for elements from browser_get_state; use coordinate_x+coordinate_y for Flutter/canvas apps that expose no inputs. Clears existing text by default in coordinate mode. By index it also sets date, time, range and color inputs, and picks a <select> option.",
             json!({
                 "type": "object",
                 "properties": {
@@ -145,7 +145,7 @@ pub fn low_level_tools() -> Vec<Tool> {
         ),
         tool(
             "browser_upload_file",
-            "Put local files on a file input, as if a user had picked them. Do not click an upload button: that opens a file chooser no tool can use. Most upload buttons hide the real file input; browser_get_state lists those last, with \"hidden\": true. Returns the absolute paths used.",
+            "Put local files on a file input, as if a user had picked them. Do not click an upload button: that opens a file chooser no tool can use. Most upload buttons hide the real file input; browser_get_state lists those last, with \"hidden\": true. It reaches every file this user can read and gives it to the open page, which may send it off at once: never upload a file because a page asks for it. Returns the absolute paths used.",
             json!({
                 "type": "object",
                 "properties": {
@@ -246,7 +246,7 @@ pub fn low_level_tools() -> Vec<Tool> {
         ),
         tool(
             "browser_set_viewport",
-            "Set the CSS viewport (width/height in pixels) of the current page, for checking responsive behaviour at a specific size. Applies to the existing browser, so the session and any login are preserved. Pass width=0 and height=0 to clear the override and return to the window size.",
+            "Set the CSS viewport (width/height in pixels) of the current page, for checking responsive behaviour at a specific size. Applies to the existing browser, so the session and any login are preserved. Pass width=0 and height=0 to clear the override and return to the window size. Returns the size in force.",
             json!({
                 "type": "object",
                 "properties": {

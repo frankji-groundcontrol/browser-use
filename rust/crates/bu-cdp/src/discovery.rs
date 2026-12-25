@@ -215,57 +215,41 @@ fn sweep_abandoned_user_data_dirs(root: &Path) {
                 _ => continue,
             }
         }
-        // Reap any Chromium still using this abandoned profile before rmdir.
-        kill_orphaned_chromium_for_profile(&path);
-        // No lock file at all: left by a build predating the lock; also abandoned.
+        // Reap any Chromium still using this abandoned profile before rmdir. Without a lock
+        // file (a build predating it) nothing proves that the owner is gone.
+        if lock_path.exists() {
+            kill_orphaned_chromium_for_profile(&path);
+        }
         let _ = fs::remove_dir_all(&path);
     }
 }
 
-/// Best-effort kill of Chromium children left after a SIGKILL'd MCP host.
+/// Best-effort kill of the Chromium processes a SIGKILLed MCP host left behind.
 ///
-/// Matches processes whose argv contains this profile's `--user-data-dir=...`.
-/// Safe for abandoned profiles only (caller already verified the owner lock is
-/// free). Never touches attached user browsers with custom profile paths.
+/// Matches this profile's whole `--user-data-dir=...` argument. The caller must have
+/// verified that the profile is a scratch one of ours and that its owner lock is free.
 fn kill_orphaned_chromium_for_profile(dir: &Path) {
     #[cfg(unix)]
     {
-        let needle = format!("--user-data-dir={}", dir.display());
-        let Ok(output) = std::process::Command::new("pgrep")
-            .args(["-f", &needle])
-            .output()
-        else {
-            return;
+        let mut pattern = String::from("--user-data-dir=");
+        for ch in dir.display().to_string().chars() {
+            if r"\.[]()*+?{}|^$".contains(ch) {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push_str("( |$)");
+        // `--`, or pkill reads the pattern as an option of its own.
+        let signal = |signal: &str| {
+            std::process::Command::new("pkill")
+                .args([signal, "-f", "--", &pattern])
+                .output()
+                .is_ok_and(|output| output.status.success())
         };
-        if !output.status.success() && output.stdout.is_empty() {
-            return;
-        }
-        for pid_str in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-            let Ok(pid) = pid_str.parse::<i32>() else {
-                continue;
-            };
-            // Don't kill ourselves if a host wrapped the MCP in a shell whose
-            // argv happened to include the path (defensive).
-            if pid == std::process::id() as i32 {
-                continue;
-            }
-            // SIGTERM first so Chromium can flush; SIGKILL if it ignores us.
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-        }
-        // Brief grace for clean exit before the profile directory is removed.
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        for pid_str in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-            let Ok(pid) = pid_str.parse::<i32>() else {
-                continue;
-            };
-            if pid == std::process::id() as i32 {
-                continue;
-            }
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .status();
+        // SIGTERM first so Chromium can flush; SIGKILL if it ignores us.
+        if signal("-TERM") {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            signal("-KILL");
         }
     }
     #[cfg(not(unix))]
@@ -295,6 +279,47 @@ mod tests {
             }
             assert_eq!(actual, expected, "BROWSER_USE_HEADLESS={value:?}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sweep_ends_the_processes_of_abandoned_profiles_only() {
+        use std::process::{Command, Stdio};
+
+        let root = env::temp_dir().join(format!("bu-sweep+{}", std::process::id()));
+        let profile = |name: &str| {
+            let dir = root.join(format!("{SCRATCH_PREFIX}{name}"));
+            fs::create_dir_all(&dir).expect("create profile");
+            dir
+        };
+        let (dead, live, unknown) = (profile("1-2"), profile("1-23"), profile("9-9"));
+        File::create(dead.join(LOCK_FILE)).expect("create lock");
+        let held = File::create(live.join(LOCK_FILE)).expect("create lock");
+        held.try_lock().expect("lock");
+        // Stands in for Chromium: waits on its stdin.
+        let mut browsers = [&dead, &live, &unknown].map(|dir| {
+            Command::new("sh")
+                .args(["-c", "read line", "sh"])
+                .arg(format!("--user-data-dir={}", dir.display()))
+                .arg("--headless")
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("start sh")
+        });
+
+        sweep_abandoned_user_data_dirs(&root);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let ended = browsers
+            .each_mut()
+            .map(|child| child.try_wait().expect("wait").is_some());
+        for child in &mut browsers {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let left = [&dead, &live].map(|dir| dir.exists());
+        fs::remove_dir_all(&root).expect("clean up");
+        assert_eq!(ended, [true, false, false]);
+        assert_eq!(left, [false, true]);
     }
 
     #[test]

@@ -620,10 +620,13 @@ def _set_files(session, node, path, through_page=False):
             'Runtime.callFunctionOn', session, objectId=node, functionDeclaration=function,
             arguments=[{'value': a} for a in args], returnByValue=True,
         )  # fmt: skip
-        if r.get('exceptionDetails'):
-            raise RuntimeError(f'upload_file: {r["exceptionDetails"].get("text", "the page refused the files")}')
+        if details := r.get('exceptionDetails'):
+            why = details.get('exception', {}).get('description') or details.get('text', 'the page refused the files')
+            raise RuntimeError(f'upload_file: {why.splitlines()[0]}')
         return r.get('result', {}).get('value')
 
+    if call('function () { return this.type }') != 'file':
+        raise RuntimeError('upload_file: this element is not a file input')
     if not through_page:
         with contextlib.suppress(RuntimeError):
             _cdp('DOM.setFileInputFiles', session, objectId=node, files=paths)

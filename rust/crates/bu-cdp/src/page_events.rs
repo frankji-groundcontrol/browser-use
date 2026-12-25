@@ -4,7 +4,7 @@
 //! CDP call on them, so a background task answers it as soon as it opens.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
@@ -22,6 +22,8 @@ use tokio::sync::watch;
 
 /// Longest dialog message reported, in characters.
 const MAX_DIALOG_CHARS: usize = 300;
+/// A page can raise dialogs on a timer for hours before anyone reads about them.
+const MAX_NOTICES: usize = 20;
 
 type SharedBrowser = tokio::sync::Mutex<Browser>;
 
@@ -31,23 +33,36 @@ pub(crate) struct PageEvents(Arc<Shared>);
 
 #[derive(Debug)]
 struct Shared {
-    /// Lines for the next tool result, oldest first.
-    notices: Mutex<Vec<String>>,
+    notices: Mutex<Notices>,
     /// Network error of each page's last failed document load, by target id.
     load_errors: Mutex<HashMap<String, String>>,
-    /// Target ids whose dialogs are ours to answer; `None` means every page.
+    /// Target ids whose dialogs are always ours to answer; `None` means every page.
     ours: Option<Mutex<HashSet<String>>>,
+    /// The tab a command of ours acts on now: the dialogs it raises are ours as well.
+    driven: Mutex<Option<String>>,
+    /// Open dialogs that are not ours, by target id.
+    theirs: Mutex<HashMap<String, String>>,
     accept_dialogs: watch::Sender<bool>,
 }
 
+/// Lines for the next tool result, oldest first, each with how often it came in a row.
+#[derive(Debug, Default)]
+struct Notices {
+    lines: VecDeque<(String, usize)>,
+    dropped: usize,
+}
+
 impl PageEvents {
-    /// `all_pages` is for a browser nobody else uses. Otherwise only the pages named
-    /// with [`Self::add_page`], and popups they open, have their dialogs answered.
+    /// `all_pages` is for a browser nobody else uses. Otherwise only the pages named with
+    /// [`Self::add_page`], the one in [`Self::drive`], and popups they open have their
+    /// dialogs answered.
     pub(crate) fn new(all_pages: bool) -> Self {
         Self(Arc::new(Shared {
             notices: Mutex::default(),
             load_errors: Mutex::default(),
             ours: (!all_pages).then(Mutex::default),
+            driven: Mutex::default(),
+            theirs: Mutex::default(),
             accept_dialogs: watch::Sender::new(true),
         }))
     }
@@ -60,17 +75,54 @@ impl PageEvents {
 
     fn is_ours(&self, target_id: &str) -> bool {
         match &self.0.ours {
-            Some(ours) => lock(ours).contains(target_id),
+            Some(ours) => {
+                lock(ours).contains(target_id) || lock(&self.0.driven).as_deref() == Some(target_id)
+            }
             None => true,
         }
     }
 
+    /// Names the tab a command of ours acts on, until it ends (`None`).
+    pub(crate) fn drive(&self, target_id: Option<String>) {
+        *lock(&self.0.driven) = target_id;
+    }
+
+    /// The dialog that holds this page and is not ours to answer.
+    pub(crate) fn their_dialog(&self, target_id: &str) -> Option<String> {
+        lock(&self.0.theirs).get(target_id).cloned()
+    }
+
     pub(crate) fn note(&self, line: String) {
-        lock(&self.0.notices).push(line);
+        let mut notices = lock(&self.0.notices);
+        match notices.lines.back_mut() {
+            Some((last, times)) if *last == line => *times += 1,
+            _ => notices.lines.push_back((line, 1)),
+        }
+        if notices.lines.len() > MAX_NOTICES {
+            let (_, times) = notices.lines.pop_front().unwrap_or_default();
+            notices.dropped += times;
+        }
+    }
+
+    /// Takes back one [`Self::note`].
+    fn unnote(&self, line: &str) {
+        let lines = &mut lock(&self.0.notices).lines;
+        if let Some(at) = lines.iter().rposition(|(noted, _)| noted == line) {
+            lines[at].1 -= 1;
+            if lines[at].1 == 0 {
+                lines.remove(at);
+            }
+        }
     }
 
     pub(crate) fn take_notices(&self) -> Vec<String> {
-        std::mem::take(&mut *lock(&self.0.notices))
+        let Notices { lines, dropped } = std::mem::take(&mut *lock(&self.0.notices));
+        let dropped = (dropped > 0).then(|| format!("({dropped} earlier notices dropped)"));
+        let lines = lines.into_iter().map(|(line, times)| match times {
+            1 => line,
+            _ => format!("{line} (x {times})"),
+        });
+        dropped.into_iter().chain(lines).collect()
     }
 
     /// Off leaves dialogs open for someone else to answer. Turning it back on
@@ -130,7 +182,7 @@ impl PageEvents {
                     tokio::spawn(async move {
                         if !accept(browser, session_id, &dialog).await {
                             // Someone else answered it first.
-                            lock(&events.0.notices).retain(|note| *note != line);
+                            events.unnote(&line);
                         }
                     });
                 }
@@ -150,8 +202,13 @@ impl PageEvents {
             Some("Page.javascriptDialogOpening") if self.is_ours(&target_id) => {
                 open.insert(event.session_id.clone(), params);
             }
+            Some("Page.javascriptDialogOpening") => {
+                let (kind, text) = dialog_text(&params);
+                lock(&self.0.theirs).insert(target_id, format!("{kind} is open: {text}"));
+            }
             Some("Page.javascriptDialogClosed") => {
                 open.remove(&event.session_id);
+                lock(&self.0.theirs).remove(&target_id);
             }
             Some("Network.loadingFailed")
                 if params["type"] == "Document" && params["canceled"] != true =>
@@ -187,14 +244,20 @@ async fn accept(browser: Weak<SharedBrowser>, session_id: SessionId, dialog: &Va
     )
 }
 
-fn dialog_line(dialog: &Value) -> String {
+/// Its type, and its message quoted and clipped.
+fn dialog_text(dialog: &Value) -> (&str, Value) {
     let kind = dialog["type"].as_str().unwrap_or("dialog");
     let message = dialog["message"].as_str().unwrap_or_default();
     let mut shown: String = message.chars().take(MAX_DIALOG_CHARS).collect();
     if message.chars().nth(MAX_DIALOG_CHARS).is_some() {
         shown.push('…');
     }
-    format!("[dialog {kind}] {} (accepted)", Value::from(shown))
+    (kind, shown.into())
+}
+
+fn dialog_line(dialog: &Value) -> String {
+    let (kind, text) = dialog_text(dialog);
+    format!("[dialog {kind}] {text} (accepted)")
 }
 
 /// Whether a session answers JavaScript dialogs itself. Usable while its page is frozen.
@@ -205,6 +268,11 @@ impl DialogSwitch {
     /// Off leaves dialogs open for someone else to answer; on accepts one still open.
     pub fn accept(&self, on: bool) {
         self.0.accept_dialogs(on);
+    }
+
+    /// Counts a tab that another client of ours opened as ours.
+    pub fn add_tab(&self, target_id: &str) {
+        self.0.add_page(target_id);
     }
 }
 
@@ -233,6 +301,30 @@ mod tests {
         let events = PageEvents::new(false);
         events.add_page("ours");
         assert!(events.is_ours("ours") && !events.is_ours("theirs"));
+        events.drive(Some("theirs".into()));
+        assert!(events.is_ours("ours") && events.is_ours("theirs"));
+        events.drive(None);
+        assert!(!events.is_ours("theirs"));
         assert!(PageEvents::new(true).is_ours("any"));
+    }
+
+    #[test]
+    fn a_page_that_raises_dialogs_all_day_does_not_fill_the_next_result() {
+        let events = PageEvents::new(true);
+        for _ in 0..28_800 {
+            events.note("expired".into());
+        }
+        events.unnote("expired");
+        assert_eq!(events.take_notices(), ["expired (x 28799)"]);
+
+        for n in 0..50 {
+            events.note(format!("alert {n}"));
+        }
+        events.unnote("alert 49");
+        let notices = events.take_notices();
+        assert_eq!(notices.len(), MAX_NOTICES);
+        assert_eq!(notices[0], "(30 earlier notices dropped)");
+        assert_eq!(notices.last().unwrap(), "alert 48");
+        assert_eq!(events.take_notices(), Vec::<String>::new());
     }
 }
