@@ -249,12 +249,13 @@ impl Host {
             }
             "Target.createTarget" => {
                 let url = params["url"].as_str().unwrap_or_default();
-                // In somebody else's browser a tab is guarded only once it is there, so its page
-                // comes after that: it can redirect.
-                let guard_first =
-                    !self.own() && !is_blank(url) && !self.actor.policy().is_unrestricted();
+                // Chrome does not hold the page of such a tab until it has our listener for links to
+                // other apps. In somebody else's browser the tab is guarded only once it is there,
+                // and its page can redirect.
+                let blank_first =
+                    !is_blank(url) && (self.own() || !self.actor.policy().is_unrestricted());
                 let mut create = params.clone();
-                if guard_first {
+                if blank_first {
                     create["url"] = "about:blank".into();
                 }
                 let result = cdp.call(None, method, create, timeout).await?;
@@ -268,7 +269,7 @@ impl Host {
                     tab.ours = true;
                     tab.navigated = !is_blank(url);
                 }
-                if guard_first {
+                if blank_first {
                     let session = self.session(cdp, tab).await?;
                     let to = json!({ "url": url });
                     let opened = self.on_tab(cdp, tab, &session, "Page.navigate", &to, timeout);

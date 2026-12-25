@@ -14,7 +14,7 @@
 #    command waiting for 30 s, and Chrome 158 changed three events. read() in src/conn.rs fails the
 #    command at once and skips such an event with a debug line.
 # 6. Commands that a page has to get before its own scripts run. Handler::hold_new_pages lets Chrome
-#    hold each new page until it has those of Handler::before_scripts. Frames from another site,
+#    hold each popup until it has those of Handler::before_scripts. Frames from another site,
 #    also inside one another, get them on their own sessions, whose events count as their page's.
 # 7. Service workers of a page. It attached to each, let it run and detached before Chrome had done so,
 #    so none ever ran. Target::attach_to_parts leaves them out.

@@ -26,9 +26,9 @@ marked "vendored change":
    answer that does not parse left its command waiting for 30 s; it now fails the
    command at once.
 6. Nothing could reach a page before its own scripts ran, and frames from another site not
-   at all. Chrome now holds each new page of a browser launched here until it has the
-   listener for [links to other apps](2026-12-25-app-links-swallow-clicks.md). Frames get it
-   on their own sessions.
+   at all. In a browser launched here Chrome now holds each page that another one opens until
+   it has the listener for [links to other apps](2026-12-25-app-links-swallow-clicks.md).
+   Frames get it on their own sessions.
 7. No service worker ever ran, so a page that waits for `navigator.serviceWorker.ready` hung.
    Chrome holds whatever a page starts until the client lets it run. The crate did so for a
    service worker but detached from it in the same breath, before Chrome had carried it out.

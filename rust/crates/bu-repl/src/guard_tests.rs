@@ -147,26 +147,21 @@ async fn a_navigation_of_ours_that_ends_on_a_forbidden_site_says_so_itself() -> 
         format!("goto_url({hop:?})"),
         format!("goto_url({start:?}); wait_for_load(); goto_url({hop:?})"),
         format!("new_tab({hop:?})"),
+        format!("cdp('Target.createTarget', url={hop:?})"),
     ] {
         let output = cell(&repl, &code).await;
         let error = format!("PermissionError: {refusal}");
         assert!(output.trim_end().ends_with(&error), "{code}: {output}");
         assert_eq!(output.matches("did not load").count(), 1, "{output}");
     }
-    // Nobody waits for these, so the reply says it, before anything the cell printed.
-    let (link, blank) = (sites.secret.url("/js"), format!("[{refusal}]\nTrue\n"));
+    // Nobody waits for this one, so the reply says it, before anything the cell printed.
+    let link = sites.secret.url("/js");
     let output = cell(
         &repl,
         &format!("goto_url({start:?}); wait_for_load(); js(\"location.href = '{link}'\"); wait(0.5); page_info()['title']"),
     )
     .await;
     assert_eq!(output, format!("[{}]\nstart\n", sites.refusal("/js")));
-    let output = cell(
-        &repl,
-        &format!("tab = cdp('Target.createTarget', url={hop:?})['targetId']; wait(0.5); switch_tab(tab); js('document.title') == ''"),
-    )
-    .await;
-    assert_eq!(output, blank);
     assert_eq!(actor.take_notices().await?, Vec::<String>::new());
     assert_eq!(sites.leaked(), Vec::<String>::new());
     actor.shutdown().await?;

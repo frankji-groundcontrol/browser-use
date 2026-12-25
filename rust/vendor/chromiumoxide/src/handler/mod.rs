@@ -142,8 +142,9 @@ impl Handler {
         self.setup.push((command.identifier(), params));
     }
 
-    /// vendored change: Chrome holds each new page until it has the commands of
-    /// [`Self::before_scripts`] as well. To be called before the handler is polled.
+    /// vendored change: Chrome holds each page that another one opens until it has the commands of
+    /// [`Self::before_scripts`] as well. It does not hold one that `Target.createTarget` opens: that
+    /// has to be blank first. To be called before the handler is polled.
     pub fn hold_new_pages(&mut self) {
         self.holds_pages = true;
         let pages = FilterEntry::builder().r#type("page").build();
