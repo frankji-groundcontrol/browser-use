@@ -216,10 +216,15 @@ impl Repl {
         worker.is_some_and(|worker| !worker.is_idle())
     }
 
-    /// The value last saved with `checkpoint(..., partial=True)`: `{"file", "value"}`.
+    /// The value last saved with `checkpoint(..., partial=True)`: `{"file", "value"}`. A value that
+    /// cannot be read is its JSON text.
     pub fn partial(&self) -> Option<Value> {
         let path = self.session().as_ref()?.state.path().join("partial.json");
-        json::parse(&std::fs::read_to_string(path).ok()?)
+        let mut saved = json::value(&std::fs::read_to_string(path).ok()?).ok()?;
+        if let Ok(value) = json::value(saved["value"].as_str()?) {
+            saved["value"] = value;
+        }
+        Some(saved)
     }
 
     /// The directory [`Mode::Agent`] cells run in, made now if need be. `downloads/` in it shows the
@@ -339,7 +344,13 @@ impl Repl {
                                 .flatten()
                                 .filter_map(|image| BASE64.decode(image.as_str()?).ok())
                                 .collect();
-                            value = cell["value"].clone();
+                            match json::value(cell["value"].as_str().unwrap_or("null")) {
+                                Ok(read) => value = read,
+                                Err(error) => {
+                                    outcome.failed = true;
+                                    outcome.output = format!("this value cannot be delivered as it is: {error}. Deliver json.dumps(...) of it, or a flatter value.");
+                                }
+                            }
                         } else {
                             outcome.failed |= n.is_none() && failed;
                             outcome.earlier.push(EarlierCell {

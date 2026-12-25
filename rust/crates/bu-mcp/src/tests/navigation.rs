@@ -150,3 +150,126 @@ print(bool(iframe_target('/2')))"
     assert!(text_content(&output).starts_with("True /1"), "{output:?}");
     Ok(())
 }
+
+/// A server with `/first`, whose entry in the history leads to `path` once the tab has moved on, to
+/// `/2` in the same tab.
+async fn moved_on_from(path: &str) -> anyhow::Result<(String, BrowserUseMcpServer)> {
+    let base = serve(&[
+        ("/first", "", "200 OK", "<title>first</title>"),
+        ("/2", "", "200 OK", "<title>2</title>"),
+        ("/other", "", "200 OK", "<title>other</title>"),
+        ("/empty", "", "204 No Content", ""),
+        (
+            "/file",
+            "Content-Disposition: attachment\r\n",
+            "200 OK",
+            "x",
+        ),
+        ("/dead", "", "500 Internal Server Error", ""),
+        ("/silent", "", "", ""),
+        (
+            "/loading",
+            "",
+            "200 OK",
+            "<title>loading</title><img src=/silent>",
+        ),
+    ])
+    .await?;
+    let server = BrowserUseMcpServer::new();
+    let first = format!("{base}/first");
+    at_once(&server, "browser_navigate", json!({ "url": first })).await?;
+    // A page with a popup is not kept in the back/forward cache.
+    let script = format!("window.open(); history.replaceState(0, '', '{path}'); true");
+    server.actor().evaluate(&script).await?;
+    let second = format!("{base}/2");
+    at_once(&server, "browser_navigate", json!({ "url": second })).await?;
+    Ok((base, server))
+}
+
+#[tokio::test]
+async fn a_back_that_opens_no_page_is_an_error_at_once() -> anyhow::Result<()> {
+    for (path, why) in [
+        ("/empty", "/empty opened no page (net::ERR_ABORTED: "),
+        ("/file", "/file opened no page (net::ERR_ABORTED: "),
+        ("/dead", "/dead: net::ERR_HTTP_RESPONSE_CODE_FAILURE"),
+    ] {
+        let (_, server) = moved_on_from(path).await?;
+        let back = at_once(&server, "browser_go_back", json!({})).await?;
+        assert_eq!(back.is_error, Some(true), "{path}: {back:?}");
+        assert!(text_content(&back).contains(why), "{path}: {back:?}");
+        // Chrome puts a page of its own in the place of a dead one.
+        let kept = title(&server).await? == "2";
+        assert_eq!(kept, path != "/dead", "{path}");
+    }
+
+    // Nor is there one before the first page of a tab.
+    let server = BrowserUseMcpServer::new();
+    let back = at_once(&server, "browser_go_back", json!({})).await?;
+    assert_eq!(back.is_error, Some(true), "{back:?}");
+    assert!(text_content(&back).contains("no earlier page"), "{back:?}");
+    Ok(())
+}
+
+/// These took 5 s, and the first left a page that no tool could read for 30 s.
+#[tokio::test]
+async fn a_back_to_a_slow_server_has_the_budgets_of_a_navigation() -> anyhow::Result<()> {
+    let silent = async {
+        let (_, server) = moved_on_from("/silent").await?;
+        let back = server
+            .call_browser_tool(call("browser_go_back", json!({})))
+            .await?;
+        assert_eq!(back.is_error, Some(true), "{back:?}");
+        let why = "/silent sent no page within 20s; the tab still shows the one it had";
+        assert!(text_content(&back).contains(why), "{back:?}");
+        assert_eq!(title(&server).await?, "2");
+        anyhow::Ok(())
+    };
+    let loading = async {
+        let (_, server) = moved_on_from("/loading").await?;
+        let back = server
+            .call_browser_tool(call("browser_go_back", json!({})))
+            .await?;
+        assert_ne!(back.is_error, Some(true), "{back:?}");
+        let note = "Navigated back (note: page did not finish loading within 8s; ";
+        assert!(text_content(&back).starts_with(note), "{back:?}");
+        assert_eq!(title(&server).await?, "loading");
+        anyhow::Ok(())
+    };
+    tokio::try_join!(silent, loading)?;
+    Ok(())
+}
+
+/// The page is gone before it can say that it went.
+#[tokio::test]
+async fn going_back_to_the_blank_start_of_a_new_tab_works() -> anyhow::Result<()> {
+    let (base, server) = two_pages().await?;
+    for _ in 0..5 {
+        let url = format!("{base}/2");
+        let new_tab = json!({"url": url, "new_tab": true});
+        at_once(&server, "browser_navigate", new_tab).await?;
+        let back = at_once(&server, "browser_go_back", json!({})).await?;
+        assert_eq!(text_content(&back), "Navigated back");
+        let state = at_once(&server, "browser_get_state", json!({})).await?;
+        let state = state.structured_content.expect("state");
+        assert_eq!(state["url"], "about:blank");
+    }
+    Ok(())
+}
+
+/// Only Chrome's history tells that a frame went back. Its entries have one URL, as these do.
+#[tokio::test]
+async fn a_back_between_two_documents_with_one_url_waits_for_the_page() -> anyhow::Result<()> {
+    for path in ["/other", "/empty"] {
+        let (_, server) = moved_on_from(path).await?;
+        let rename = format!("history.replaceState(0, '', '{path}'); true");
+        server.actor().evaluate(&rename).await?;
+        let back = at_once(&server, "browser_go_back", json!({})).await?;
+        let (said, shown) = match path {
+            "/other" => ("Navigated back", "other"),
+            _ => ("opened no page", "2"),
+        };
+        assert!(text_content(&back).contains(said), "{back:?}");
+        assert_eq!(title(&server).await?, shown);
+    }
+    Ok(())
+}

@@ -107,6 +107,12 @@ async fn another_tool_takes_over_the_dialogs_of_a_running_cell() -> anyhow::Resu
 
     // One that opened while only the cell was there.
     cell(&server, "js(\"setTimeout(() => { document.title = 'asked:' + confirm('There?') }, 100)\"); time.sleep(40)").await?;
+    let opened = async {
+        while server.actor().open_dialogs().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), opened).await?;
     let tabs = all_text(&quick(&server, "browser_list_tabs", json!({})).await?);
     assert!(
         tabs.contains("asked:true") || tabs.contains("There?"),

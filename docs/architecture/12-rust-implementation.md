@@ -17,9 +17,9 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | --- | --- | --- |
 | `bu-core` | The `browser-use-rs` binary (`--mcp` entry). | [07](07-mcp-integration.md) |
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
-| `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
+| `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout; `current.rs` (the current tab, also when it closes), `repl.rs` (what the REPL shares). | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`dialogs.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom_tree.rs` (the page's nodes as a list), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `aim.rs` (where to click an element), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `app_links.rs` (links to other apps), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom_tree.rs` (the page's nodes as a list), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `aim.rs` (where to click an element), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `closed_tab.rs` (what takes the place of a closed tab), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `app_links.rs` (links to other apps), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -70,7 +70,8 @@ worker leaves the browser alone, and variables survive a browser relaunch.
   This keeps secrets out of printed output; it is not a sandbox.
 - **Deeply nested JSON.** A command fails at once when its answer nests deeper than 128
   levels, such as `DOM.getDocument` with `depth=-1` on a page nested 60 elements deep, or
-  when its parameters do. The error names a way that works.
+  when its parameters do. So does a value for `finish_from_repl`. The error names a way that
+  works.
 - **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
   are checked first, and the [navigation guard](#security-url-access-policy) refuses
   what a page does by itself. Around every other command the tab's own frame tree is
@@ -108,9 +109,19 @@ Reports are capped: repeats in a row become one line with a count, and only the 
 `browser_navigate` waits up to 20 s for a page to arrive and then 8 s for it to load.
 Only the second wait may end in a success, with a note. A URL without a scheme, a
 download, an empty answer or a silent server is an error, and the tab keeps its page.
-`browser_go_back` waits up to 5 s for the tab's next document instead of a load event,
-which a page from the back/forward cache never fires. It is an error if the URL policy
-refused where it led.
+`browser_go_back` has the same two waits and the same errors. It watches for the tab's next
+document instead of a load event, which a page from the back/forward cache never fires, and
+follows the page's request to know when none will come. It is also an error if the tab has no
+earlier page, or if the URL policy refused where it led.
+
+## When the current tab closes
+
+A sign-in window closes itself, and in an attached browser its user can close any tab. The
+tab that opened it is the current one then, or else any other; in an attached browser a new
+blank one, because the others are the user's. The reply says so once, usually that of the
+command during which it happened (`bu-actor/current.rs`). A click, a key, text or
+`browser_go_back` that comes later was meant for the page that is gone: it fails once, and
+nothing is sent. A cell gets its own `tab-closed` error instead.
 
 ## Clicks by index
 
@@ -180,7 +191,7 @@ own settings and its downloads are not reported.
 ## Vendored `chromiumoxide`
 
 [`rust/vendor/chromiumoxide`](../../rust/vendor/chromiumoxide) is the published
-0.7.0 with seven changes inside the crate; its `Cargo.toml` explains them. See the
+0.7.0 with eight changes inside the crate; its `Cargo.toml` explains them. See the
 [follow-up](../issues/2026-12-25-vendored-chromiumoxide.md).
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))

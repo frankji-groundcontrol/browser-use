@@ -398,14 +398,38 @@ async fn eval_hands_over_a_value_as_json() {
     assert!(error.contains("not JSON compliant"), "{error}");
 }
 
+/// The host used to lose the whole message with the value, and every later output with it.
+#[tokio::test]
+async fn a_value_the_host_cannot_read_is_an_error_and_costs_nothing_else() {
+    let repl = repl(Mode::Agent);
+    run(&repl, "deep = []\nfor _ in range(200): deep = [deep]").await;
+    for (expression, why) in [
+        ("deep", "recursion limit exceeded"),
+        ("[10 ** 400]", "number out of range"),
+        ("{'id': 1, 'x': deep}", "recursion limit exceeded"),
+    ] {
+        let error = repl.eval(expression).await.unwrap_err().to_string();
+        let start = format!("this value cannot be delivered as it is: {why}");
+        assert!(error.starts_with(&start), "{expression}: {error}");
+        assert_eq!(run(&repl, "print('alive')").await.output, "alive\n");
+    }
+    let text = repl.eval("json.dumps(deep)").await.unwrap();
+    assert_eq!(text, json!("[".repeat(201) + &"]".repeat(201)));
+
+    // The run has ended when somebody reads this one.
+    run(&repl, "_ = checkpoint('deep.json', deep, partial=True)").await;
+    assert_eq!(repl.partial().unwrap()["value"], text);
+}
+
 #[tokio::test]
 async fn an_agent_cell_past_its_timeout_dies_with_its_children() {
     let repl = repl(Mode::Agent);
     let (path, code) = heartbeat("timeout");
     let saved = std::env::temp_dir().join(format!("bu-repl-saved-{}.json", std::process::id()));
+    // With what the next cell imports: its time is short, and a loaded machine is slow to read files.
     run(
         &repl,
-        &format!("checkpoint({saved:?}, {{'a': [1]}}, partial=True)"),
+        &format!("import subprocess, sys, time\ncheckpoint({saved:?}, {{'a': [1]}}, partial=True)"),
     )
     .await;
     let code = format!("print('partial', flush=True)\n{code}");

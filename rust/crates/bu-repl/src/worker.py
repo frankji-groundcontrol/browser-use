@@ -728,7 +728,7 @@ def checkpoint(filename, value, partial=False):
 
     write(Path(filename), value)
     if partial:
-        write(STATE / 'partial.json', {'file': str(filename), 'value': value})
+        write(STATE / 'partial.json', {'file': str(filename), 'value': json.dumps(value, default=_jsonable)})
     return str(filename)
 
 
@@ -849,7 +849,8 @@ def _run(cell, op, code):
     try:
         if op == 'eval':
             code = compile(code, '<finish>', 'eval', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True)
-            cell.value = json.loads(json.dumps(_evaluated(code), allow_nan=False, default=_jsonable))
+            # as text: the host cannot read every value, and must still be able to read the message
+            cell.value = json.dumps(_evaluated(code), allow_nan=False, default=_jsonable)
         elif AGENT:
             _evaluated(_compile(code, f'<cell {cell.n}>'))
         else:

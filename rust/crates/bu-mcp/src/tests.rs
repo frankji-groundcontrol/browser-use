@@ -29,6 +29,8 @@ mod cells;
 #[cfg(feature = "live-chrome")]
 mod clicks;
 #[cfg(feature = "live-chrome")]
+mod closed_tabs;
+#[cfg(feature = "live-chrome")]
 mod deep_pages;
 #[path = "extract_tests.rs"]
 mod extract_tests;

@@ -716,12 +716,12 @@ impl BrowserUseMcpServer {
     }
 
     async fn go_back(&self) -> Result<CallToolResult, ErrorData> {
-        if let Err(error) = self.actor.go_back().await {
-            return Ok(browser_tool_error("browser_go_back failed", error));
-        }
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            "Navigated back",
-        )]))
+        let message = match self.actor.go_back().await {
+            Ok(None) => "Navigated back".to_owned(),
+            Ok(Some(status)) => format!("Navigated back (note: {status})"),
+            Err(error) => return Ok(browser_tool_error("browser_go_back failed", error)),
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
     }
 
     async fn list_tabs(&self) -> Result<CallToolResult, ErrorData> {

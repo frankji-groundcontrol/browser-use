@@ -48,7 +48,9 @@ list, unless it says otherwise.
 Stricter in Rust:
 
 - A path ends at a `/`: `example.com/docs` does not allow `/docs-old`.
-- A query has to match as a whole: `example.com/find?q=` does not allow `/find?q=abc`.
+- A query has to match as a whole, and a `*` in it is no wildcard: neither
+  `example.com/find?q=` nor `example.com/find?q=*` allows `/find?q=abc`. Leave the query
+  out: `example.com/find` allows every one.
 
 Wider in Rust:
 
@@ -61,6 +63,10 @@ Wider in Rust:
   one blocks it in Rust only.
 - A `#fragment`: `example.com/a#b` allows `/a#b`, and a prohibited one blocks `/a`.
   Upstream never matches such a pattern.
+- A query also counts for the paths below: `example.com/docs?a=1` allows `/docs/x?a=1`.
+- Odd spellings: a `?` in a port (`example.com:8?80`) stands for one digit,
+  `example.com/docs/../x` allows `/x`, `example.com//` allows every page of the host, and
+  `example.com.` also allows `www.example.com`.
 
 Not supported in Rust: character classes such as `[a-z]` beside a `*`. An allowed or
 prohibited pattern with one matches nothing.

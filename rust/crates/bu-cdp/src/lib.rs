@@ -41,6 +41,7 @@ mod aim;
 mod app_links;
 mod ax_tree;
 mod capture;
+mod closed_tab;
 mod discovery;
 mod dom;
 mod dom_tree;
@@ -1378,8 +1379,8 @@ impl BrowserPage {
         self.require_input().await?;
         self.dispatch_mouse_event(DispatchMouseEventType::MousePressed, x, y)
             .await?;
-        self.dispatch_mouse_event(DispatchMouseEventType::MouseReleased, x, y)
-            .await?;
+        let released = self.dispatch_mouse_event(DispatchMouseEventType::MouseReleased, x, y);
+        closed_tab::unless_closed(released.await)?;
         tokio::time::sleep(POST_CLICK_SETTLE_DELAY).await;
         Ok(())
     }
@@ -1495,7 +1496,11 @@ impl BrowserPage {
         let events = plan_key_press(key)?;
         self.require_input().await?;
         for (phase, event) in events {
-            self.dispatch_key_event(phase, &event).await?;
+            let sent = self.dispatch_key_event(phase, &event).await;
+            match phase {
+                KeyPhase::Down => sent?,
+                KeyPhase::Up => closed_tab::unless_closed(sent)?,
+            }
         }
         Ok(())
     }

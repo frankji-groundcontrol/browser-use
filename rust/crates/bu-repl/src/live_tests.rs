@@ -574,7 +574,7 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     assert!(blocked.requests().is_empty());
 
     // The browser asks nobody for a page from its back/forward cache: refused to later commands,
-    // then reset.
+    // then reset. The cell waits until it is there.
     let start = open.other_site("/");
     actor.set_policy(BrowserUrlPolicy::default()).await?;
     let visit = format!("goto_url(bad); wait_for_load(); goto_url({start:?}); wait_for_load()");
@@ -582,7 +582,7 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     actor.set_policy(allow("localhost")).await?;
     let swept = run(
         &repl,
-        "js('setTimeout(() => history.back(), 300)'); wait(1)",
+        "drain_events(); js('setTimeout(() => history.back(), 300)')\nwhile not any(e['method'] == 'Page.frameNavigated' for e in drain_events()): wait(0.1)",
     )
     .await;
     assert!(
@@ -619,6 +619,25 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     actor.set_policy(BrowserUrlPolicy::default()).await?;
     ok(&repl, "goto_url(bad); wait_for_load()").await;
     assert_eq!(actor.page_state().await?.title, "secret");
+    actor.shutdown().await?;
+    Ok(())
+}
+
+/// The actor used to judge the tab by the page it had just left.
+#[tokio::test]
+async fn a_tab_reset_after_a_cell_is_open_to_the_next_tool() -> Result<()> {
+    let blocked = Server::start(|_| Some(html("<title>secret</title>"))).await;
+    let actor = ActorHandle::spawn();
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let visit = format!("goto_url({:?}); wait_for_load()", blocked.url("/"));
+    ok(&repl, &visit).await;
+    actor.set_policy(allow("localhost")).await?;
+    let swept = run(&repl, "_ = list_tabs()").await;
+    assert!(
+        swept.notices[0].ends_with("navigated that tab to about:blank]"),
+        "{swept:?}"
+    );
+    assert_eq!(actor.page_state().await?.url, "about:blank");
     actor.shutdown().await?;
     Ok(())
 }

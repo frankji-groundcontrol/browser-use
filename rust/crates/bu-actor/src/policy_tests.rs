@@ -142,14 +142,16 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
     .await??;
     assert!(actor.click(1, false).await.is_err());
     assert_eq!(page.state().await?.url, "about:blank");
-    // A detached target cannot be verified: policy must propagate the error.
+    // A tab that has closed shows nothing any more: a blank one takes its place.
     actor
         .session
         .as_ref()
         .unwrap()
         .close_tab(&page.target_id())
         .await?;
-    assert!(actor.get_html(None).await.is_err());
+    let html = actor.get_html(None).await?;
+    assert!(!html.contains("secret"), "{html}");
+    assert_ne!(actor.page.as_ref().unwrap().target_id(), page.target_id());
     actor.close_all().await?;
     server.abort();
     Ok(())
@@ -350,5 +352,38 @@ async fn a_tab_its_user_opened_is_never_reset() -> Result<()> {
     owner.close().await?;
     server.abort();
     assert_eq!(draft, serde_json::json!([forbidden, "unsent"]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn in_somebody_elses_browser_a_new_tab_takes_the_place_of_ours() -> Result<()> {
+    let (base, server) = serve().await?;
+    let owner = BrowserSession::launch_headless().await?;
+    let theirs = owner.primary_page().await?;
+    theirs.navigate(&format!("{base}/theirs")).await?;
+
+    let mut actor = BrowserActor::new(None);
+    actor.session = Some(BrowserSession::attach(&owner.websocket_url().await).await?);
+    actor.navigate(&format!("{base}/ours"), true).await?;
+    let ours = actor.page.clone().expect("active page").target_id();
+    owner.close_tab(&ours).await?;
+
+    let clicked = actor.click(0, false).await.unwrap_err().to_string();
+    let current = actor.page.clone().expect("active page").target_id();
+    actor.navigate(&format!("{base}/next"), false).await?;
+    let notices = actor.take_notices();
+    actor.close_all().await?;
+    let kept = theirs.state().await?.title;
+    owner.close().await?;
+    server.abort();
+    let id = |target: &str| target[target.len() - 4..].to_owned();
+    let line = format!(
+        "nothing was sent: tab {}, which was the current one, has closed; tab {} is the current one now",
+        id(&ours),
+        id(&current)
+    );
+    assert!(clicked.starts_with(&line), "{clicked}");
+    assert_eq!(notices, Vec::<String>::new());
+    assert_eq!(kept, "/theirs");
     Ok(())
 }
