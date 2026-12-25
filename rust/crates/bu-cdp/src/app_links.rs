@@ -7,8 +7,8 @@
 //! In a browser launched here a listener in each page stops a link, a script or a form, and the page
 //! stays as it is. A frame's first page and a redirect never ask a listener. A block list in the
 //! profile stops those, on an error page. It is not written into a profile of the user, nor is
-//! anything stopped in an attached browser. There the tab is remembered, and input to it is first
-//! tried out.
+//! anything stopped in an attached browser. There the tab is remembered, and before input goes to it
+//! a mouse move is tried out.
 
 use std::{
     collections::HashMap,
@@ -51,19 +51,27 @@ const MAX_LINK_CHARS: usize = 300;
 /// How long Chrome may take to put up its prompt. Input that arrives earlier proves nothing.
 const PROMPT_DELAY: Duration = Duration::from_secs(3);
 
-/// Resolves once an element of ours, 3 pixels wide, lies over everything at the top left corner:
-/// over a frame from another site the page itself would never hear of the mouse. `arrived` then
-/// tells whether it did, and the element is gone.
-const LISTEN_FOR_MOUSE: &str = r#"(() => {
+/// Resolves once an element of ours, 3 pixels wide, lies in the top left corner over all else there,
+/// because the page never hears of a mouse over a frame of another site. `lost` tells whether the
+/// mouse sent there did not arrive for certain: the page lets us hear of it, and nothing covers the
+/// element.
+const PLACE_SPOT: &str = r#"(() => {
     const spot = document.createElement('div');
     spot.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:3px;height:3px;background:#000;opacity:.01;z-index:2147483647';
     spot.popover = 'manual';
-    document.documentElement.append(spot);
+    (document.querySelector(':modal') ?? document.documentElement).append(spot);
     spot.showPopover?.();
-    globalThis.arrived = new Promise(done => {
-        addEventListener('mousemove', () => done(true), { capture: true, once: true });
-        setTimeout(() => done(false), 1000);
-    }).finally(() => spot.remove());
+    let heard = false;
+    const hear = () => heard = true;
+    addEventListener('mousemove', hear, true);
+    spot.dispatchEvent(new MouseEvent('mousemove'));
+    const audible = heard;
+    heard = false;
+    globalThis.lost = () => audible && !heard && document.elementFromPoint(1, 1) === spot;
+    globalThis.clear = () => {
+        spot.remove();
+        removeEventListener('mousemove', hear, true);
+    };
     return new Promise(painted => {
         requestAnimationFrame(() => requestAnimationFrame(painted));
         setTimeout(painted, 200);
@@ -83,14 +91,22 @@ pub(crate) fn block_in(profile: &Path) -> Result<()> {
         .context("failed to write the preferences of the browser profile")
 }
 
+/// Nothing tells of a navigation in a document without an origin (a `data:` page, a sandboxed one), nor
+/// of one that a frame starts in the tab around it. The click on a link is heard there too.
 fn listener() -> String {
     format!(
-        "navigation.addEventListener('navigate', event => {{ \
-            const url = event.destination.url; \
-            if ({}.includes(url.split(':', 1)[0])) return; \
+        "{{ const stop = (event, url) => {{ \
+            const scheme = /^[a-z][a-z0-9+.-]*(?=:)/i.exec(url)?.[0].toLowerCase(); \
+            if (!scheme || {}.includes(scheme)) return; \
             event.preventDefault(); \
             {BINDING}(url); \
-        }}, {{ capture: true }})",
+        }}; \
+        navigation.addEventListener('navigate', event => stop(event, event.destination.url), {{ capture: true }}); \
+        addEventListener('click', event => {{ \
+            const link = event.composedPath().find(node => node.matches?.('a[href], area[href]')); \
+            if (link && !link.isContentEditable && !event.defaultPrevented) \
+                stop(event, link.href.baseVal ?? link.href); \
+        }}) }}",
         json!(BROWSER_SCHEMES)
     )
 }
@@ -117,11 +133,19 @@ pub(crate) fn set_up(handler: &mut Handler, attached: bool, block_list: bool) {
     handler.hold_new_pages();
 }
 
-/// The links pages wanted to open, by target id.
+/// The links pages wanted to open.
 #[derive(Debug, Default)]
 pub(crate) struct AppLinks {
     /// Those Chrome may be asking about now.
-    asked: Mutex<HashMap<String, Asked>>,
+    asked: Mutex<HashMap<Under, Asked>>,
+}
+
+/// The tab that a prompt is over.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Under {
+    Tab(String),
+    /// One that this tab opened. It asks before we are attached to it, and only its opener is known.
+    NewTabOf(String),
 }
 
 #[derive(Debug, Clone)]
@@ -132,14 +156,16 @@ struct Asked {
 }
 
 impl AppLinks {
-    fn asked(&self) -> MutexGuard<'_, HashMap<String, Asked>> {
+    fn asked(&self) -> MutexGuard<'_, HashMap<Under, Asked>> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The line about a tab that is not ours, once, for a client that drives it.
     pub(crate) fn untold(&self, target_id: &str) -> Option<String> {
-        let mut asked = self.asked();
-        let asked = asked.get_mut(target_id).filter(|asked| !asked.told)?;
+        let mut all = self.asked();
+        let of_tab = [Under::Tab, Under::NewTabOf].map(|under| under(target_id.to_owned()));
+        let mut of_tab = all.iter_mut().filter(|(under, _)| of_tab.contains(under));
+        let (_, asked) = of_tab.find(|(_, asked)| !asked.told)?;
         asked.told = true;
         Some(asked_line(&asked.link))
     }
@@ -162,12 +188,12 @@ pub(crate) async fn watch(events: PageEvents, browser: Weak<SharedBrowser>, atta
         let target_id = message["targetId"].as_str().unwrap_or_default();
         let link = match message["method"].as_str() {
             Some("Network.requestWillBeSent") => {
-                on_asked(&events, target_id, &params["request"]["url"]);
+                on_asked(&events, target_id, Under::Tab, &params["request"]["url"]);
                 continue;
             }
-            // The new tab asks before we are attached to it. A page of ours is held until we are.
+            // A page of ours is held until we are attached to it, and then tells of it itself.
             Some("Page.windowOpen") if attached => {
-                on_asked(&events, target_id, &params["url"]);
+                on_asked(&events, target_id, Under::NewTabOf, &params["url"]);
                 continue;
             }
             // Stopped by somebody else, if at all.
@@ -186,7 +212,7 @@ pub(crate) async fn watch(events: PageEvents, browser: Weak<SharedBrowser>, atta
 }
 
 /// Nothing stopped this one: Chrome may start the app, or ask in its prompt.
-fn on_asked(events: &PageEvents, target_id: &str, link: &Value) {
+fn on_asked(events: &PageEvents, target_id: &str, under: fn(String) -> Under, link: &Value) {
     let link = link.as_str().unwrap_or_default();
     if refuse_app_url(link).is_ok() {
         return;
@@ -201,7 +227,7 @@ fn on_asked(events: &PageEvents, target_id: &str, link: &Value) {
         told,
     };
     let mut all = events.app_links().asked();
-    all.insert(target_id.to_owned(), asked);
+    all.insert(under(target_id.to_owned()), asked);
 }
 
 fn stopped_line(link: &str) -> String {
@@ -244,16 +270,21 @@ impl BrowserPage {
         refuse_app_url(&link).is_err().then(|| leads_to_app(&link))
     }
 
-    /// Fails when Chrome's prompt keeps mouse and keys from the page. Costs nothing in a tab that
-    /// never asked for another app.
+    /// Fails when Chrome's prompt keeps mouse and keys from the page, for certain. Costs nothing in a
+    /// tab that never asked for another app.
     pub(crate) async fn require_input(&self) -> Result<()> {
-        let target_id = self.page.target_id().inner();
         let links = self.events.app_links();
-        let Some(asked) = links.asked().get(target_id).cloned() else {
+        let over = |under: Under| {
+            let asked = links.asked().get(&under).cloned()?;
+            Some((under, asked))
+        };
+        let opener = self.page.opener_id().as_ref();
+        let found = over(Under::Tab(self.target_id()))
+            .or_else(|| over(Under::NewTabOf(opener?.inner().clone())));
+        let Some((under, asked)) = found else {
             return Ok(());
         };
-        let received = self.receives_input().await;
-        if !received.context("failed to check that the page takes clicks and keys")? {
+        if self.loses_input().await.unwrap_or(false) {
             bail!(
                 "nothing was sent: Chrome shows a prompt for {}, which opens in another app, and until \
                  it is answered this tab takes no clicks and no keys. The user can answer it in the \
@@ -262,13 +293,13 @@ impl BrowserPage {
             );
         }
         if asked.at.elapsed() > PROMPT_DELAY {
-            links.asked().remove(target_id);
+            links.asked().remove(&under);
         }
         Ok(())
     }
 
-    /// Moves the mouse to the corner and asks the page whether it noticed.
-    async fn receives_input(&self) -> Result<bool> {
+    /// Moves the mouse to a spot of ours and asks the page whether it got there.
+    async fn loses_input(&self) -> Result<bool> {
         // A tab that Chrome does not paint hears of the mouse seconds later.
         if self.is_hidden().await {
             self.activate().await.context("failed to show the tab")?;
@@ -288,16 +319,24 @@ impl BrowserPage {
             script.return_by_value = Some(true);
             self.page.execute(script)
         };
-        eval(LISTEN_FOR_MOUSE).await?;
-        let moved = DispatchMouseEventParams::builder()
+        eval(PLACE_SPOT).await?;
+        let mouse = DispatchMouseEventParams::builder()
             .r#type(DispatchMouseEventType::MouseMoved)
             .x(1.0)
             .y(1.0)
             .build()
             .map_err(|error| anyhow!("failed to build mouse event: {error}"))?;
-        self.page.execute(moved).await?;
-        let arrived = eval("arrived").await?.result.result.value;
-        Ok(arrived == Some(Value::Bool(true)))
+        let mut lost = true;
+        for _ in 0..20 {
+            self.page.execute(mouse.clone()).await?;
+            lost = eval("lost()").await?.result.result.value == Some(Value::Bool(true));
+            if !lost {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eval("clear()").await?;
+        Ok(lost)
     }
 }
 

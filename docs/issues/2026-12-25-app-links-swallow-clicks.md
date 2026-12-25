@@ -1,6 +1,6 @@
 # After a link to another app, clicks on that site do nothing
 
-Status: resolved; the mail test on Linux has not run yet
+Status: resolved
 Found: 2026-12-25
 
 Click a link that belongs to another app (`facetime:`, `ftp:`; by the same mechanism
@@ -27,15 +27,23 @@ it works.
   forms are stopped and the page stays as it is. A frame or a redirect ends on an error
   page. The next reply names the link.
 - Where nothing may be stopped, a click or key that the prompt would swallow is an error
-  that says how to go on.
+  that says how to go on, also in the new tab of a link that opened one. When it is not
+  certain that Chrome drops the input, it is sent.
+- `a_mail_link_starts_no_mail_app` runs in CI on Linux only. Do not test with `mailto:` on a
+  machine in use.
 
 ## What is left
 
+- Chrome announces no navigation in a page without an origin (a `data:` page, one sent with
+  `Content-Security-Policy: sandbox`, a sandboxed frame), nor when a frame of another site
+  sets `top.location`. A clicked link is stopped there too, but a script or a form is not:
+  the tab, or the sandboxed frame, ends on an error page that says why, and what was typed
+  in it is gone.
 - With a profile of the user (`BROWSER_USE_USER_DATA_DIR`) there is no block list, because
-  it would have to be written into that profile. The first page of a frame or a new tab,
-  and a redirect, can still raise the prompt or start the mail app there. The reply says so
-  and lost clicks are errors.
-- In an attached browser, a link that opens in a new tab is reported, but the prompt over
-  that tab is not known: a click in the empty tab counts as a success.
-- `a_mail_link_starts_no_mail_app` is compiled for Linux only. Do not test with `mailto:`
-  on a machine in use.
+  it would have to be written into that profile. Those scripts and forms, the first page of
+  a frame, `window.open` and a redirect can still raise the prompt or start the mail app
+  there. The reply says so and lost clicks are errors.
+- A lost click still counts as a success on a page under the prompt where the check cannot
+  be certain: an SVG or XML file, a page that keeps mouse moves from every other script, or
+  one that removes elements it did not add. The same goes for the second of two new tabs
+  that one page opened for another app, if the first was used in between.

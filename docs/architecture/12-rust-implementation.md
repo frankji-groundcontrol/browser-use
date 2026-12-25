@@ -118,14 +118,19 @@ page gets no mouse and no keys. `bu-cdp/app_links.rs` keeps pages from getting t
   own schemes also makes the two guards below.
 - **A listener in every page of a browser launched here**, also in popups, tabs of a cell
   and frames, runs in a JavaScript world of its own. It cancels a link, a script or a form,
-  and the page stays as it is. Chrome holds each new page until it has the listener.
+  and the page stays as it is. Chrome holds each new page until it has the listener. It hears
+  of navigations and, on its own, of clicks on links: a page without an origin (`data:`, a
+  sandbox) and a frame that sends the tab around it elsewhere announce no navigation.
 - **A block list in the throwaway profile** stops what no listener hears of: the first page
-  of a frame or a tab, and a redirect. These end on an error page. A profile of the user
-  gets no block list, so there the next point applies to those.
+  of a frame or a tab, a redirect, and a script or form in the two cases above. These end on
+  an error page. A profile of the user gets no block list, so there the next point applies
+  to those.
 - **Where nothing is stopped**, in an attached browser or such a profile, the request marks
-  the tab. Before the next click or key there the mouse is moved over a spot of ours, on
-  top of the page. If the page does not notice, the command is an error that names the link.
-  Typing by index still works, because that text does not come through the keyboard.
+  the tab, or the new tab that the link opened. Before the next click or key there the mouse
+  is moved over a spot of ours, on top of the page. The command is an error that names the
+  link only if Chrome certainly dropped that move. When the page hides the mouse from us or
+  the spot does not show, as in an SVG file, the input is sent. Typing by index still works,
+  because that text does not come through the keyboard.
 
 What was stopped or asked for is a notice in the next reply, or in the cell's own.
 

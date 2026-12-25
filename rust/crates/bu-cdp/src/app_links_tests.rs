@@ -3,103 +3,116 @@
 
 use std::time::Duration;
 
-use chromiumoxide::browser::{Browser, BrowserConfig};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use anyhow::Context;
 
-use crate::{discovery, BrowserLaunchOptions, BrowserSession};
+use super::{on_asked, Under};
+use crate::{
+    test_help::{serve, told, Served, SomebodysChrome},
+    BrowserLaunchOptions, BrowserSession,
+};
 
-/// One page for every path; its frame of another site covers everything once it is told to.
-const PAGE: &str = "<title>-</title><body style='margin:0;font:20px/20px monospace'>\
-    <a href='ftp://nobody.invalid/' style='display:block'>Go</a>\
-    <a href='ftp://nobody.invalid/tab' target=_blank style='display:block'>Tab</a>\
-    <div onclick=\"document.title='hit'\">Check</div><input>\
-    <script>if (top !== window) onmousedown = () => top.postMessage('framed', '*');\
-    onmessage = event => document.title = event.data;\
-    function cover() {\
-        const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';\
-        document.body.insertAdjacentHTML('beforeend', `<iframe src='http://${other}:${location.port}/' \
-            style='position:fixed;left:0;top:0;width:100vw;height:100vh;border:0'></iframe>`);\
-        return new Promise(done => document.querySelector('iframe').onload = () => setTimeout(done, 300));\
-    }</script>";
+const TOLD: &str =
+    "[The page tried to open ftp://nobody.invalid/ in another app; browser-use stopped it]";
 
-async fn serve() -> anyhow::Result<u16> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let _ = stream.read(&mut [0; 4096]).await;
-                let head =
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all((head.to_owned() + PAGE).as_bytes()).await;
-            });
-        }
-    });
-    Ok(port)
-}
-
-/// What was said since the last time, once there is something.
-async fn told(session: &BrowserSession) -> String {
-    for _ in 0..50 {
-        let told = session.take_notices();
-        if !told.is_empty() {
-            return told.join("\n");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    String::new()
-}
-
-/// Chrome as a person starts it, with none of our own set-up.
-async fn somebodys_chrome() -> anyhow::Result<Browser> {
-    let chrome = discovery::chromium_path_from_env().or_else(discovery::find_playwright_chromium);
-    let profile = std::env::temp_dir().join(format!("bu-app-links-raw-{}", std::process::id()));
-    let config = BrowserConfig::builder().user_data_dir(profile);
-    let config = match chrome {
-        Some(chrome) => config.chrome_executable(chrome),
-        None => config,
+macro_rules! page {
+    ($path:literal, $head:literal, $rest:literal) => {
+        (
+            $path,
+            concat!("text/html", $head),
+            concat!(
+                "<title>-</title><body style='margin:0;font:20px/20px monospace'>\
+                 <a href='ftp://nobody.invalid/' style='display:block'>Go</a>\
+                 <div onclick=\"document.title='hit'\">Check</div>",
+                $rest
+            ),
+        )
     };
-    let (browser, mut handler) =
-        Browser::launch(config.build().map_err(anyhow::Error::msg)?).await?;
-    tokio::spawn(
-        async move { while futures_util::StreamExt::next(&mut handler).await.is_some() {} },
-    );
-    Ok(browser)
 }
+
+/// Their frames of another site cover them.
+const PAGES: &[Served] = &[
+    page!(
+        "/",
+        "",
+        "<a href='ftp://nobody.invalid/tab' target=_blank style='display:block'>Tab</a>\
+         <div onclick=\"window.open('ftp://nobody.invalid/open')\">Open</div>\
+         <script>function cover() {\
+             const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';\
+             (document.querySelector('dialog') ?? document.body).insertAdjacentHTML('beforeend',\
+                 `<iframe src='http://${other}:${location.port}/frame' \
+                 style='position:fixed;left:0;top:0;width:100vw;height:100vh;border:0'></iframe>`);\
+             return new Promise(done => document.querySelector('iframe').onload = () => setTimeout(done, 300));\
+         }\
+         onmessage = event => document.title = event.data;</script>"
+    ),
+    (
+        "/frame",
+        "text/html",
+        "<body style='margin:0;font:20px/20px monospace'>\
+         <a href='ftp://nobody.invalid/' target=_top style='display:block'>Go</a>\
+         <div onclick=\"top.postMessage('hit', '*')\">Check</div>",
+    ),
+    page!("/no-origin", "\r\nContent-Security-Policy: sandbox allow-scripts", ""),
+    (
+        "/svg",
+        "image/svg+xml",
+        "<svg xmlns='http://www.w3.org/2000/svg' onclick=\"document.title='hit'\"><title>-</title>\
+         <rect width='300' height='300'/></svg>",
+    ),
+    page!("/swallows", "", "<script>addEventListener('mousemove', event => event.stopImmediatePropagation(), true)</script>"),
+    page!(
+        "/removes",
+        "",
+        "<script>new MutationObserver(() => document.querySelectorAll('html > :not(head, body)').forEach(added => added.remove()))\
+         .observe(document.documentElement, { childList: true })</script>"
+    ),
+    page!("/tiny", "", "<style>html { zoom: .25 } body { zoom: 4 }</style>"),
+];
+
+/// The frame is in a dialog that keeps the rest of the page from the mouse.
+const MODAL: &str = "document.querySelector('iframe')?.remove(); \
+    document.body.append(document.createElement('dialog')); \
+    document.querySelector('dialog').showModal(); cover()";
 
 #[tokio::test]
 async fn input_that_chromes_prompt_swallows_fails_until_another_site_is_open() -> anyhow::Result<()>
 {
-    let port = serve().await?;
-    let (one, other) = (
-        format!("http://127.0.0.1:{port}/"),
-        format!("http://localhost:{port}/"),
-    );
-    let mut owner = somebodys_chrome().await?;
-    let guest = BrowserSession::attach(owner.websocket_address()).await?;
+    let port = serve(PAGES).await?;
+    let owner = SomebodysChrome::start().await?;
+    let guest = owner.attach().await?;
     let page = guest.primary_page().await?;
     guest.drive(&page)?;
-    page.navigate(&one).await?;
-    let marked = || {
-        guest
-            .events
-            .app_links()
-            .asked()
-            .contains_key(&page.target_id())
+    page.navigate(&format!("http://127.0.0.1:{port}/")).await?;
+    let lost = |sent: anyhow::Result<()>, link: &str| {
+        let lost = sent.expect_err("Chrome dropped it").to_string();
+        assert!(
+            lost.contains(&format!("Chrome shows a prompt for {link}, ")),
+            "{lost}"
+        );
     };
 
     // The prompt is over the new tab, not over this one.
-    page.click_coordinates(10.0, 30.0).await?;
+    page.click_coordinates(10.0, 50.0).await?;
     let asked = told(&guest).await;
     assert!(
         asked
             .starts_with("[The page asked Chrome to open ftp://nobody.invalid/tab in another app."),
         "{asked}"
     );
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    page.click_coordinates(10.0, 50.0).await?;
+    let tabs = guest.tabs(Some(&page)).await?;
+    let new = tabs.iter().find(|tab| !tab.active).expect("a new tab");
+    let new = guest.switch_tab(&new.target_id).await?;
+    lost(
+        new.click_coordinates(10.0, 30.0).await,
+        "ftp://nobody.invalid/tab",
+    );
+    new.navigate(&format!("http://localhost:{port}/")).await?;
+    new.click_coordinates(10.0, 30.0).await?;
+    assert_eq!(new.state().await?.title, "hit");
+    guest.close_tab(&new.target_id()).await?;
+    guest.drive(&page)?;
+    page.click_coordinates(10.0, 30.0).await?;
     assert_eq!(page.state().await?.title, "hit");
-    assert!(!marked(), "input arrived, so nothing holds it");
 
     page.click_coordinates(10.0, 10.0).await?;
     let asked = told(&guest).await;
@@ -107,44 +120,67 @@ async fn input_that_chromes_prompt_swallows_fails_until_another_site_is_open() -
     // The prompt itself takes Chrome a moment.
     tokio::time::sleep(Duration::from_millis(500)).await;
     page.evaluate_json("document.title = '-'").await?;
-    for covered in [false, true] {
-        if covered {
-            page.evaluate_json("cover()").await?;
-        }
-        let click = page.click_coordinates(10.0, 50.0).await;
-        for lost in [click, page.press_key("Enter").await] {
-            let lost = lost.expect_err("Chrome dropped it").to_string();
-            assert!(
-                lost.contains("Chrome shows a prompt for ftp://nobody.invalid/, "),
-                "{lost}"
-            );
+    for before in ["", "cover()", MODAL] {
+        page.evaluate_json(before).await?;
+        for sent in [
+            page.click_coordinates(10.0, 30.0).await,
+            page.press_key("Enter").await,
+        ] {
+            lost(sent, "ftp://nobody.invalid/");
         }
         assert_eq!(page.state().await?.title, "-", "it was lost");
     }
 
-    // Another site ends it. Its own page does not hear of the mouse under a frame either.
-    page.navigate(&other).await?;
-    page.evaluate_json("cover()").await?;
-    assert!(marked());
-    page.click_coordinates(10.0, 50.0).await?;
-    assert_eq!(page.state().await?.title, "framed");
-    let left = page
-        .evaluate_json("document.querySelectorAll('html > :not(head, body)').length")
+    page.navigate(&format!("http://localhost:{port}/svg"))
         .await?;
-    assert_eq!(left, 0, "nothing of ours stays in the page");
+    page.click_coordinates(10.0, 30.0).await?;
+    assert_eq!(page.state().await?.title, "hit");
+    owner.end(guest).await
+}
 
-    let profile = owner
-        .config()
-        .and_then(|config| config.user_data_dir.clone());
-    owner.close().await?;
-    owner.wait().await?;
-    std::fs::remove_dir_all(profile.expect("a profile"))?;
+/// Chrome shows no prompt for a link that no app is there for, or not any more.
+#[tokio::test]
+async fn a_page_that_gets_its_input_is_not_taken_for_one_under_a_prompt() -> anyhow::Result<()> {
+    let port = serve(PAGES).await?;
+    let session = BrowserSession::launch_headless().await?;
+    let page = session.primary_page().await?;
+    for (path, before) in [
+        ("", ""),
+        ("", "cover()"),
+        ("", MODAL),
+        ("svg", ""),
+        ("swallows", ""),
+        ("removes", ""),
+        ("tiny", ""),
+    ] {
+        page.navigate(&format!("http://127.0.0.1:{port}/{path}"))
+            .await?;
+        page.evaluate_json(before).await?;
+        for _ in 0..2 {
+            on_asked(
+                &session.events,
+                &page.target_id(),
+                Under::Tab,
+                &"zzz:x".into(),
+            );
+            page.evaluate_json("document.title = '-'").await?;
+            let sent = page.click_coordinates(10.0, 30.0).await;
+            sent.with_context(|| format!("{path} {before}"))?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(page.state().await?.title, "hit", "{path} {before}");
+        }
+        let left = page
+            .evaluate_json("document.querySelectorAll('html > :not(head, body), svg > div').length")
+            .await?;
+        assert_eq!(left, 0, "nothing of ours stays in the page");
+    }
+    session.close().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn the_block_list_spares_what_the_browser_opens_itself() -> anyhow::Result<()> {
-    let port = serve().await?;
+    let port = serve(PAGES).await?;
     let file = std::env::temp_dir().join(format!("bu-app-links-{}.html", std::process::id()));
     std::fs::write(&file, "<title>file</title>")?;
     let session = BrowserSession::launch_headless().await?;
@@ -183,48 +219,97 @@ async fn the_block_list_spares_what_the_browser_opens_itself() -> anyhow::Result
     Ok(())
 }
 
-/// The profile is the user's, so there is no block list in it, but links are stopped all the same.
+/// The second profile is the user's, so there is no block list in it, but links are stopped all the
+/// same.
 #[tokio::test]
-async fn a_profile_of_the_user_is_left_as_it_is_and_its_pages_still_listen() -> anyhow::Result<()> {
-    let port = serve().await?;
+async fn a_clicked_link_leaves_its_page_alone_on_any_profile() -> anyhow::Result<()> {
+    let port = serve(PAGES).await?;
     let profile = std::env::temp_dir().join(format!("bu-app-links-own-{}", std::process::id()));
-    let options = BrowserLaunchOptions {
-        user_data_dir: Some(profile.clone()),
-        ..Default::default()
-    };
-    let session = BrowserSession::launch_with_options(options).await?;
-    let page = session.primary_page().await?;
-    page.navigate(&format!("http://127.0.0.1:{port}/")).await?;
-    page.click_coordinates(10.0, 10.0).await?;
-    assert_eq!(
-        told(&session).await,
-        "[The page tried to open ftp://nobody.invalid/ in another app; browser-use stopped it]"
-    );
-    page.click_coordinates(10.0, 50.0).await?;
-    assert_eq!(page.state().await?.title, "hit");
+    for user_data_dir in [None, Some(profile.clone())] {
+        let options = BrowserLaunchOptions {
+            user_data_dir,
+            ..Default::default()
+        };
+        let session = BrowserSession::launch_with_options(options).await?;
+        let page = session.primary_page().await?;
+        let site = format!("http://127.0.0.1:{port}");
+        // No `navigate` event tells of a link in any but the first of these.
+        for (url, before) in [
+            (format!("{site}/"), ""),
+            (format!("{site}/"), "cover()"),
+            (format!("{site}/no-origin"), ""),
+            (
+                format!("{site}/"),
+                "document.body.innerHTML = `<iframe sandbox='allow-scripts allow-popups' \
+                 style='position:fixed;left:0;top:0;border:0'></iframe>`; \
+                 fetch('/frame').then(page => page.text()).then(page => new Promise(done => { \
+                     const frame = document.querySelector('iframe'); \
+                     frame.srcdoc = page.replace('_top', '_blank'); \
+                     frame.onload = () => setTimeout(done, 300); \
+                 }))",
+            ),
+            (
+                "data:text/html,<body style='margin:0;font:20px/20px monospace'>\
+                 <svg width=300 height=20 style='display:block'><a href='ftp://nobody.invalid/'>\
+                 <rect width=300 height=20 /></a></svg><div onclick=\"document.title='hit'\">Check</div>"
+                    .into(),
+                "",
+            ),
+        ] {
+            page.navigate(&url).await?;
+            page.evaluate_json(before).await?;
+            page.click_coordinates(10.0, 10.0).await?;
+            assert_eq!(told(&session).await, TOLD, "{url} {before}");
+            page.click_coordinates(10.0, 30.0).await?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(page.state().await?.title, "hit", "{url} {before}");
+        }
 
-    // No listener hears of the first page of a tab: there the tab itself is remembered.
-    page.click_coordinates(10.0, 30.0).await?;
-    let asked = told(&session).await;
-    assert_eq!(
-        asked.matches("ftp://nobody.invalid/tab").count(),
-        1,
-        "{asked}"
-    );
-    let tabs = session.tabs(Some(&page)).await?;
-    let new = tabs.iter().find(|tab| !tab.active).expect("a new tab");
-    let new = session.switch_tab(&new.target_id).await?;
-    let lost = new.click_coordinates(10.0, 10.0).await.expect_err("lost");
-    assert!(
-        lost.to_string().contains("ftp://nobody.invalid/tab"),
-        "{lost}"
-    );
-    session.close().await?;
+        // These lead nowhere, and not to another app.
+        page.navigate(
+            "data:text/html,<title>-</title><body style='margin:0;font:20px/20px monospace'>\
+             <a href='ftp://nobody.invalid/' onclick='return false' style='display:block'>Own</a>\
+             <a href='ftp://nobody.invalid/' contenteditable style='display:block'>Text</a>\
+             <a href='/next' style='display:block'>Next</a>",
+        )
+        .await?;
+        for y in [10.0, 30.0, 50.0] {
+            page.click_coordinates(10.0, y).await?;
+        }
+        page.navigate(&site).await?;
+        assert!(session.take_notices().is_empty());
+
+        // A block list stops the first page of a tab. Without one the tab itself is remembered.
+        page.click_coordinates(10.0, 70.0).await?;
+        let asked = told(&session).await;
+        assert_eq!(
+            asked.matches("ftp://nobody.invalid/open").count(),
+            1,
+            "{asked}"
+        );
+        if profile.exists() {
+            let tabs = session.tabs(Some(&page)).await?;
+            let new = tabs.iter().find(|tab| !tab.active).expect("a new tab");
+            let new = session.switch_tab(&new.target_id).await?;
+            let lost = new.click_coordinates(10.0, 10.0).await.expect_err("lost");
+            assert!(
+                lost.to_string().contains("ftp://nobody.invalid/open"),
+                "{lost}"
+            );
+        }
+        session.close().await?;
+    }
     let written = std::fs::read_to_string(profile.join("Default/Preferences"))?;
     std::fs::remove_dir_all(profile)?;
     assert!(!written.contains("url_blocklist"));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+const MAIL: &str = "<body style='margin:0;font:20px/20px monospace'>\
+    <a href='mailto:help@example.com' style='display:block'>Mail</a>\
+    <div onclick=\"document.body.append(Object.assign(document.createElement('iframe'), \
+    {src: 'mailto:frame@example.com'}))\">Frame</div>";
 
 /// Chrome starts the mail app without asking, so this one must never run on somebody's desktop.
 #[cfg(target_os = "linux")]
@@ -246,7 +331,7 @@ async fn a_mail_link_starts_no_mail_app() -> anyhow::Result<()> {
     }
     let path = std::env::var("PATH")?;
     std::env::set_var("PATH", format!("{}:{path}", dir.display()));
-    // A profile without the block list proves that the stub would have been started.
+    // On a profile of the user nothing stops a frame, which proves that the stub would be started.
     let ours = BrowserSession::launch_headless().await;
     let users = BrowserSession::launch_with_options(BrowserLaunchOptions {
         user_data_dir: Some(dir.join("profile")),
@@ -254,29 +339,32 @@ async fn a_mail_link_starts_no_mail_app() -> anyhow::Result<()> {
     })
     .await;
     std::env::set_var("PATH", path);
+    let port = serve(&[
+        ("/", "text/html", MAIL),
+        (
+            "/no-origin",
+            "text/html\r\nContent-Security-Policy: sandbox allow-scripts",
+            MAIL,
+        ),
+    ])
+    .await?;
     for (session, starts) in [(ours?, false), (users?, true)] {
         let page = session.primary_page().await?;
-        page.navigate(
-            "data:text/html,<body style='margin:0;font:20px/20px monospace'>\
-             <a href='mailto:help@example.com' style='display:block'>Mail</a>\
-             <div onclick=\"document.body.append(Object.assign(document.createElement('iframe'), \
-             {src: 'mailto:frame@example.com'}))\">Frame</div>",
-        )
-        .await?;
-        page.click_coordinates(10.0, 10.0).await?;
+        for path in ["no-origin", ""] {
+            page.navigate(&format!("http://127.0.0.1:{port}/{path}"))
+                .await?;
+            page.click_coordinates(10.0, 10.0).await?;
+            assert_eq!(
+                told(&session).await,
+                "[The page tried to open mailto:help@example.com in another app; browser-use stopped it]"
+            );
+        }
         page.click_coordinates(10.0, 30.0).await?;
         let mut waits = if starts { 50 } else { 10 };
         while waits > 0 && !started.exists() {
             tokio::time::sleep(Duration::from_millis(100)).await;
             waits -= 1;
         }
-        let stopped = told(&session).await;
-        assert!(
-            stopped.starts_with(
-                "[The page tried to open mailto:help@example.com in another app; browser-use stopped it]"
-            ),
-            "{stopped}"
-        );
         session.close().await?;
         let ran = std::fs::read_to_string(&started).unwrap_or_default();
         let expected = if starts {
