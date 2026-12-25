@@ -145,9 +145,9 @@ page gets no mouse and no keys. `bu-cdp/app_links.rs` keeps pages from getting t
   and frames, runs in a JavaScript world of its own. It cancels a link, a script or a form,
   and the page stays as it is. Chrome holds a popup until it has the listener. It would not
   hold the page of a tab that a cell or a tool opens, so that tab is blank first. The
-  listener hears of navigations and, on its own, of clicks on links: a page without an
-  origin (`data:`, a sandbox) and a frame that sends the tab around it elsewhere announce no
-  navigation.
+  listener hears of navigations and, on its own, of clicks on links, after every handler of
+  the page. Those are for navigations nobody announces: in a page without an origin
+  (`data:`, a sandbox), of a frame that sends the tab around it elsewhere, or to a new tab.
 - **A block list in the throwaway profile** stops what no listener hears of: the first page
   of a frame or a tab, a redirect, and a script or form in the two cases above. These end on
   an error page. A profile of the user gets no block list, so there the next point applies

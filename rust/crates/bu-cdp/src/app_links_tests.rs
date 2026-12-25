@@ -255,6 +255,13 @@ async fn a_clicked_link_leaves_its_page_alone_on_any_profile() -> anyhow::Result
                     .into(),
                 "",
             ),
+            (
+                "data:text/html,<body style='margin:0;font:20px/20px monospace'>\
+                 <svg width=300 height=20 style='display:block'><a xlink:href=' ftp://nobody.invalid/'>\
+                 <rect width=300 height=20 /></a></svg><div onclick=\"document.title='hit'\">Check</div>"
+                    .into(),
+                "",
+            ),
         ] {
             page.navigate(&url).await?;
             page.evaluate_json(before).await?;
@@ -268,12 +275,25 @@ async fn a_clicked_link_leaves_its_page_alone_on_any_profile() -> anyhow::Result
         // These lead nowhere, and not to another app.
         page.navigate(
             "data:text/html,<title>-</title><body style='margin:0;font:20px/20px monospace'>\
+             <a href='ftp://nobody.invalid/' id=routed style='display:block'>Routed</a>\
              <a href='ftp://nobody.invalid/' onclick='return false' style='display:block'>Own</a>\
              <a href='ftp://nobody.invalid/' contenteditable style='display:block'>Text</a>\
              <a href='/next' style='display:block'>Next</a>",
         )
         .await?;
-        for y in [10.0, 30.0, 50.0] {
+        page.click_coordinates(10.0, 30.0).await?;
+        // The page adds this one after ours was there, and leaves alone what somebody else handled.
+        page.evaluate_json(
+            "addEventListener('click', event => { \
+                if (event.defaultPrevented || event.target.id != 'routed') return; \
+                event.preventDefault(); \
+                document.title = 'routed'; \
+            })",
+        )
+        .await?;
+        page.click_coordinates(10.0, 10.0).await?;
+        assert_eq!(page.state().await?.title, "routed");
+        for y in [50.0, 70.0] {
             page.click_coordinates(10.0, y).await?;
         }
         page.navigate(&site).await?;

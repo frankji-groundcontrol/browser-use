@@ -36,9 +36,12 @@ it works.
 
 - Chrome announces no navigation in a page without an origin (a `data:` page, one sent with
   `Content-Security-Policy: sandbox`, a sandboxed frame), nor when a frame of another site
-  sets `top.location`. A clicked link is stopped there too, but a script or a form is not:
-  the tab, or the sandboxed frame, ends on an error page that says why, and what was typed
-  in it is gone.
+  sets `top.location`. A clicked link is stopped there too, but not one whose click the page
+  keeps from bubbling, not one in a closed shadow root, and not a script or a form: the tab,
+  or the sandboxed frame, ends on an error page that says why, and what was typed in it is
+  gone.
+- On any page, a middle click on a link of these two kinds opens a second tab, with an error
+  page or, on a profile of the user, blank.
 - With a profile of the user (`BROWSER_USE_USER_DATA_DIR`) there is no block list, because
   it would have to be written into that profile. Those scripts and forms, the first page of
   a frame, `window.open` and a redirect can still raise the prompt or start the mail app
