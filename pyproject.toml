@@ -60,7 +60,7 @@ build-backend = "hatchling.build"
 
 
 [tool.codespell]
-ignore-words-list = "bu,wit,dont,cant,wont,re-use,re-used,re-using,re-usable,thats,doesnt,doubleclick,finaly,finalY,iterm"
+ignore-words-list = "bu,wit,dont,cant,wont,re-use,re-used,re-using,re-usable,thats,doesnt,doubleclick,finaly,finalY,iterm,valu"
 skip = "*.json"
 
 [tool.ruff]
@@ -81,6 +81,7 @@ ignore = [
 unfixable = ["E101", "E402", "E501", "F841", "E731"]
 
 [tool.ruff.format]
+exclude = ["rust/**"]  # embedded in the Rust binary, in that workspace's style
 quote-style = "single"
 indent-style = "tab"
 line-ending = "lf"

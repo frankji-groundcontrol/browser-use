@@ -4,11 +4,15 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.skipif(sys.platform == 'win32', reason='bin/setup.sh needs a POSIX shell')
 def test_setup_script_creates_and_verifies_one_repo_root_environment(tmp_path: Path):
 	repo = tmp_path / 'repo'
 	bin_dir = repo / 'bin'
