@@ -39,10 +39,30 @@ agent now writes Python in a persistent REPL over raw CDP. See
 
 ## Slices
 
-- [ ] Merge upstream and reapply fork policies.
-- [ ] LLM layer: 429 budget and classification, failures inside HTTP 200, `store: false`,
-      output cap, no default temperature, no redirects with a key, usage, prompt caching.
-- [ ] Browser layer: URL policy fixes, dialogs, screenshots, full error chains.
-- [ ] REPL: raw CDP channel, worker, helpers, `browser_exec`, server instructions.
-- [ ] Agent: transcript loop with `python` and `finish`, budgets, delivery turn, judge.
-- [ ] Review the combined diff, run the release gates, push, and install on both Macs.
+- [x] Merge upstream and reapply fork policies: `9047c4afa`, pushed. `franky-rust` is
+      the default branch; PR #1 is closed.
+- [x] LLM, browser, REPL and agent slices, integrated on `sync/integ` as `a6a3e08ea`.
+      387 of 390 Rust tests passed; the other 3 needed updating for the merge and pass.
+- [x] Independent review and black-box client test: 56 defects, 5 of them blockers. A
+      second reviewer confirmed the 35 from code review; the tester reproduced the
+      other 21 on the built server.
+- [x] Model and agent fixes (`4ea365224`) and browser fixes (`12af9d373`), merged into
+      `sync/integ` as `961362070`. The combined tree has not been tested yet.
+- [ ] REPL fixes on `sync/fixrepl`: wrong element after a cell, domain-limit bypass
+      through a redirect, lost tabs, dialogs, download location.
+- [ ] Merge `sync/fixrepl`, run the full suite, and replay the reported defects.
+- [ ] Push, install on both Macs, and pass the clipboard check on MBP-local.
+
+The `sync/*` branches are local to this machine and not pushed.
+
+## Host repairs asked for by the owner
+
+- [x] The `chromium` command on MBP-local:
+      [change record](../../changelogs/2026-12-25-mbp-local-chromium-wrapper.md).
+- [ ] Empty clipboard reads on MBP-local, delivered by this release:
+      [issue](../../issues/2026-12-25-headless-shell-chosen-over-full-chromium.md).
+
+## Open question for the owner
+
+Whether `browser_exec` stays on by default. It runs Python as the user, so a client that
+auto-approves every browser-use tool approves it too.

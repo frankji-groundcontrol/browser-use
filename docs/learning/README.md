@@ -1,5 +1,8 @@
 # Learning records
 
+- [2026-12-25 — Explain a failing baseline before calling it flaky](2026-12-25-explain-a-failing-baseline.md)
+  — four "load flakes" on a second Mac were two real defects; vary one host difference at a time.
+
 - [2026-10-25 — Verify Rust port contracts at every consumer](2026-10-25-verify-rust-port-contracts.md) — consumer projections, shared serializers, client registration, config preservation, launch behavior and fork merge checks.
 
 - [2026-10-16 — Reproduce on the object production uses, and assert the precondition](2026-10-16-reproduce-on-the-object-production-uses.md)

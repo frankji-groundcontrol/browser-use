@@ -1,5 +1,8 @@
 # Issue records
 
+- [2026-12-25 — Headless shell chosen over full Chromium](2026-12-25-headless-shell-chosen-over-full-chromium.md)
+  — text sorting picks the wrong browser, so clipboard reads are empty on MBP-local; fixed on a work branch, not installed.
+
 - [2026-10-25 — Rust module size follow-up](2026-10-25-rust-module-size-debt.md) — bounded responsibility splits after the upstream behavior ports.
 
 - [2026-09-16 — Whole-repository review findings](2026-09-16-whole-repo-review-findings.md)
