@@ -298,7 +298,9 @@ impl BrowserSession {
 
         let mut config = BrowserConfig::builder()
             .user_data_dir(&user_data_dir)
-            .arg("--disable-dev-shm-usage");
+            .arg("--disable-dev-shm-usage")
+            // Or a page drops clicks until its first paint, which a new window can take seconds for.
+            .arg("--allow-pre-commit-input");
 
         if options.disable_security {
             config = config.args([

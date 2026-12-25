@@ -258,10 +258,16 @@ fn a_session_works_over_stdio_headless_or_in_a_window() {
         .len();
     assert_eq!(elements, 3, "{state}");
 
-    server.tool("browser_type", json!({"index": 0, "text": "caf\u{e9}"}));
+    server.tool(
+        "browser_type",
+        json!({"index": 0, "text": "\u{e9}\u{65e5}"}),
+    );
     server.tool("browser_click", json!({"index": 1}));
     let copied = server.tool("browser_read_clipboard", json!({}));
-    assert!(copied.to_string().contains("copied caf\u{e9}"), "{copied}");
+    assert!(
+        copied.to_string().contains("copied \u{e9}\u{65e5}"),
+        "{copied}"
+    );
     let asked = server.tool("browser_click", json!({"index": 2}));
     let answer = r#"[dialog confirm] \"Sure?\" (accepted)"#;
     assert!(asked.to_string().contains(answer), "{asked}");
