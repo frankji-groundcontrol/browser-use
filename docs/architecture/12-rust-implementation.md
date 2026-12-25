@@ -2,7 +2,7 @@
 
 The MCP server deployed on this host is a from-scratch **Rust reimplementation**
 of `browser-use --mcp`, living in the Cargo workspace under
-[`rust/`](../../rust) on branch `franky-rust`. It exposes 22 MCP tools: the
+[`rust/`](../../rust) on branch `franky-rust`. It exposes 23 MCP tools: the
 shared browser surface plus Rust-specific additions. This is a partial port,
 not byte-identical Python API or implementation parity. Docs `00`–`11` describe
 the Python design; the table below names the Rust runtime boundaries.
@@ -19,7 +19,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`), `discovery.rs` (Chromium/env), `input.rs` (validated native date/time filling). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `page_events.rs` (dialogs, failed loads), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -72,6 +72,26 @@ worker leaves the browser alone, and variables survive a browser relaunch.
   load briefly: the next command is refused and the tab is reset to `about:blank`
   after the cell. A tab in an attached browser that we did not open is refused but
   never reset. Python's own network access is not restricted.
+
+## JavaScript dialogs
+
+An open `alert`, `confirm`, `prompt` or `beforeunload` freezes its page. Whoever
+drives the browser owns its dialogs:
+
+- For the `browser_*` tools, `bu-cdp/page_events.rs` accepts a dialog as it opens
+  (a prompt with its default text), and the next result reports what it said.
+- Once a cell runs, dialogs stay open. The cell is told within seconds and answers
+  with `cdp("Page.handleJavaScriptDialog", accept=...)`, in that cell or a later one.
+- Calling another browser tool, or stopping the worker, hands them back and accepts
+  one that is still open.
+
+In an attached browser only dialogs of our own tabs are touched.
+
+## Vendored `chromiumoxide`
+
+[`rust/vendor/chromiumoxide`](../../rust/vendor/chromiumoxide) is the published
+0.7.0 with two fixes inside the crate; its `Cargo.toml` explains them. See the
+[follow-up](../issues/2026-12-25-vendored-chromiumoxide.md).
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))
 

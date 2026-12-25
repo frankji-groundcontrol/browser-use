@@ -16,9 +16,9 @@ tools.
 
 ## The tool surface
 
-`browser-use-rs --mcp` speaks MCP over stdio and exposes **22 tools** — 15 with
+`browser-use-rs --mcp` speaks MCP over stdio and exposes **23 tools** — 15 with
 names/schemas byte-identical to the Python 0.x server, `browser_type` (Python's
-schema plus a coordinate mode, so `index` is optional), 5 additions, and
+schema plus a coordinate mode, so `index` is optional), 6 additions, and
 upstream 1.0's `browser_exec`:
 
 - **14 low-level primitives** — `browser_navigate`, `browser_click`,
@@ -34,7 +34,8 @@ upstream 1.0's `browser_exec`:
   should send a progress token, and gets a notification at least every 25 s. By
   default the same model judges the finished run in one more request;
   `judge: false` leaves that out.
-- **5 fork-only additions** — `browser_paste_at_coordinates` and
+- **6 fork-only additions** — `browser_upload_file` (local files into a file input,
+  including the hidden ones behind styled buttons), `browser_paste_at_coordinates` and
   `browser_press_key` (keyboard input for canvas pages such as Flutter Web, where
   there is no element to index; `browser_press_key` takes combos like `Meta+a`
   and runs the editing command, not just the key event),
@@ -95,15 +96,17 @@ then restart the agent to pick it up.
 
 ## 2. Chromium (headless-safe, auto-discovered)
 
-Chromium is **not bundled**; the binary discovers a
-`~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome` build, or an explicit
-path from the first set of `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`,
-`PLAYWRIGHT_CHROME_EXECUTABLE_PATH`, `CHROMIUM_PATH`, or `CHROME`. Provision one
-once with either playwright or the Python package's `browser-use install`.
+Chromium is **not bundled**. The binary uses the first set of
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, `PLAYWRIGHT_CHROME_EXECUTABLE_PATH`,
+`CHROMIUM_PATH` or `CHROME` that names a file; else the newest full Chromium under
+`~/.cache/ms-playwright`; else an installed Chrome. A `chromium_headless_shell-*` is
+used only when that directory has no full build, because the shell's clipboard reads
+come back empty. Provision one with playwright or the Python package's
+`browser-use install`.
 
-On a headless server the binary launches with `--no-sandbox` +
-`--disable-dev-shm-usage` automatically (Ubuntu 23.10+/24.04's
-`apparmor_restrict_unprivileged_userns=1` core-dumps Chrome otherwise). Headless
+Chromium's sandbox stays on. If a launch fails for any reason, the server retries
+once with `--no-sandbox` and logs a warning; Ubuntu 23.10+/24.04 needs that
+(`apparmor_restrict_unprivileged_userns=1`). Headless
 is the default; set `BROWSER_USE_HEADLESS=true` explicitly if you want to be sure.
 
 Unlike the Python server, **each process gets its own unique `user_data_dir`**,
@@ -275,7 +278,7 @@ BROWSER_USE_HEADLESS = "true"
 The 19 low-level browser tools need no LLM credential; the two model-backed
 tools use the separate settings described in §3. Keep credentials out of this
 entry. Verify that Codex lists the registration as enabled, then launch its
-read-back command for sequential initialization, 21-tool discovery and a local
+read-back command for sequential initialization, tool discovery and a local
 browser smoke. A working executable alone does not establish registration.
 Reopen an existing Codex client to load a newly added entry; `/mcp` shows the
 active server inventory. See [OpenAI's MCP configuration documentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
@@ -364,7 +367,7 @@ browser-use`, `hermes gateway restart && hermes gateway status`, `qoder mcp list
 and `grok mcp doctor browser-use` (naming the server matters — a bare `grok mcp
 doctor` probes *every* configured server and stalls on any unreachable one). A
 quick manual smoke test — pipe `initialize` then `tools/list` into
-`browser-use-rs --mcp` and expect 21 tools.
+`browser-use-rs --mcp` and expect 23 tools.
 
 > `qoder mcp get <name>` prints the server's `env` block in plaintext, API key
 > included. Prefer `qoder mcp list` when the output might be shared.

@@ -1,5 +1,7 @@
 # Issue records
 
+- [2026-12-25 — Vendored `chromiumoxide`](2026-12-25-vendored-chromiumoxide.md) — 0.7.0 carries two fixes in `rust/vendor` until a release has them.
+
 - [2026-10-25 — Rust module size follow-up](2026-10-25-rust-module-size-debt.md) — bounded responsibility splits after the upstream behavior ports.
 
 - [2026-09-16 — Whole-repository review findings](2026-09-16-whole-repo-review-findings.md)
