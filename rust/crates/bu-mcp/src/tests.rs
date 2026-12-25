@@ -27,6 +27,8 @@ mod capture;
 #[cfg(feature = "live-chrome")]
 mod cells;
 #[cfg(feature = "live-chrome")]
+mod clicks;
+#[cfg(feature = "live-chrome")]
 mod deep_pages;
 #[path = "extract_tests.rs"]
 mod extract_tests;

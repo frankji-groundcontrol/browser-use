@@ -92,7 +92,9 @@ pub(crate) fn block_in(profile: &Path) -> Result<()> {
 }
 
 /// Nothing tells of a navigation in a document without an origin (a `data:` page, a sandboxed one), nor
-/// of one that a frame starts in the tab around it. The click on a link is heard there too.
+/// of one that a frame starts in the tab around it. The click on a link is heard there too, after
+/// every handler of the page, which may have dealt with the link itself: hence the new place at the
+/// end of the line for each click.
 fn listener() -> String {
     format!(
         "{{ const stop = (event, url) => {{ \
@@ -102,11 +104,16 @@ fn listener() -> String {
             {BINDING}(url); \
         }}; \
         navigation.addEventListener('navigate', event => stop(event, event.destination.url), {{ capture: true }}); \
-        addEventListener('click', event => {{ \
-            const link = event.composedPath().find(node => node.matches?.('a[href], area[href]')); \
-            if (link && !link.isContentEditable && !event.defaultPrevented) \
-                stop(event, link.href.baseVal ?? link.href); \
-        }}) }}",
+        const clicked = event => {{ \
+            const link = event.composedPath().find(node => node.matches?.('a[*|href], area[href]')); \
+            if (link && event.button !== 2 && !link.isContentEditable && !event.defaultPrevented) \
+                stop(event, (link.href.baseVal ?? link.href).trim()); \
+        }}; \
+        for (const type of ['click', 'auxclick']) \
+            addEventListener(type, () => {{ \
+                removeEventListener(type, clicked); \
+                addEventListener(type, clicked); \
+            }}, {{ capture: true }}); }}",
         json!(BROWSER_SCHEMES)
     )
 }

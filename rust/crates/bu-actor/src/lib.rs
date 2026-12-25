@@ -82,6 +82,8 @@ pub enum ClickOutcome {
     OpenedNewTab(String),
     /// `new_tab` was requested, but the element had no href.
     NewTabUnsupported,
+    /// The mouse event went to this other element, which is in the place of the one asked for.
+    TakenBy(String),
 }
 
 impl ActorHandle {
@@ -986,13 +988,13 @@ impl BrowserActor {
                 self.navigate(&url, true).await?;
                 return Ok(ClickOutcome::OpenedNewTab(url));
             }
-
-            page.click_backend_node_id(backend_node_id).await?;
-            return Ok(ClickOutcome::NewTabUnsupported);
         }
 
-        page.click_backend_node_id(backend_node_id).await?;
-        Ok(ClickOutcome::Clicked)
+        Ok(match page.click_backend_node_id(backend_node_id).await? {
+            Some(taker) => ClickOutcome::TakenBy(taker),
+            None if new_tab => ClickOutcome::NewTabUnsupported,
+            None => ClickOutcome::Clicked,
+        })
     }
 
     async fn type_text(&mut self, index: usize, text: &str) -> Result<TypeOutcome> {

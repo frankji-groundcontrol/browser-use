@@ -58,13 +58,13 @@ impl Rect {
     /// `(-1, -1)`: a mouse event at that centre misses the node, and
     /// `HTMLElement.click()` does not.
     pub(crate) fn prefers_dom_click(self, viewport: (f64, f64)) -> bool {
-        const MIN_MOUSE_EDGE: f64 = 2.0;
         let (cx, cy) = self.center();
-        (self.width < MIN_MOUSE_EDGE && self.height < MIN_MOUSE_EDGE)
-            || cx < 0.0
-            || cy < 0.0
-            || cx >= viewport.0
-            || cy >= viewport.1
+        self.is_tiny() || cx < 0.0 || cy < 0.0 || cx >= viewport.0 || cy >= viewport.1
+    }
+
+    pub(crate) fn is_tiny(self) -> bool {
+        const MIN_MOUSE_EDGE: f64 = 2.0;
+        self.width < MIN_MOUSE_EDGE && self.height < MIN_MOUSE_EDGE
     }
 
     /// Bounding box of a CDP content quad `[x1,y1, x2,y2, x3,y3, x4,y4]`.

@@ -252,7 +252,7 @@ impl BrowserPage {
                 None => anyhow!(error).context("failed to focus the element"),
             });
         }
-        self.call(&node, FIELD, &[], false)
+        self.call(&node, FIELD, Vec::new(), false)
             .await?
             .object_id
             .context("the focused field has no remote object")
@@ -289,25 +289,24 @@ impl BrowserPage {
         function: &str,
         arguments: &[Value],
     ) -> Result<Value> {
-        let result = self.call(object, function, arguments, true).await?;
-        Ok(result.value.unwrap_or_default())
+        let arguments = arguments
+            .iter()
+            .map(|value| CallArgument::builder().value(value.clone()).build());
+        let result = self.call(object, function, arguments.collect(), true);
+        Ok(result.await?.value.unwrap_or_default())
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &self,
         object: &RemoteObjectId,
         function: &str,
-        arguments: &[Value],
+        arguments: Vec<CallArgument>,
         by_value: bool,
     ) -> Result<RemoteObject> {
         let call = CallFunctionOnParams::builder()
             .object_id(object.clone())
             .function_declaration(function)
-            .arguments(
-                arguments
-                    .iter()
-                    .map(|value| CallArgument::builder().value(value.clone()).build()),
-            )
+            .arguments(arguments)
             .object_group(OBJECT_GROUP)
             .return_by_value(by_value)
             .build()

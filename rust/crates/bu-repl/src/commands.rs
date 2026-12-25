@@ -22,6 +22,8 @@ use crate::{
 const DIALOG_PROBE: Duration = Duration::from_secs(2);
 /// How long a tab may show nothing after a navigation we sent, before a call on it is refused.
 const SETTLE: Duration = Duration::from_secs(2);
+/// By then Chrome has a command whose answer nobody needs.
+const SENT: Duration = Duration::from_millis(100);
 
 impl Host {
     pub(crate) fn check(&self, url: &str) -> Result<(), Failure> {
@@ -275,7 +277,13 @@ impl Host {
                 if blank_first {
                     let session = self.session(cdp, tab).await?;
                     let to = json!({ "url": url });
-                    let opened = self.on_tab(cdp, tab, &session, "Page.navigate", &to, timeout);
+                    // Chrome answers once the server has. Only a policy can refuse where that leads.
+                    let wait = if self.actor.policy().is_unrestricted() {
+                        timeout.min(SENT)
+                    } else {
+                        timeout
+                    };
+                    let opened = self.on_tab(cdp, tab, &session, "Page.navigate", &to, wait);
                     if let Err(refused @ Failure::Blocked(_)) = opened.await {
                         let close = json!({ "targetId": tab });
                         let _ = cdp.call(None, "Target.closeTarget", close, OPTIONAL).await;

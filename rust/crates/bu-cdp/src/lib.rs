@@ -15,7 +15,7 @@ use chromiumoxide::{
     browser::{Browser, BrowserConfig, BrowserConfigBuilder},
     cdp::browser_protocol::{
         browser::{GrantPermissionsParams, PermissionType, ResetPermissionsParams},
-        dom::{BackendNodeId, GetContentQuadsParams, ResolveNodeParams},
+        dom::{BackendNodeId, ResolveNodeParams},
         dom_debugger::GetEventListenersParams,
         dom_snapshot::CaptureSnapshotParams,
         emulation::{
@@ -37,6 +37,7 @@ use chromiumoxide::{
 use futures_util::StreamExt;
 use tokio::{sync::RwLock, task::JoinHandle};
 
+mod aim;
 mod app_links;
 mod ax_tree;
 mod capture;
@@ -58,9 +59,9 @@ mod security;
 mod select;
 mod upload;
 
+use aim::Aim;
 use ax_tree::{merge_ax_tree, GetFullAxTree};
 use element_info::add_hidden_file_inputs;
-use geometry::Rect;
 use keys::{editing_command_events, plan_key_press, KeyEvent, KeyPhase};
 use page_events::PageEvents;
 
@@ -1288,76 +1289,35 @@ impl BrowserPage {
         Ok(())
     }
 
-    /// Bounding box in TOP-LEVEL viewport coordinates.
+    /// Clicks an element by stable Chromium backend node id, scrolled into view if need be.
     ///
-    /// DOMSnapshot bounds are frame-LOCAL: an element inside an iframe reports
-    /// coordinates relative to that iframe's own document, with no offset for
-    /// where the iframe sits in the page. Dispatching a synthetic mouse event at
-    /// those coordinates therefore clicks whatever happens to occupy that spot in
-    /// the MAIN document — verified: an iframe button "click" fired the
-    /// top-document button instead, silently.
+    /// Compositor mouse events go to a point where they reach it (trusted events with
+    /// pointerdown, which canvas/Flutter overlays and pointer-driven widgets need). Tiny
+    /// nodes and nodes that no scrolling brings on screen — Flutter Web's 1×1
+    /// `flt-semantics-placeholder` at (-1, -1) — are activated with `HTMLElement.click()`.
     ///
-    /// `DOM.getContentQuads` returns quads "relative to viewport" with every frame
-    /// offset, scroll, and transform already applied by Chromium, so it is the
-    /// authority for where to click. Returns None when the node has no rendered
-    /// box (display:none, detached).
-    async fn viewport_click_rect(&self, backend_node_id: i64) -> Option<Rect> {
-        // Force a synchronous reflow first. Verified: straight after a DOM mutation
-        // getContentQuads returns the element's PRE-mutation box (a reordered
-        // button reported its old slot, so the click landed on whatever had moved
-        // into that slot), and a DOM.getDocument refresh does NOT fix it -- the
-        // stale part is layout, not the node tree. Reading offsetHeight flushes it.
-        let _ = self.eval("document.documentElement.offsetHeight").await;
-        let quads = self
-            .page
-            .execute(
-                GetContentQuadsParams::builder()
-                    .backend_node_id(BackendNodeId::new(backend_node_id))
-                    .build(),
-            )
-            .await
-            .ok()?;
-        // A quad is [x1,y1, x2,y2, x3,y3, x4,y4]; inline nodes yield several and
-        // the first is the leading box, which is what a user would click.
-        Rect::from_quad_points(quads.result.quads.first()?.inner())
-    }
-
-    /// CSS-pixel `(width, height)` of the viewport, or infinite when it cannot be
-    /// read, which leaves only the negative-coordinate test in force.
-    async fn viewport_size(&self) -> (f64, f64) {
-        self.eval("[window.innerWidth, window.innerHeight]")
-            .await
-            .ok()
-            .and_then(|result| result.into_value::<[f64; 2]>().ok())
-            .map_or((f64::INFINITY, f64::INFINITY), |[w, h]| (w, h))
-    }
-
-    /// Clicks an element by stable Chromium backend node id.
-    ///
-    /// A node whose box centre is inside the viewport gets a compositor mouse event
-    /// there (a trusted event with pointerdown, which canvas/Flutter overlays and
-    /// pointer-driven widgets need). Tiny nodes and nodes whose centre is off screen
-    /// — Flutter Web's 1×1 `flt-semantics-placeholder` at (-1, -1) — are activated
-    /// with `HTMLElement.click()`, because a mouse event at that centre misses.
-    pub async fn click_backend_node_id(&self, backend_node_id: i64) -> Result<()> {
-        match self.viewport_click_rect(backend_node_id).await {
-            Some(bounds) if !bounds.prefers_dom_click(self.viewport_size().await) => {
-                let (x, y) = bounds.center();
-                self.click_coordinates(x, y).await
+    /// Returns what took the click instead, when something lies over all of the element.
+    pub async fn click_backend_node_id(&self, backend_node_id: i64) -> Result<Option<String>> {
+        match self.aim(backend_node_id).await {
+            Some(Aim::At { x, y, taker }) => {
+                self.click_coordinates(x, y).await?;
+                return Ok(taker);
             }
-            Some(_) => self.dom_click_backend_node_id(backend_node_id).await,
+            Some(Aim::Script) => {}
             // No box means hidden or detached. Refuse unless the node is still an
             // interactive element, rather than click something the user cannot see.
             None => {
                 let element = self
                     .current_element_by_backend_node_id(backend_node_id)
-                    .await?;
+                    .await
+                    .context("the element is hidden or gone; call browser_get_state again")?;
                 if element.hidden {
                     bail!("this is a hidden file input: give it files with browser_upload_file");
                 }
-                self.dom_click_backend_node_id(backend_node_id).await
             }
         }
+        self.dom_click_backend_node_id(backend_node_id).await?;
+        Ok(None)
     }
 
     /// Activates a node via the DOM `click()` method (and `focus()` first).

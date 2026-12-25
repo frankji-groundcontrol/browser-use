@@ -54,6 +54,51 @@ async fn a_tab_a_cell_opened_never_leaves_for_another_app() -> Result<()> {
     Ok(())
 }
 
+/// A middle click asks for a new tab, which would show an error page.
+#[tokio::test]
+async fn a_middle_click_opens_no_tab_for_another_app() -> Result<()> {
+    let server = Server::start(|_| {
+        Some(html(
+            "<body style='margin:0;font:20px/20px monospace'>\
+             <a href='ftp://nobody.invalid/' style='display:block'>App</a><a href=/next style='display:block'>Next</a>",
+        ))
+    })
+    .await;
+    let actor = ActorHandle::spawn();
+    let repl = Repl::new(actor.clone(), Mode::Agent);
+    let code = format!(
+        "goto_url({:?}); wait_for_load()\n\
+         for y, button in ((10, 'middle'), (10, 'right'), (30, 'middle')):\n    \
+             click_at_xy(10, y, button=button); wait(0.5); print(y, button, len(list_tabs()))",
+        server.url("/")
+    );
+    let cell = repl.exec(&code, Duration::from_secs(60)).await;
+    assert_eq!(
+        cell.output,
+        "[The page tried to open ftp://nobody.invalid/ in another app; browser-use stopped it]\n\
+         10 middle 1\n10 right 1\n30 middle 2\n"
+    );
+    actor.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_raw_new_tab_does_not_wait_for_its_server() -> Result<()> {
+    // Chrome gets a connection and no answer.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let actor = ActorHandle::spawn();
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let code = format!(
+        "import time; js('1'); began = time.time()\n\
+         cdp('Target.createTarget', url='http://{}/')\nprint(time.time() - began < 5, len(list_tabs()))",
+        silent.local_addr()?
+    );
+    let cell = repl.exec(&code, Duration::from_secs(60)).await;
+    assert_eq!(cell.output, "True 2\n");
+    actor.shutdown().await?;
+    Ok(())
+}
+
 /// Somebody else's browser and their own tab: nothing is stopped, but the cell is told.
 #[tokio::test]
 async fn a_cell_hears_that_chrome_was_asked_to_open_another_app() -> Result<()> {
