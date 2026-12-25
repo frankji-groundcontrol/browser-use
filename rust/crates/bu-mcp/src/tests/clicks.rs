@@ -1,6 +1,7 @@
 //! `browser_click` by index: the element has to be on screen, and nothing else in its place.
 
 use super::{call, data_url, indexed_element, text_content, BrowserUseMcpServer};
+use anyhow::{ensure, Context};
 use serde_json::json;
 
 /// `got` adds the name of what was clicked to the title, and tells a real mouse from a script.
@@ -20,12 +21,26 @@ struct Clicked {
 async fn click(
     server: &BrowserUseMcpServer,
     page: &str,
-    (tag, text): (&str, &str),
+    element: (&str, &str),
 ) -> anyhow::Result<Clicked> {
+    open(server, page).await?;
+    click_here(server, element)
+        .await
+        .with_context(|| page.to_owned())
+}
+
+async fn open(server: &BrowserUseMcpServer, page: &str) -> anyhow::Result<()> {
     let url = data_url(&format!("{PAGE}{page}"));
     server
         .call_browser_tool(call("browser_navigate", json!({ "url": url })))
         .await?;
+    Ok(())
+}
+
+async fn click_here(
+    server: &BrowserUseMcpServer,
+    (tag, text): (&str, &str),
+) -> anyhow::Result<Clicked> {
     let state = server
         .call_browser_tool(call("browser_get_state", json!({})))
         .await?;
@@ -35,7 +50,7 @@ async fn click(
     let clicked = server
         .call_browser_tool(call("browser_click", json!({ "index": index })))
         .await?;
-    assert_ne!(clicked.is_error, Some(true), "{page}: {clicked:?}");
+    ensure!(clicked.is_error != Some(true), "{clicked:?}");
     let reply = text_content(&clicked).replace(&format!("element {index}"), "element N");
     let title = server.actor().evaluate("document.title").await?;
     let scrolled = server.actor().evaluate("window.scrollY").await?;
@@ -120,6 +135,94 @@ async fn a_click_on_what_is_on_screen_moves_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Such a page can be moved within the screen, and the mouse counts from the screen.
+#[tokio::test]
+async fn a_click_lands_on_a_phone_whose_screen_is_narrower_than_the_page() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    let phone = json!({ "width": 390, "height": 844, "mobile": true });
+    server
+        .call_browser_tool(call("browser_set_viewport", phone))
+        .await?;
+    let page = "<meta name=viewport content='width=device-width,initial-scale=1'>\
+        <style>a { display: block; height: 30px }</style>";
+    let links: String = (0..40)
+        .map(|n| format!("<a href=#x id=r{n} onclick=got(event)>Row {n}</a>"))
+        .collect();
+    open(
+        &server,
+        &format!("{page}<div style=width:480px>Wide</div>{links}"),
+    )
+    .await?;
+    let mut title = "Got:".to_owned();
+    for row in [20, 22, 30, 39, 0, 1] {
+        let clicked = click_here(&server, ("a", &format!("Row {row}"))).await?;
+        title += &format!(" r{row}");
+        assert_eq!(
+            (clicked.reply.as_str(), clicked.title.as_str()),
+            ("Clicked element N", title.as_str())
+        );
+    }
+
+    let slides: String = (0..3)
+        .map(|n| {
+            format!(
+                "<div style='flex:none;width:300px' onclick=got(event) id=slide{n}>\
+                 <button id=b{n} onclick=got(event)>Buy {n}</button></div>"
+            )
+        })
+        .collect();
+    let carousel =
+        format!("{page}<div style=height:2000px>Text</div><div style=display:flex>{slides}</div>");
+    for n in 0..3 {
+        let clicked = click(&server, &carousel, ("button", &format!("Buy {n}"))).await?;
+        assert_eq!(
+            (clicked.reply.as_str(), clicked.title),
+            ("Clicked element N", format!("Got: b{n}"))
+        );
+    }
+    Ok(())
+}
+
+/// The page moves the button once it was looked at, as one does that loads more when it scrolls.
+#[tokio::test]
+async fn a_click_follows_an_element_that_moves_while_it_is_aimed_at() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    for above in ["0", "300vh"] {
+        let page = format!(
+            "<div style=height:{above}></div><div id=list onclick=got(event)></div>{GO}\
+             <script>go.querySelectorAll = () => {{\
+                 delete go.querySelectorAll;\
+                 list.style.height = '100px';\
+                 return [];\
+             }}</script>"
+        );
+        let clicked = click(&server, &page, ("button", "Go")).await?;
+        assert_eq!(
+            (clicked.reply.as_str(), clicked.title.as_str()),
+            ("Clicked element N", "Got: go"),
+            "{above}"
+        );
+    }
+    Ok(())
+}
+
+/// Its last items are below the fold, and it closes when the page scrolls to them.
+#[tokio::test]
+async fn an_item_of_a_menu_that_closes_when_the_page_scrolls_is_clicked() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    let page = format!(
+        "<div id=menu style='position:absolute;top:60vh'><div style=height:80vh>Items</div>{GO}</div>\
+         <div style=height:300vh></div>\
+         <script>addEventListener('scroll', () => menu.style.display = 'none', true)</script>"
+    );
+    let clicked = click(&server, &page, ("button", "Go")).await?;
+    assert_eq!(
+        (clicked.reply.as_str(), clicked.title.as_str()),
+        ("Clicked element N", "Got: go by script")
+    );
+    Ok(())
+}
+
 /// Chrome tells the place that such a link would have if there were only one column.
 #[tokio::test]
 async fn a_click_reaches_a_link_in_the_second_column() -> anyhow::Result<()> {
@@ -182,6 +285,24 @@ async fn a_click_that_something_else_took_says_what_took_it() -> anyhow::Result<
         (
             format!("{GO}<iframe class=ad style='position:absolute;inset:0' srcdoc='<button>Buy'></iframe>"),
             took(r#"<iframe class="ad">"#),
+            "Got:",
+        ),
+        // The corners are free, but the page meant the click for what lies over the button.
+        (
+            format!("<style>#go {{ position: absolute; left: 0; top: 0; width: 200px; height: 40px }}</style>{GO}\
+                     <div id=round onclick=got(event) style='position:absolute;left:0;top:0;width:200px;height:40px;\
+                     border-radius:20px'></div>"),
+            took(r#"<div id="round">"#),
+            "Got: round",
+        ),
+        // A slide to the left of the one shown, where no scrolling leads.
+        (
+            format!(
+                "<div id=app><div style='margin-left:600px;width:600px;overflow:hidden'>\
+                 <div style='display:flex;transform:translateX(-600px)'><div style='flex:none;width:600px'>{GO}</div>\
+                 <div style='flex:none;width:600px'>Two</div></div></div></div>"
+            ),
+            took(r#"<div id="app"> "Go Two""#),
             "Got:",
         ),
         (

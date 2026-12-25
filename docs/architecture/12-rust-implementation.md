@@ -136,12 +136,20 @@ Chrome gives a mouse click to whatever is at that point and reports success eith
   on another control inside it, and then once more with the element in the middle of the
   screen, away from bars at the edges.
 - If no spot is free, the click goes to the middle all the same, because an overlay often
-  handles it, and the reply names what took it.
+  handles it, and the reply names what took it. An overlay that spans the whole element
+  counts as covering all of it, even if its round corners leave a bit free.
 - An element that no scrolling brings on screen, such as Flutter's 1×1 placeholder, gets
-  `HTMLElement.click()`. So does one that was off the screen and is covered once it is there.
+  `HTMLElement.click()`. So does one that was off the screen and is covered once it is
+  there, or hidden, as an item of a menu that closes when the page scrolls.
 
-For a link in text set in columns Chrome names the wrong place. That is corrected in the page
-itself but not in a frame, where the reply says which element took the click. Clicks at
+Right before the press the box of the element is read once more, and if the page has moved
+it, the aim is taken again, once. A click can still miss an element that moves in the last
+few milliseconds or jumps away under the mouse. One that the page removes when it scrolls
+is an error.
+
+Chrome names the wrong place for a link in text set in columns and for everything in a
+frame under CSS zoom. Columns are corrected in the page itself, but not in a frame. Where
+nothing corrects the place, the reply says which element took the click. Clicks at
 coordinates go where they are told. Typing and selecting by index use no mouse.
 
 ## Links to other apps

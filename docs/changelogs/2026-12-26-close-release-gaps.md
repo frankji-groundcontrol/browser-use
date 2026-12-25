@@ -73,6 +73,10 @@ window on Linux and macOS for every push that changes `rust/`. The Python workfl
 
 ## Left open
 
+- `browser_click` by index scrolls to an element below the fold and uses the mouse. The build
+  before called `click()`, which reached three kinds that are lost now: a button that jumps
+  away under the mouse, one that the page moves within the last few milliseconds (both are
+  still reported as clicked), and one that the page removes when it scrolls (an error).
 - Two Chrome tests of the Python suite fail now and then on GitHub, one of them upstream
   too. Neither was changed.
 - Upstream's own `browser_use/repl/network_idle.py` has the logic that was wrong in our

@@ -29,7 +29,8 @@ const SPOTS: [f64; 5] = [0.5, 0.25, 0.75, 0.05, 0.95];
 
 /// What `hit`, the node at a point, is to `this`, the element to click. Its parts and its label
 /// click it. What it lies in gets the click when it takes no mouse itself, as an icon in a button,
-/// but the bare page does not count as such.
+/// but the bare page does not count as such. What comes later in the page and spans its whole box
+/// covers it, even if a round corner is free: the page may handle the click up there.
 const RELATION: &str = r#"function(hit) {
     hit = hit.nodeName ? hit : hit.element; // of a ::before
     const holds = (outer, node) => {
@@ -41,7 +42,11 @@ const RELATION: &str = r#"function(hit) {
         const control = hit.closest('a, button, input, select, textarea, label, summary, [role], [onclick], [tabindex]');
         return control && control !== this && holds(this, control) ? 'control' : 'element';
     }
-    return holds(hit, this) && !/^(html|body)$/i.test(hit.nodeName) ? 'around' : 'other';
+    if (holds(hit, this) && !/^(html|body)$/i.test(hit.nodeName) && getComputedStyle(this).pointerEvents === 'none')
+        return 'around';
+    const [box, over] = [this, hit].map(node => node.getBoundingClientRect());
+    return this.compareDocumentPosition(hit) === 4 && over.left <= box.left && over.top <= box.top
+        && over.right >= box.right && over.bottom >= box.bottom ? 'cover' : 'other';
 }"#;
 
 /// Chrome takes a page set in columns for one long column when it tells the quads of an element.
@@ -79,12 +84,15 @@ enum Met {
     /// A control inside the element, which does something of its own.
     Control,
     Around,
+    Cover,
     Other,
 }
 
 struct Spot {
     x: f64,
     y: f64,
+    /// The box of the element that it is in.
+    corners: Corners,
     /// The node there. If it is in a frame that the element is not in, that frame.
     hit: Option<(Met, BackendNodeId)>,
 }
@@ -98,26 +106,36 @@ impl Spot {
 impl BrowserPage {
     /// `None` when the element has no box, because it is hidden or gone.
     pub(crate) async fn aim(&self, backend_node_id: i64) -> Option<Aim> {
-        let node = self.node_object(backend_node_id).await.ok()?;
-        let id = BackendNodeId::new(backend_node_id);
-        let aim = self.aim_at(id, &node).await;
+        // What the last click held. Freeing it at the end would delay the press.
         self.release_objects().await;
-        aim
-    }
-
-    async fn aim_at(&self, id: BackendNodeId, node: &RemoteObjectId) -> Option<Aim> {
+        let node = &self.node_object(backend_node_id).await.ok()?;
+        let id = BackendNodeId::new(backend_node_id);
         let boxes = self.boxes(id, node).await?;
         let bounds = Rect::from_quad_points(boxes.first()?)?;
         if bounds.is_tiny() {
             return Some(Aim::Script);
         }
         let on_screen = !bounds.prefers_dom_click(self.viewport_size().await);
-        let Spot { x, y, hit } = self.free_spot(id, node, &boxes).await?;
+        let spot = async {
+            let spot = self.free_spot(id, node, &boxes).await?;
+            // A page that loads more when it scrolls may have moved the element by now.
+            let boxes = self.boxes(id, node).await?;
+            if boxes.contains(&spot.corners) {
+                return Some(spot);
+            }
+            self.free_spot(id, node, &boxes).await
+        };
+        let Some(Spot { x, y, hit, .. }) = spot.await else {
+            // A menu below the fold that closes when the page scrolls: `click()` still reaches it.
+            let attached = "function() { return this.isConnected }";
+            let attached = self.call_on(node, attached, &[]).await.ok()? == true;
+            return (attached && !on_screen).then_some(Aim::Script);
+        };
         Some(match hit {
             Some((Met::Element, _)) => Aim::At { x, y, taker: None },
             // Off the screen `click()` works, whatever covers the page or lies in the element.
             _ if !on_screen => Aim::Script,
-            Some((Met::Other, hit)) => Aim::At {
+            Some((Met::Other | Met::Cover, hit)) => Aim::At {
                 x,
                 y,
                 taker: Some(self.name(hit).await),
@@ -159,11 +177,16 @@ impl BrowserPage {
 
     /// The first of these spots where the mouse reaches the element, or else the first of all.
     async fn look(&self, node: &RemoteObjectId, boxes: &[Corners], spots: &[f64]) -> Option<Spot> {
-        let left = self.scroll_x().await.unwrap_or(0.0);
-        let top = self.scroll_y().await.unwrap_or(0.0);
+        // Not `scrollX` and `scrollY`: a phone can show a part of a page wider than its screen.
+        let [left, top] = self
+            .eval("[window.visualViewport.pageLeft, window.visualViewport.pageTop]")
+            .await
+            .ok()
+            .and_then(|result| result.into_value().ok())
+            .unwrap_or([0.0, 0.0]);
         let mut middle = None;
         let mut covers = Vec::new();
-        for (x, y) in points(boxes, spots) {
+        for (corners, x, y) in points(boxes, spots) {
             // Unlike the mouse this command counts from the top of the document, in whole pixels.
             // Half a pixel is rounded down, or it could leave a box that is one pixel wide.
             let (x, y) = ((x + left - 0.5).ceil(), (y + top - 0.5).ceil());
@@ -177,11 +200,12 @@ impl BrowserPage {
                 }
                 Err(_) => None,
             };
-            let spot = Spot { x, y, hit };
+            let corners = corners.clone();
+            let spot = Spot { x, y, corners, hit };
             match spot.hit {
                 Some((Met::Element, _)) => return Some(spot),
                 // Off the middle it would do something nobody asked for.
-                Some((Met::Control, _)) if middle.is_none() => return Some(spot),
+                Some((Met::Control | Met::Cover, _)) if middle.is_none() => return Some(spot),
                 _ => {
                     middle.get_or_insert(spot);
                 }
@@ -219,6 +243,7 @@ impl BrowserPage {
             "element" => Met::Element,
             "control" => Met::Control,
             "around" => Met::Around,
+            "cover" => Met::Cover,
             _ => Met::Other,
         })
     }
@@ -263,11 +288,14 @@ impl BrowserPage {
 }
 
 /// `spots` across and down each box.
-fn points(boxes: &[Corners], spots: &[f64]) -> Vec<(f64, f64)> {
+fn points<'a>(boxes: &'a [Corners], spots: &[f64]) -> Vec<(&'a Corners, f64, f64)> {
     let mut points = Vec::new();
     for corners in boxes {
         for down in spots {
-            points.extend(spots.iter().map(|along| point_in(corners, *along, *down)));
+            points.extend(spots.iter().map(|along| {
+                let (x, y) = point_in(corners, *along, *down);
+                (corners, x, y)
+            }));
         }
     }
     points

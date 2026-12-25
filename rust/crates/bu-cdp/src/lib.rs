@@ -1299,9 +1299,12 @@ impl BrowserPage {
     ///
     /// Returns what took the click instead, when something lies over all of the element.
     pub async fn click_backend_node_id(&self, backend_node_id: i64) -> Result<Option<String>> {
+        // Asked before aiming, because the press has to follow that at once.
+        let takes_input = self.require_input().await;
         match self.aim(backend_node_id).await {
             Some(Aim::At { x, y, taker }) => {
-                self.click_coordinates(x, y).await?;
+                takes_input?;
+                self.press_at(x, y).await?;
                 return Ok(taker);
             }
             Some(Aim::Script) => {}
@@ -1377,6 +1380,10 @@ impl BrowserPage {
     /// Dispatches a synthetic mouse click at viewport coordinates.
     pub async fn click_coordinates(&self, x: f64, y: f64) -> Result<()> {
         self.require_input().await?;
+        self.press_at(x, y).await
+    }
+
+    async fn press_at(&self, x: f64, y: f64) -> Result<()> {
         self.dispatch_mouse_event(DispatchMouseEventType::MousePressed, x, y)
             .await?;
         let released = self.dispatch_mouse_event(DispatchMouseEventType::MouseReleased, x, y);
