@@ -1,10 +1,16 @@
 # The Beta Rust Bridge & JSON-RPC Contract
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 `browser_use.beta` is a drop-in `Agent` that offloads the entire perceive→decide→act loop to a
 pre-existing native binary (`browser-use-terminal`), driving it over newline-framed JSON-RPC 2.0
 on stdio and reconstructing an `AgentHistoryList` from the event stream it emits. Everything in this
-file lives in [`browser_use/beta/service.py`](../../browser_use/beta/service.py) (~6800 LOC) with a
-lazy re-export shim in [`browser_use/beta/__init__.py`](../../browser_use/beta/__init__.py). This
+file lives in [`browser_use/beta/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/beta/service.py) (~6800 LOC) with a
+lazy re-export shim in [`browser_use/beta/__init__.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/beta/__init__.py). This
 doc treats the wire protocol as the authoritative spec any future Rust core must honor — it is the
 seam between today's Python orchestrator (layers 1–8, see [index.md](index.md)) and the Rust rewrite.
 

@@ -1,5 +1,11 @@
 # Cross-Cutting Services
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 The eight satellite subsystems that hang off the Agent/BrowserSession core but aren't part of the perceive→decide→act loop: token accounting, cloud sync + device-grant OAuth, the in-memory file VFS, the remote code sandbox, PostHog telemetry, remote skills, Gmail 2FA, and screenshot persistence. Each is a self-contained module under `browser_use/{tokens,sync,filesystem,sandbox,telemetry,skills,integrations,screenshots}/`; none touch CDP, and most are optional and network-facing.
 
 See [index.md](index.md) for the layer map. These services are wired in by the Agent orchestrator ([05-agent-control-loop.md](05-agent-control-loop.md)) and consume LLM usage records ([06-llm-provider-abstraction.md](06-llm-provider-abstraction.md)) and bus events ([02-event-bus-and-watchdogs.md](02-event-bus-and-watchdogs.md)).
@@ -8,11 +14,11 @@ See [index.md](index.md) for the layer map. These services are wired in by the A
 
 ## TokenCost: ainvoke monkeypatch + pricing cache
 
-[`browser_use/tokens/service.py`](../../browser_use/tokens/service.py) tracks per-invocation token usage and (optionally) dollar cost. The mechanism is a **runtime monkeypatch of each LLM's `ainvoke`**.
+[`browser_use/tokens/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tokens/service.py) tracks per-invocation token usage and (optionally) dollar cost. The mechanism is a **runtime monkeypatch of each LLM's `ainvoke`**.
 
 ### Registration & the wrapper
 
-`TokenCost.register_llm(llm: BaseChatModel) -> BaseChatModel` ([service.py:352](../../browser_use/tokens/service.py)) closes over the original bound method and swaps in a tracking wrapper:
+`TokenCost.register_llm(llm: BaseChatModel) -> BaseChatModel` ([service.py:352](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tokens/service.py)) closes over the original bound method and swaps in a tracking wrapper:
 
 ```python
 original_ainvoke = llm.ainvoke
@@ -31,11 +37,11 @@ object.__setattr__(llm, 'ainvoke', tracked_ainvoke)   # bypass Pydantic's frozen
 
 ### Pricing sources (checked in order)
 
-`get_model_pricing(model_name)` resolves a `ModelPricing` ([tokens/views.py](../../browser_use/tokens/views.py)) from a 4-tier cascade:
+`get_model_pricing(model_name)` resolves a `ModelPricing` ([tokens/views.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tokens/views.py)) from a 4-tier cascade:
 
-1. **`CUSTOM_MODEL_PRICING`** ([custom_pricing.py](../../browser_use/tokens/custom_pricing.py)) — hardcoded per-token prices for models LiteLLM doesn't list (e.g. `bu-1-0`).
-2. **OpenRouter** — if the id is `openrouter/…` / `openrouter-…` (`is_openrouter_pricing_model`), fetch from `https://openrouter.ai/api/v1/models` via [openrouter_pricing.py](../../browser_use/tokens/openrouter_pricing.py). OpenRouter publishes prices as **per-token strings**; a module-level dict cache (`_OPENROUTER_MODELS_CACHE`) holds them for 1 hour (`OPENROUTER_MODELS_CACHE_SECONDS`).
-3. **LiteLLM pricing file** — the bulk source, `model_prices_and_context_window.json` fetched from the BerriAI/litellm GitHub raw URL. `MODEL_TO_LITELLM` ([mappings.py](../../browser_use/tokens/mappings.py)) rewrites a handful of names (e.g. `gemini-flash-latest` → `gemini/gemini-flash-latest`) before lookup.
+1. **`CUSTOM_MODEL_PRICING`** ([custom_pricing.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tokens/custom_pricing.py)) — hardcoded per-token prices for models LiteLLM doesn't list (e.g. `bu-1-0`).
+2. **OpenRouter** — if the id is `openrouter/…` / `openrouter-…` (`is_openrouter_pricing_model`), fetch from `https://openrouter.ai/api/v1/models` via [openrouter_pricing.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tokens/openrouter_pricing.py). OpenRouter publishes prices as **per-token strings**; a module-level dict cache (`_OPENROUTER_MODELS_CACHE`) holds them for 1 hour (`OPENROUTER_MODELS_CACHE_SECONDS`).
+3. **LiteLLM pricing file** — the bulk source, `model_prices_and_context_window.json` fetched from the BerriAI/litellm GitHub raw URL. `MODEL_TO_LITELLM` ([mappings.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tokens/mappings.py)) rewrites a handful of names (e.g. `gemini-flash-latest` → `gemini/gemini-flash-latest`) before lookup.
 4. Fallback OpenRouter lookup for anything still unresolved.
 
 ### The on-disk cache
@@ -47,7 +53,7 @@ object.__setattr__(llm, 'ainvoke', tracked_ainvoke)   # bypass Pydantic's frozen
 
 ### Cost math gotchas
 
-`calculate_cost(model, usage: ChatInvokeUsage)` ([service.py:221](../../browser_use/tokens/service.py)) separates **uncached prompt tokens**, **cache-read** (`cache_read_input_token_cost`), and **cache-creation** tokens, with a distinct 5-minute vs 1-hour Anthropic cache-creation rate (`cache_creation_1h_input_token_cost` falling back to the 5m rate). A `usage.pricing_multiplier` (default 1.0) scales every term. `UsageSummary` recomputes costs record-by-record on demand rather than storing dollar figures, so a late pricing refresh retroactively re-prices history.
+`calculate_cost(model, usage: ChatInvokeUsage)` ([service.py:221](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tokens/service.py)) separates **uncached prompt tokens**, **cache-read** (`cache_read_input_token_cost`), and **cache-creation** tokens, with a distinct 5-minute vs 1-hour Anthropic cache-creation rate (`cache_creation_1h_input_token_cost` falling back to the 5m rate). A `usage.pricing_multiplier` (default 1.0) scales every term. `UsageSummary` recomputes costs record-by-record on demand rather than storing dollar figures, so a late pricing refresh retroactively re-prices history.
 
 ---
 
@@ -55,9 +61,9 @@ object.__setattr__(llm, 'ainvoke', tracked_ainvoke)   # bypass Pydantic's frozen
 
 [`browser_use/sync/`](../../browser_use/sync/) implements event forwarding to the Browser Use cloud plus the OAuth2 **Device Authorization Grant** (RFC 8628) used to obtain an API token from a headless CLI.
 
-> **Wiring status**: the `CloudSync` service and `DeviceAuthClient` are still present and importable (`from browser_use.sync import CloudSync`), but the Agent no longer instantiates them — `Agent.authenticate_cloud_sync()` ([agent/service.py:4025](../../browser_use/agent/service.py)) is now a stub that logs "Cloud sync has been removed" and returns `False`. The cloud **event models** in [`agent/cloud_events.py`](../../browser_use/agent/cloud_events.py) (`CreateAgentSessionEvent`, `UpdateAgentTaskEvent`, …) still exist and defensively guard `agent.cloud_sync` with `hasattr`. Document the module as the reusable primitive it is; treat the agent-level integration as dormant.
+> **Wiring status**: the `CloudSync` service and `DeviceAuthClient` are still present and importable (`from browser_use.sync import CloudSync`), but the Agent no longer instantiates them — `Agent.authenticate_cloud_sync()` ([agent/service.py:4025](../../browser_use/agent/service.py)) is now a stub that logs "Cloud sync has been removed" and returns `False`. The cloud **event models** in [`agent/cloud_events.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/cloud_events.py) (`CreateAgentSessionEvent`, `UpdateAgentTaskEvent`, …) still exist and defensively guard `agent.cloud_sync` with `hasattr`. Document the module as the reusable primitive it is; treat the agent-level integration as dormant.
 
-### CloudSync ([sync/service.py](../../browser_use/sync/service.py))
+### CloudSync ([sync/service.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/sync/service.py))
 
 `handle_event(event: BaseEvent)` is a bus handler that POSTs events to `{base_url}/api/v1/events` (batch of one). Behavior branches on auth:
 
@@ -67,7 +73,7 @@ object.__setattr__(llm, 'ainvoke', tracked_ainvoke)   # bypass Pydantic's frozen
 
 Every path swallows exceptions and logs at debug — cloud sync must never break a run. `device_id` is attached to each serialized event.
 
-### DeviceAuthClient ([sync/auth.py](../../browser_use/sync/auth.py))
+### DeviceAuthClient ([sync/auth.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/sync/auth.py))
 
 - **client_id** `'library'`, **scope** `'read write'`.
 - **Device id**: `get_or_create_device_id()` persists a `uuid7str()` at `BROWSER_USE_CONFIG_DIR/device_id` (the same file PostHog reads for its distinct id — see below).
@@ -81,7 +87,7 @@ Config knobs: `BROWSER_USE_CLOUD_SYNC` (defaults to `ANONYMIZED_TELEMETRY`), `BR
 
 ## FileSystem: in-memory VFS
 
-[`browser_use/filesystem/file_system.py`](../../browser_use/filesystem/file_system.py) is a typed, in-memory virtual file system the agent uses for scratch/output files (`write_file`, `read_file`, `append_file`, `replace_file_str`, `save_extracted_content`). It shadows a real directory on disk for durability but treats memory as the source of truth.
+[`browser_use/filesystem/file_system.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/filesystem/file_system.py) is a typed, in-memory virtual file system the agent uses for scratch/output files (`write_file`, `read_file`, `append_file`, `replace_file_str`, `save_extracted_content`). It shadows a real directory on disk for durability but treats memory as the source of truth.
 
 ### Layout & types
 
@@ -105,17 +111,17 @@ Config knobs: `BROWSER_USE_CLOUD_SYNC` (defaults to `ANONYMIZED_TELEMETRY`), `BR
 
 ## Remote sandbox over SSE
 
-[`browser_use/sandbox/sandbox.py`](../../browser_use/sandbox/sandbox.py) exposes an `@sandbox(...)` decorator that ships a local `async def task(browser: Browser, ...)` to `https://sandbox.api.browser-use.com/sandbox-stream` and streams execution back over **Server-Sent Events**. It is a remote-code-execution facade: the browser runs in the cloud, the function body runs there too, only params and results cross the wire.
+[`browser_use/sandbox/sandbox.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/sandbox/sandbox.py) exposes an `@sandbox(...)` decorator that ships a local `async def task(browser: Browser, ...)` to `https://sandbox.api.browser-use.com/sandbox-stream` and streams execution back over **Server-Sent Events**. It is a remote-code-execution facade: the browser runs in the cloud, the function body runs there too, only params and results cross the wire.
 
 ### How a function is teleported
 
-The decorator validates the first param is `browser: Browser`, then at call time ([sandbox.py:285](../../browser_use/sandbox/sandbox.py)):
+The decorator validates the first param is `browser: Browser`, then at call time ([sandbox.py:285](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/sandbox/sandbox.py)):
 
 1. **Param capture** — `_extract_all_params` gathers explicit args, `__closure__` freevars (expanding `self.__dict__`), and referenced `__globals__`. Everything is `cloudpickle.dumps`-ed and base64-encoded.
 2. **Source extraction** — `_get_function_source_without_decorator` re-parses the AST and strips decorators; `_get_imports_used_in_function` walks `co_names` + type annotations (recursing through `Union`, `Literal`, and Pydantic generics via `__pydantic_generic_metadata__`) to emit only the imports the body actually needs.
 3. **Codegen** — a wrapper module is synthesized that unpickles `_params`, injects closure/global vars at module scope, redefines the function, and exposes `async def run(browser)`. Both the code and pickled params are base64'd into the JSON payload alongside `cloud_profile_id`, `cloud_proxy_country_code`, `cloud_timeout`, and `env`.
 
-### SSE protocol ([sandbox/views.py](../../browser_use/sandbox/views.py))
+### SSE protocol ([sandbox/views.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/sandbox/views.py))
 
 `httpx.AsyncClient(timeout=1800).stream('POST', ...)` iterates `data: ` lines, each parsed by `SSEEvent.from_json` into a discriminated union over `SSEEventType`:
 
@@ -145,27 +151,27 @@ Auth is `X-API-Key: BROWSER_USE_API_KEY`. On completion, `_parse_with_type_annot
 
 ## Remote skills
 
-[`browser_use/skills/service.py`](../../browser_use/skills/service.py) `SkillService` fetches and executes pre-built "skills" (parameterized cloud automations) through the `browser_use_sdk.AsyncBrowserUse` client. This is distinct from the local *skill install* CLI in `skills/install.py`.
+[`browser_use/skills/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/skills/service.py) `SkillService` fetches and executes pre-built "skills" (parameterized cloud automations) through the `browser_use_sdk.AsyncBrowserUse` client. This is distinct from the local *skill install* CLI in `skills/install.py`.
 
 - Ctor takes `skill_ids: list[str | '*']` and an API key (`BROWSER_USE_API_KEY`). `async_init()` pages `list_skills(page_size=100, is_enabled=True)`; the `'*'` wildcard is **capped at the first 100** to avoid flooding the LLM's action space, while explicit ids paginate up to 5 pages until all are found. Only `status == 'finished'` skills are kept.
-- SDK `SkillResponse`s are wrapped in the local `Skill` model ([skills/views.py](../../browser_use/skills/views.py)), which exposes `parameters_pydantic(exclude_cookies=...)` and `output_type_pydantic` to synthesize Pydantic models from JSON parameter/output schemas — that's how a skill becomes a dynamic agent action ([agent/service.py:2561 `_register_skills_as_actions`](../../browser_use/agent/service.py)).
+- SDK `SkillResponse`s are wrapped in the local `Skill` model ([skills/views.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/skills/views.py)), which exposes `parameters_pydantic(exclude_cookies=...)` and `output_type_pydantic` to synthesize Pydantic models from JSON parameter/output schemas — that's how a skill becomes a dynamic agent action ([agent/service.py:2561 `_register_skills_as_actions`](../../browser_use/agent/service.py)).
 - `execute_skill(skill_id, parameters, cookies)` validates params against the skill's Pydantic schema, then **injects browser cookies into `type == 'cookie'` params**, raising `MissingCookieException` (with an obtain-it description) when a required cookie is absent. Returns the SDK `ExecuteSkillResponse`; API failures are caught and returned as a `success=False` response rather than raised.
 
 ---
 
 ## Gmail 2FA integration
 
-[`browser_use/integrations/gmail/`](../../browser_use/integrations/gmail/) lets the agent read OTP/2FA codes and magic links from Gmail.
+[`browser_use/integrations/gmail/`](https://github.com/frankji-groundcontrol/browser-use/tree/902978d29/browser_use/integrations/gmail) lets the agent read OTP/2FA codes and magic links from Gmail.
 
-- `GmailService` ([service.py](../../browser_use/integrations/gmail/service.py)) authenticates read-only (`scope gmail.readonly`) via one of two paths: a **direct `access_token`** (wraps it in `google.oauth2.credentials.Credentials`) or the **file-based `InstalledAppFlow`** — `run_local_server(port=8080, open_browser=True)` opens a browser consent flow, then caches the token JSON at `BROWSER_USE_CONFIG_DIR/gmail_token.json` (credentials at `gmail_credentials.json`). Expired tokens auto-refresh via the refresh token.
+- `GmailService` ([service.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/integrations/gmail/service.py)) authenticates read-only (`scope gmail.readonly`) via one of two paths: a **direct `access_token`** (wraps it in `google.oauth2.credentials.Credentials`) or the **file-based `InstalledAppFlow`** — `run_local_server(port=8080, open_browser=True)` opens a browser consent flow, then caches the token JSON at `BROWSER_USE_CONFIG_DIR/gmail_token.json` (credentials at `gmail_credentials.json`). Expired tokens auto-refresh via the refresh token.
 - `get_recent_emails(max_results, query, time_filter='1h')` prepends a `newer_than:` Gmail search operator and returns parsed `{subject, from, body, timestamp, …}` dicts; `_extract_body` base64url-decodes `text/plain` (falling back to `text/html`) across multipart payloads.
-- `register_gmail_actions(tools, gmail_service=None, access_token=None)` ([actions.py](../../browser_use/integrations/gmail/actions.py)) registers a single `get_recent_emails` action (keyword + `max_results`, hardwired to the **last 5 minutes**) onto a `Tools` registry, holding the service in a module-level global. Auth is lazy — the first action call triggers `authenticate()`. The action returns an `ActionResult` with `include_extracted_content_only_once=True` so the code isn't re-fed to the LLM every step.
+- `register_gmail_actions(tools, gmail_service=None, access_token=None)` ([actions.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/integrations/gmail/actions.py)) registers a single `get_recent_emails` action (keyword + `max_results`, hardwired to the **last 5 minutes**) onto a `Tools` registry, holding the service in a module-level global. Auth is lazy — the first action call triggers `authenticate()`. The action returns an `ActionResult` with `include_extracted_content_only_once=True` so the code isn't re-fed to the LLM every step.
 
 ---
 
 ## Screenshot persistence
 
-[`browser_use/screenshots/service.py`](../../browser_use/screenshots/service.py) `ScreenshotService` is a thin base64↔disk store, decoupling the (potentially large) screenshot blobs from the serialized agent history.
+[`browser_use/screenshots/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/screenshots/service.py) `ScreenshotService` is a thin base64↔disk store, decoupling the (potentially large) screenshot blobs from the serialized agent history.
 
 - Writes to `agent_directory/screenshots/step_<n>.png`; `store_screenshot(b64, step_number)` decodes and writes via `anyio` async file I/O, returning the path. History stores the **path**, not the bytes.
 - `get_screenshot(path) -> str | None` reloads and re-encodes to base64 on demand (e.g. for the LLM message or GIF assembly), returning `None` for missing files.

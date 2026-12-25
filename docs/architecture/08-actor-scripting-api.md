@@ -1,20 +1,26 @@
 # Actor: Imperative CDP Scripting Facade
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 The `actor` package is a Playwright-shaped, imperative wrapper over raw CDP that lets you drive a tab (or iframe) directly — `page.click`, `element.fill`, `mouse.scroll` — **without** touching the [event bus](02-event-bus-and-watchdogs.md) or the [Agent](05-agent-control-loop.md). It is keyed entirely on CDP identifiers (`targetId`, `sessionId`, `backendNodeId`), talks straight to the root `CDPClient`, and bridges back into the LLM stack only through two optional AI helpers.
 
-See the operator example in [`examples/custom-functions/actor_use.py`](../../examples/custom-functions/actor_use.py). Related layers: [CDP Transport & Session Management](01-cdp-transport-and-session-manager.md), [DOM Perception](03-dom-perception-pipeline.md), [LLM Provider Abstraction](06-llm-provider-abstraction.md); index at [index.md](index.md).
+See the operator example in [`examples/custom-functions/actor_use.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/examples/custom-functions/actor_use.py). Related layers: [CDP Transport & Session Management](01-cdp-transport-and-session-manager.md), [DOM Perception](03-dom-perception-pipeline.md), [LLM Provider Abstraction](06-llm-provider-abstraction.md); index at [index.md](index.md).
 
 ## File map
 
 | File | Role |
 | --- | --- |
-| [`browser_use/actor/page.py`](../../browser_use/actor/page.py) | `Page` — tab/iframe-level ops keyed by `targetId`; navigation, `evaluate`, screenshots, keyboard, AI helpers (564 lines). |
-| [`browser_use/actor/element.py`](../../browser_use/actor/element.py) | `Element` — node-level ops keyed by `backendNodeId`; the click/fill fallback ladders (1182 lines). |
-| [`browser_use/actor/mouse.py`](../../browser_use/actor/mouse.py) | `Mouse` — raw coordinate mouse + scroll ladder. |
-| [`browser_use/actor/utils.py`](../../browser_use/actor/utils.py) | `Utils.get_key_info` — key-name → `(code, windowsVirtualKeyCode)` table. |
-| [`browser_use/actor/__init__.py`](../../browser_use/actor/__init__.py) | Exports `Page`, `Element`, `Mouse`, `Utils`. |
+| [`browser_use/actor/page.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/page.py) | `Page` — tab/iframe-level ops keyed by `targetId`; navigation, `evaluate`, screenshots, keyboard, AI helpers (564 lines). |
+| [`browser_use/actor/element.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/element.py) | `Element` — node-level ops keyed by `backendNodeId`; the click/fill fallback ladders (1182 lines). |
+| [`browser_use/actor/mouse.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/mouse.py) | `Mouse` — raw coordinate mouse + scroll ladder. |
+| [`browser_use/actor/utils.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/utils.py) | `Utils.get_key_info` — key-name → `(code, windowsVirtualKeyCode)` table. |
+| [`browser_use/actor/__init__.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/__init__.py) | Exports `Page`, `Element`, `Mouse`, `Utils`. |
 
-The facade is minted from [`BrowserSession`](../../browser_use/browser/session.py): `new_page()`, `get_current_page()` / `must_get_current_page()`, `get_pages()`, `close_page()` (session.py lines 1312-1391). Each constructs `Page(self, target_id)` — the `BrowserSession` is passed in only to reach `browser_session.cdp_client`.
+The facade is minted from [`BrowserSession`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py): `new_page()`, `get_current_page()` / `must_get_current_page()`, `get_pages()`, `close_page()` (session.py lines 1312-1391). Each constructs `Page(self, target_id)` — the `BrowserSession` is passed in only to reach `browser_session.cdp_client`.
 
 ---
 
@@ -78,7 +84,7 @@ This is the intended contract: the actor is the escape hatch for imperative scri
 
 ## The fallback-ladder interaction pattern
 
-The signature actor idiom is a **degradation ladder**: try the most faithful CDP mechanism, silently catch, fall to a coarser one, and end at a JavaScript brute-force. `Element.click()` ([element.py](../../browser_use/actor/element.py) lines 93-351) is the canonical example — geometry acquisition descends four rungs:
+The signature actor idiom is a **degradation ladder**: try the most faithful CDP mechanism, silently catch, fall to a coarser one, and end at a JavaScript brute-force. `Element.click()` ([element.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/element.py) lines 93-351) is the canonical example — geometry acquisition descends four rungs:
 
 1. **`DOM.getContentQuads(backendNodeId)`** — best for inline/wrapped elements and multi-rect layouts; yields quad list.
 2. **`DOM.getBoxModel(backendNodeId)`** → take `model.content` (8 floats), reshape into one quad.
@@ -92,7 +98,7 @@ With quads in hand it computes the **largest viewport-visible quad** (intersecti
 - **Focus ladder** `_focus_element_simple`: `DOM.focus(backendNodeId)` → JS `this.focus()` → synthetic click at cached coordinates.
 - **Clear ladder** `_clear_text_field`: JS `this.select(); this.value=""` + dispatch `input`/`change` events (React-friendly), *verify* the value emptied, else triple-click + `Delete`.
 
-Then it types **character-by-character**, emitting the proper `keyDown` (no `text`) / `char` (with `text`) / `keyUp` triple per char, with an 18 ms inter-keystroke delay and `\n` mapped to a full Enter sequence. `Mouse.scroll()` ([mouse.py](../../browser_use/actor/mouse.py) lines 85-134) is the same shape: `Input.dispatchMouseEvent(mouseWheel)` → `Input.synthesizeScrollGesture` → JS `window.scrollBy`.
+Then it types **character-by-character**, emitting the proper `keyDown` (no `text`) / `char` (with `text`) / `keyUp` triple per char, with an 18 ms inter-keystroke delay and `\n` mapped to a full Enter sequence. `Mouse.scroll()` ([mouse.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/mouse.py) lines 85-134) is the same shape: `Input.dispatchMouseEvent(mouseWheel)` → `Input.synthesizeScrollGesture` → JS `window.scrollBy`.
 
 Other `Element` ops are single-rung: `hover`/`drag_to` dispatch mouse events off `get_bounding_box()`; `select_option` walks `DOM.requestChildNodes`/`describeNode` and clicks the matching `<option>`; `check` just delegates to `click`. `get_bounding_box()` derives an axis-aligned box from the `getBoxModel` content quad (min/max over the 4 corners) and returns `None` on any failure.
 
@@ -102,7 +108,7 @@ Other `Element` ops are single-rung: `hover`/`drag_to` dispatch mouse events off
 
 Both `Page.evaluate` and `Element.evaluate` take a **string** that must be an arrow function, and both stringify the return (`''` for `None`/undefined, `json.dumps` for dict/list, `str()` otherwise). But they compile it differently because they hit different CDP endpoints.
 
-**`Page.evaluate(page_function, *args)`** ([page.py](../../browser_use/actor/page.py) lines 103-190) targets `Runtime.evaluate`, which wants an *expression*, so it wraps the arrow in an IIFE:
+**`Page.evaluate(page_function, *args)`** ([page.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/page.py) lines 103-190) targets `Runtime.evaluate`, which wants an *expression*, so it wraps the arrow in an IIFE:
 
 ```python
 page_function = self._fix_javascript_string(page_function)          # strip Python-string artifacts
@@ -132,7 +138,7 @@ Args become `CallArgument(value=arg)` objects instead of inline JSON. Both raise
 Actor input builds its own US-keyboard model rather than leaning on CDP's `insertText`:
 
 - **`Page.press(key)`** parses `"Control+A"`-style combos, computes the modifier bitmask, presses modifiers, presses/releases the main key with modifiers, then releases modifiers in reverse — each via `Input.dispatchKeyEvent` with `code`/`windowsVirtualKeyCode` from `get_key_info`.
-- **`Utils.get_key_info(key)`** ([utils.py](../../browser_use/actor/utils.py)) is a ~130-entry table mapping key names to `(code, windowsVirtualKeyCode)` (nav, modifiers, F1–F24, numpad, OEM punctuation, media), with dynamic fallbacks for single alnum chars. Exposed both as a static method and a module-level function.
+- **`Utils.get_key_info(key)`** ([utils.py](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/actor/utils.py)) is a ~130-entry table mapping key names to `(code, windowsVirtualKeyCode)` (nav, modifiers, F1–F24, numpad, OEM punctuation, media), with dynamic fallbacks for single alnum chars. Exposed both as a static method and a module-level function.
 - **`Element._get_char_modifiers_and_vk` / `_get_key_code_for_char`** encode the shifted-symbol map (`!`→Digit1+Shift, `@`→Digit2+Shift, …) so typed characters produce physically plausible `keyCode`/`code`/modifier triples. There's even a Unicode guard: `'ß'.upper() == 'SS'` would break `ord()`, so it falls back to the original code point.
 
 This much machinery exists because sites gate on realistic `KeyboardEvent.code`/`keyCode`, not just the resulting text.
@@ -155,7 +161,7 @@ Three `Page` methods reach back across the bus-bypass into the perception + LLM 
 
 **`extract_content(prompt, structured_output: type[T], llm=None) -> T`** (lines 491-554) is the actor twin of the Tools `extract` action:
 
-1. `_extract_clean_markdown()` delegates to the shared [`extract_clean_markdown`](../../browser_use/dom/markdown_extractor.py) via the `dom_service`+`target_id` path (the same helper the Tools service uses via the `browser_session` path — one function, two call shapes, mutually exclusive args).
+1. `_extract_clean_markdown()` delegates to the shared [`extract_clean_markdown`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/markdown_extractor.py) via the `dom_service`+`target_id` path (the same helper the Tools service uses via the `browser_session` path — one function, two call shapes, mutually exclusive args).
 2. A structured-extraction system prompt + `<query>/<webpage_content>` user message go to `llm.ainvoke(..., output_format=structured_output)` under a 120 s `asyncio.wait_for`.
 3. Returns `response.completion` — the populated pydantic instance.
 

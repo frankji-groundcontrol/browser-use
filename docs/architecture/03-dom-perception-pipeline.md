@@ -1,23 +1,29 @@
 # DOM Perception: Three-Tree Fusion & Serialization
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 Layer 5 turns a live Chromium tab into a compact, LLM-legible list of interactive elements. It does this in two halves: `DomService` fires four CDP calls in parallel and **fuses** the DOM tree, the accessibility (AX) tree, and the DOMSnapshot layout tree into one `EnhancedDOMTreeNode` graph keyed by `backendNodeId`; then a 5-stage `DOMTreeSerializer` culls that graph down to the elements worth clicking and emits the `selector_map` whose keys the LLM addresses directly.
 
-Everything here lives in [`browser_use/dom/`](../../browser_use/dom/) and is driven by [`DOMWatchdog`](../../browser_use/browser/watchdogs/dom_watchdog.py) (see [02-event-bus-and-watchdogs.md](02-event-bus-and-watchdogs.md)). The output feeds the tools layer ([04-tools-and-action-registry.md](04-tools-and-action-registry.md)) and the agent loop ([05-agent-control-loop.md](05-agent-control-loop.md)).
+Everything here lives in [`browser_use/dom/`](../../browser_use/dom/) and is driven by [`DOMWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/dom_watchdog.py) (see [02-event-bus-and-watchdogs.md](02-event-bus-and-watchdogs.md)). The output feeds the tools layer ([04-tools-and-action-registry.md](04-tools-and-action-registry.md)) and the agent loop ([05-agent-control-loop.md](05-agent-control-loop.md)).
 
 ## The core contract: `selector_map` index == `backendNodeId`
 
-The single most important invariant in this subsystem. The serializer emits `SerializedDOMState(_root, selector_map)` where `selector_map: dict[int, EnhancedDOMTreeNode]` (`DOMSelectorMap` in [`views.py`](../../browser_use/dom/views.py)). The integer key **is the element's CDP `backendNodeId`**, not a dense 1..N counter:
+The single most important invariant in this subsystem. The serializer emits `SerializedDOMState(_root, selector_map)` where `selector_map: dict[int, EnhancedDOMTreeNode]` (`DOMSelectorMap` in [`views.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/views.py)). The integer key **is the element's CDP `backendNodeId`**, not a dense 1..N counter:
 
 ```python
 # serializer.py :: _assign_interactive_indices_and_mark_new_nodes
 self._selector_map[node.original_node.backend_node_id] = node.original_node
 ```
 
-The `[123]<button>` bracket the LLM sees is that backendNodeId. When the model returns `{"click": {"index": 123}}`, resolution is a dict lookup against the cached map — [`BrowserSession.get_dom_element_by_index`](../../browser_use/browser/session.py) just does `self._cached_selector_map[index]`. There is a vestigial `self._interactive_counter` incremented alongside, but it is no longer the key. This means indices are **stable across steps for unchanged elements** (a backendNodeId survives as long as the node does), which is what makes the `is_new` (`*`) marker meaningful.
+The `[123]<button>` bracket the LLM sees is that backendNodeId. When the model returns `{"click": {"index": 123}}`, resolution is a dict lookup against the cached map — [`BrowserSession.get_dom_element_by_index`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py) just does `self._cached_selector_map[index]`. There is a vestigial `self._interactive_counter` incremented alongside, but it is no longer the key. This means indices are **stable across steps for unchanged elements** (a backendNodeId survives as long as the node does), which is what makes the `is_new` (`*`) marker meaningful.
 
 ## Stage 0 — parallel CDP acquisition (`_get_all_trees`)
 
-[`DomService._get_all_trees`](../../browser_use/dom/service.py) gathers the raw material for one target. Four coroutines run under `asyncio.wait(timeout=10.0)` with a one-shot retry of any that time out (`timeout=2.0`), then a hard `TimeoutError` if anything still fails:
+[`DomService._get_all_trees`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/service.py) gathers the raw material for one target. Four coroutines run under `asyncio.wait(timeout=10.0)` with a one-shot retry of any that time out (`timeout=2.0`), then a hard `TimeoutError` if anything still fails:
 
 | Task | CDP call | Purpose |
 |---|---|---|
@@ -37,7 +43,7 @@ Gotcha: `snapshot['documents']` is truncated to `max_iframes` (default 100) to p
 
 ## Stage 1 — snapshot flattening (`build_snapshot_lookup`)
 
-[`enhanced_snapshot.py`](../../browser_use/dom/enhanced_snapshot.py) converts the columnar, string-interned DOMSnapshot into `dict[backendNodeId → EnhancedSnapshotNode]`. DOMSnapshot is a struct-of-arrays: node fields index into a shared `strings` table, and layout data is a *separate* parallel array joined by `layout['nodeIndex']`. Two micro-optimizations matter because this is the hot path:
+[`enhanced_snapshot.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/enhanced_snapshot.py) converts the columnar, string-interned DOMSnapshot into `dict[backendNodeId → EnhancedSnapshotNode]`. DOMSnapshot is a struct-of-arrays: node fields index into a shared `strings` table, and layout data is a *separate* parallel array joined by `layout['nodeIndex']`. Two micro-optimizations matter because this is the hot path:
 
 - `layout_index_map = {node_index → layout_idx}` (first occurrence wins) replaces an O(n²) reverse scan.
 - `is_clickable_set = set(nodes['isClickable']['index'])` — the raw CDP "rare boolean" is a `list[int]`; membership testing it per-node was the documented #1 bottleneck (**5 925 ms → 2 ms at 20k nodes**).
@@ -52,7 +58,7 @@ Only `REQUIRED_COMPUTED_STYLES` (9 properties: display, visibility, opacity, ove
 
 ## Stage 2 — three-tree fusion (`get_dom_tree` / `_construct_enhanced_node`)
 
-[`get_dom_tree`](../../browser_use/dom/service.py) builds two lookups — `ax_tree_lookup: dict[backendDOMNodeId → AXNode]` and the snapshot lookup — then recurses `DOM.getDocument`'s tree with the closure `_construct_enhanced_node`, producing one [`EnhancedDOMTreeNode`](../../browser_use/dom/views.py) per DOM node. Fusion is keyed on `backendNodeId`: for each DOM node it grafts on `ax_node = ax_tree_lookup.get(...)`, `snapshot_node = snapshot_lookup.get(...)`, and `has_js_click_listener = backend_node_id in js_click_listener_backend_ids`. The `nodeId → node` memo (`enhanced_dom_tree_node_lookup`) both dedupes and lets each child wire its `parent_node` (parents are always constructed first).
+[`get_dom_tree`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/service.py) builds two lookups — `ax_tree_lookup: dict[backendDOMNodeId → AXNode]` and the snapshot lookup — then recurses `DOM.getDocument`'s tree with the closure `_construct_enhanced_node`, producing one [`EnhancedDOMTreeNode`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/views.py) per DOM node. Fusion is keyed on `backendNodeId`: for each DOM node it grafts on `ax_node = ax_tree_lookup.get(...)`, `snapshot_node = snapshot_lookup.get(...)`, and `has_js_click_listener = backend_node_id in js_click_listener_backend_ids`. The `nodeId → node` memo (`enhanced_dom_tree_node_lookup`) both dedupes and lets each child wire its `parent_node` (parents are always constructed first).
 
 Key data-flow details:
 
@@ -83,13 +89,13 @@ Same-process iframes arrive inline via `pierce=True`. **OOPIFs** (out-of-process
 
 ## Stages 3–7 — the `DOMTreeSerializer` (5 passes)
 
-[`serialize_accessible_elements`](../../browser_use/dom/serializer/serializer.py) runs five passes over the fused tree, each timed into `timing_info`. Input: the `EnhancedDOMTreeNode` root. Output: `SerializedDOMState(_root: SimplifiedNode, selector_map)`.
+[`serialize_accessible_elements`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/serializer/serializer.py) runs five passes over the fused tree, each timed into `timing_info`. Input: the `EnhancedDOMTreeNode` root. Output: `SerializedDOMState(_root: SimplifiedNode, selector_map)`.
 
 ### Pass 1 — simplify (`_create_simplified_tree`)
 Recursively projects `EnhancedDOMTreeNode` → `SimplifiedNode` (a lighter node holding `original_node`, `children`, and flags: `should_display`, `is_interactive`, `is_new`, `ignored_by_paint_order`, `excluded_by_parent`, `is_shadow_host`, `is_compound_component`). It drops noise (`DISABLED_ELEMENTS` = script/style/head/meta/link/title, and all `SVG_ELEMENTS` decorative children), honors the escape hatch `data-browser-use-exclude[-{session_id}]="true"`, and keeps a node if it is **visible, scrollable, a shadow host, or has kept children**. Notable overrides that *force* inclusion of otherwise-invisible nodes: elements bearing `aria-*`/`pseudo` validation attributes, `input[type=file]` (Bootstrap hides these at opacity 0), and all shadow-host subtrees. This pass also synthesizes **compound components** (`_add_compound_components`): `<select>`, `<input type=range|number|color|file>`, `<details>`, `<audio>`, `<video>` get virtual child descriptors (e.g. a range slider gets `{role:slider, valuemin, valuemax}`; a select gets option counts + first-4 options + an inferred `format_hint`). Date/time inputs deliberately get *no* compound children (their ISO format is shown via placeholder instead).
 
 ### Pass 2 — paint-order cull (`PaintOrderRemover.calculate_paint_order`)
-[`paint_order.py`](../../browser_use/dom/serializer/paint_order.py) removes elements painted *underneath* opaque higher layers (e.g. a button behind a modal backdrop). Nodes are grouped by snapshot `paint_order` and processed **top layer first**; a `RectUnionPure` accumulates the covered region as a disjoint set of rectangles. Any node whose bounds are already fully covered is flagged `ignored_by_paint_order`. Translucent layers don't occlude: a rect is only *added* to the union if `background-color != rgba(0,0,0,0)` and `opacity >= 0.8`. Safety cap `_MAX_RECTS = 5000` — beyond it, `contains()` conservatively returns False (nothing hidden) to avoid exponential rect fragmentation on layer-heavy pages.
+[`paint_order.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/serializer/paint_order.py) removes elements painted *underneath* opaque higher layers (e.g. a button behind a modal backdrop). Nodes are grouped by snapshot `paint_order` and processed **top layer first**; a `RectUnionPure` accumulates the covered region as a disjoint set of rectangles. Any node whose bounds are already fully covered is flagged `ignored_by_paint_order`. Translucent layers don't occlude: a rect is only *added* to the union if `background-color != rgba(0,0,0,0)` and `opacity >= 0.8`. Safety cap `_MAX_RECTS = 5000` — beyond it, `contains()` conservatively returns False (nothing hidden) to avoid exponential rect fragmentation on layer-heavy pages.
 
 ### Pass 3 — optimize (`_optimize_tree`)
 Bottom-up prune of structural filler: a node survives only if it is visible, scrollable, a text node, a file input, or has surviving children. Collapses empty wrapper chains.
@@ -107,7 +113,7 @@ The pass that populates `selector_map`. For each non-excluded, non-paint-culled 
 `is_new` is set when a node's `backendNodeId` was absent from `previous_cached_state.selector_map` (or it's a fresh compound component), and renders as the `*` prefix.
 
 ### Interactivity oracle (`ClickableElementDetector.is_interactive`)
-[`clickable_elements.py`](../../browser_use/dom/serializer/clickable_elements.py) is a layered heuristic, short-circuiting on the first hit: JS click listener → large iframe (>100px) → search-affordance class/id/data-* → AX properties (`focusable/editable/checked/expanded/...`; `disabled`/`hidden` short-circuit to False) → semantic tags (`button/input/a/select/...`) → interactive attributes (`onclick`, `tabindex`, ...) → interactive `role` (HTML then AX) → icon-sized (10–50px) element with interactive attrs → `cursor:pointer` fallback. It explicitly excludes `html`/`body` and `label[for]` (to avoid double-activating the proxied input).
+[`clickable_elements.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/serializer/clickable_elements.py) is a layered heuristic, short-circuiting on the first hit: JS click listener → large iframe (>100px) → search-affordance class/id/data-* → AX properties (`focusable/editable/checked/expanded/...`; `disabled`/`hidden` short-circuit to False) → semantic tags (`button/input/a/select/...`) → interactive attributes (`onclick`, `tabindex`, ...) → interactive `role` (HTML then AX) → icon-sized (10–50px) element with interactive attrs → `cursor:pointer` fallback. It explicitly excludes `html`/`body` and `label[for]` (to avoid double-activating the proxied input).
 
 ## Text serialization (`serialize_tree`)
 
@@ -120,7 +126,7 @@ The pass that populates `selector_map`. For each non-excluded, non-paint-culled 
 |scroll element|<div />  (2.3 pages below)
 ```
 
-`_build_attributes_string` filters to `DEFAULT_INCLUDE_ATTRIBUTES`, injects HTML5 date/time **format hints** (`format=YYYY-MM-DD`), pulls the *live* field value from the AX tree (`valuetext`/`value` — the DOM attribute lags typed input), collapses attributes that duplicate the role/text, and **hard-blocks `<input type=password>` values** from ever entering the snapshot (prompt-injection exfiltration guard). SVG subtrees render as a single collapsed `<svg ... /> <!-- content collapsed -->`. `eval_representation` is a sibling serializer ([`eval_serializer.py`](../../browser_use/dom/serializer/eval_serializer.py)) for judge/eval contexts that keeps structure but omits indices.
+`_build_attributes_string` filters to `DEFAULT_INCLUDE_ATTRIBUTES`, injects HTML5 date/time **format hints** (`format=YYYY-MM-DD`), pulls the *live* field value from the AX tree (`valuetext`/`value` — the DOM attribute lags typed input), collapses attributes that duplicate the role/text, and **hard-blocks `<input type=password>` values** from ever entering the snapshot (prompt-injection exfiltration guard). SVG subtrees render as a single collapsed `<svg ... /> <!-- content collapsed -->`. `eval_representation` is a sibling serializer ([`eval_serializer.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/serializer/eval_serializer.py)) for judge/eval contexts that keeps structure but omits indices.
 
 ## Element hashing & `MatchLevel` (history replay)
 
@@ -129,7 +135,7 @@ To re-run a recorded action after the DOM has changed, backendNodeId is useless 
 - `__hash__` / `element_hash` — SHA-256 over all `STATIC_ATTRIBUTES` (first 16 hex → int).
 - `compute_stable_hash` — same, but `class` is passed through `filter_dynamic_classes`, dropping transient state tokens (`focus/hover/active/open/...` in `DYNAMIC_CLASS_PATTERNS`).
 
-At save time, [`DOMInteractedElement.load_from_enhanced_dom_tree`](../../browser_use/dom/views.py) snapshots `element_hash`, `stable_hash`, `xpath`, and `ax_name`. On replay, [`Agent._update_action_indices`](../../browser_use/agent/service.py) cascades the [`MatchLevel`](../../browser_use/dom/views.py) enum against the *current* selector_map, taking the first hit: **EXACT** (element_hash) → **STABLE** (stable_hash) → **XPATH** (structural path, breaks at shadow/iframe boundaries) → **AX_NAME** (node name + accessible name; robust to SPA re-renders) → **ATTRIBUTE** (unique `name`/`id`/`aria-label`, for legacy history without `stable_hash`). No match → the action is dropped. A `TODO` in `__hash__` notes the intent to migrate to `backendNodeId + sessionId`, which the live path already uses.
+At save time, [`DOMInteractedElement.load_from_enhanced_dom_tree`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/views.py) snapshots `element_hash`, `stable_hash`, `xpath`, and `ax_name`. On replay, [`Agent._update_action_indices`](../../browser_use/agent/service.py) cascades the [`MatchLevel`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/dom/views.py) enum against the *current* selector_map, taking the first hit: **EXACT** (element_hash) → **STABLE** (stable_hash) → **XPATH** (structural path, breaks at shadow/iframe boundaries) → **AX_NAME** (node name + accessible name; robust to SPA re-renders) → **ATTRIBUTE** (unique `name`/`id`/`aria-label`, for legacy history without `stable_hash`). No match → the action is dropped. A `TODO` in `__hash__` notes the intent to migrate to `backendNodeId + sessionId`, which the live path already uses.
 
 ## Invariants & gotchas
 

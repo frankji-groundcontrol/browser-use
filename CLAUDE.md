@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Browser-Use is an async python >= 3.11 library that implements AI browser driver abilities using LLMs + CDP (Chrome DevTools Protocol). The core architecture enables AI agents to autonomously navigate web pages, interact with elements, and complete complex tasks by processing HTML and making LLM-driven decisions.
+This fork's product is `browser-use-rs`, a Rust MCP server and agent under [`rust/`](rust/README.md). The Python tree is upstream browser-use 1.0, merged unmodified except for a few [fork policies](docs/architecture/13-python-1-0-engine.md#fork-policies-on-top-of-upstream): an agent that writes Python in a persistent REPL over raw CDP.
 
 ## Documentation
 
@@ -58,14 +58,11 @@ and applying upstream's content change to the corresponding page under
 
 ## Architecture
 
-Browser-Use drives Chromium over CDP from an event-driven core: a
-`BrowserSession` owns the CDP connection and coordinates watchdog services on a
-`bubus` event bus, while the `Agent` runs the perceive-decide-act loop against an
-LLM. The full subsystem map, with source citations, is in
-[`docs/architecture/`](docs/architecture/index.md) — start at
-[00 — System Overview](docs/architecture/00-system-overview.md). The deployed
-MCP server is the Rust reimplementation,
-[12 — `browser-use-rs`](docs/architecture/12-rust-implementation.md).
+The deployed MCP server is the Rust implementation,
+[12 — `browser-use-rs`](docs/architecture/12-rust-implementation.md). Upstream's
+current Python engine is [13 — Python 1.0](docs/architecture/13-python-1-0-engine.md).
+Pages 00–11 are historical: they describe the 0.x Python design the Rust port was
+modelled on. Start at the [index](docs/architecture/index.md).
 
 ## Commands and code style
 
@@ -73,10 +70,10 @@ Setup, test, and quality-gate commands: [developer guide](docs/usage/developers/
 Style contract, CDP usage, test rules, and the change workflow:
 [Python code style and change workflow](docs/practices/2026-08-26-python-code-style-and-change-workflow.md).
 
-Short version: `uv` not `pip`; async Python; **tabs**; modern typing; logic in
-`service.py`, models in `views.py`, events in `events.py`; never mock anything
-but the LLM; never use real remote URLs in tests. Run
-`uv run pytest -vxs tests/ci` and `uv run pyright`.
+Short version for Python: `uv` not `pip`; **tabs**; modern typing; a scripted
+model instead of a provider; never call paid APIs or real remote URLs in tests.
+Run `uv run pytest tests/ci`, `uv run ruff check` and `uv run pyright`. For Rust,
+see the gates in [deploying `browser-use-rs`](docs/practices/deploy-browser-use-rs.md).
 
 ## Library documentation
 

@@ -1,5 +1,11 @@
 # The bubus Event Bus & Watchdog Services
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 The control plane of a `BrowserSession` is an in-process async event bus (the third-party [`bubus`](https://github.com/browser-use/bubus) library) over which ~14 single-responsibility **watchdog** services react to typed events. The bus doubles as an RPC mechanism: some events carry a typed return value that the dispatcher `await`s, so "take a screenshot" or "give me the browser state" is a `dispatch()` + `await event.event_result()` round-trip rather than a direct method call.
 
 This layer sits *above* the raw CDP transport ([`01-cdp-transport-and-session-manager.md`](01-cdp-transport-and-session-manager.md)) and *below* the Tools/Agent layers ([`04-tools-and-action-registry.md`](04-tools-and-action-registry.md), [`05-agent-control-loop.md`](05-agent-control-loop.md)). See the [index](index.md) for the full set.
@@ -14,7 +20,7 @@ The library lives outside this repo (a pinned dependency), but its behavior is l
 
 ## The event model: `BaseEvent[T]`
 
-Every browser event subclasses `BaseEvent[T]`, where `T` is the *result type* returned by handlers. Defined in [`browser_use/browser/events.py`](../../browser_use/browser/events.py):
+Every browser event subclasses `BaseEvent[T]`, where `T` is the *result type* returned by handlers. Defined in [`browser_use/browser/events.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/events.py):
 
 ```python
 class ScreenshotEvent(BaseEvent[str]): ...                       # handler returns a base64 str
@@ -46,7 +52,7 @@ Processing is **serial across events, parallel-or-serial across handlers**:
 
 ## RPC-over-bus: `event_result()` and friends
 
-The RPC pattern is: dispatch a typed event, await its result. From [`browser_use/browser/session.py`](../../browser_use/browser/session.py) (`get_browser_state_summary`):
+The RPC pattern is: dispatch a typed event, await its result. From [`browser_use/browser/session.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py) (`get_browser_state_summary`):
 
 ```python
 event = self.event_bus.dispatch(BrowserStateRequestEvent(include_dom=True, ...))
@@ -79,13 +85,13 @@ This causal tree is what powers the "↲ triggered by … / ⤴ returned to …"
 
 ## `ResilientEventBus`
 
-`BrowserSession.event_bus` defaults to `ResilientEventBus` ([`browser_use/browser/session.py`](../../browser_use/browser/session.py), ~line 106), a thin subclass whose only job is to make `step()`/`wait_until_idle()` **no-op** when the bus's async primitives (`_on_idle`, `event_queue`) have been nulled out. `Agent.close()` tears down a `keep_alive` session's bus to release the event loop; on a warm-Lambda resume the worker may `step()` it before a `dispatch()` restarts it, and stock bubus would assert `_start() must be called before step()` (regression ENG-5280). The subclass also preserves the `EventBus_<suffix>` naming convention bubus would otherwise derive from the class name.
+`BrowserSession.event_bus` defaults to `ResilientEventBus` ([`browser_use/browser/session.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py), ~line 106), a thin subclass whose only job is to make `step()`/`wait_until_idle()` **no-op** when the bus's async primitives (`_on_idle`, `event_queue`) have been nulled out. `Agent.close()` tears down a `keep_alive` session's bus to release the event loop; on a warm-Lambda resume the worker may `step()` it before a `dispatch()` restarts it, and stock bubus would assert `_start() must be called before step()` (regression ENG-5280). The subclass also preserves the `EventBus_<suffix>` naming convention bubus would otherwise derive from the class name.
 
 ---
 
 ## `BaseWatchdog`: reflection-based registration
 
-All watchdogs subclass `BaseWatchdog` ([`browser_use/browser/watchdog_base.py`](../../browser_use/browser/watchdog_base.py)), a pydantic model holding two dependencies: `event_bus: EventBus` and `browser_session: BrowserSession`. They declare two class vars for documentation/enforcement:
+All watchdogs subclass `BaseWatchdog` ([`browser_use/browser/watchdog_base.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdog_base.py)), a pydantic model holding two dependencies: `event_bus: EventBus` and `browser_session: BrowserSession`. They declare two class vars for documentation/enforcement:
 
 ```python
 LISTENS_TO: ClassVar[list[type[BaseEvent]]]   # events this watchdog handles
@@ -112,26 +118,26 @@ Fourteen `BaseWatchdog` subclasses exist in [`browser_use/browser/watchdogs/`](.
 
 | Watchdog | LISTENS_TO | EMITS | Responsibility |
 |---|---|---|---|
-| [`LocalBrowserWatchdog`](../../browser_use/browser/watchdogs/local_browser_watchdog.py) | BrowserLaunch, BrowserKill, BrowserStop | — | Spawns/kills the local Chromium subprocess; returns `BrowserLaunchResult(cdp_url=…)` |
-| [`SecurityWatchdog`](../../browser_use/browser/watchdogs/security_watchdog.py) | NavigateToUrl, NavigationComplete, TabCreated | BrowserError | Enforces `allowed_domains`/`prohibited_domains` |
-| [`AboutBlankWatchdog`](../../browser_use/browser/watchdogs/aboutblank_watchdog.py) | BrowserStop, BrowserStopped, TabCreated, TabClosed | NavigateToUrl, CloseTab, AboutBlankDVDScreensaverShown | Keeps ≥1 about:blank tab; DVD animation |
-| [`DownloadsWatchdog`](../../browser_use/browser/watchdogs/downloads_watchdog.py) | BrowserLaunch, BrowserStateRequest, BrowserStopped, TabCreated, TabClosed, NavigationComplete | DownloadStarted, DownloadProgress, FileDownloaded | PDF auto-download, CDP + network download capture |
-| [`StorageStateWatchdog`](../../browser_use/browser/watchdogs/storage_state_watchdog.py) | BrowserConnected, BrowserStop, SaveStorageState, LoadStorageState | StorageStateSaved, StorageStateLoaded | Cookie/localStorage persistence |
-| [`PopupsWatchdog`](../../browser_use/browser/watchdogs/popups_watchdog.py) | TabCreated | — | Auto-accepts/dismisses JS dialogs (alert/confirm/prompt/beforeunload) |
-| [`PermissionsWatchdog`](../../browser_use/browser/watchdogs/permissions_watchdog.py) | BrowserConnected | — | Grants browser permissions (clipboard, camera, …) |
-| [`DefaultActionWatchdog`](../../browser_use/browser/watchdogs/default_action_watchdog.py) | Click/Type/Scroll/GoBack/GoForward/Refresh/Wait/SendKeys/UploadFile/ScrollToText/… | — | The bulk of interaction actions |
-| [`ScreenshotWatchdog`](../../browser_use/browser/watchdogs/screenshot_watchdog.py) | ScreenshotEvent | — | Returns base64 screenshot (RPC) |
-| [`DOMWatchdog`](../../browser_use/browser/watchdogs/dom_watchdog.py) | TabCreated, BrowserStateRequest | BrowserError | Builds the DOM tree + `BrowserStateSummary` (RPC); see [`03-dom-perception-pipeline.md`](03-dom-perception-pipeline.md) |
-| [`RecordingWatchdog`](../../browser_use/browser/watchdogs/recording_watchdog.py) | BrowserConnected, BrowserStop, AgentFocusChanged | — | Video (screencast) recording |
-| [`HarRecordingWatchdog`](../../browser_use/browser/watchdogs/har_recording_watchdog.py) | BrowserConnected, BrowserStop | — | HAR network capture |
-| [`CaptchaWatchdog`](../../browser_use/browser/watchdogs/captcha_watchdog.py) | BrowserConnected, BrowserStopped | CaptchaSolverStarted, CaptchaSolverFinished | Bridges proxy captcha-solver CDP events |
-| [`CrashWatchdog`](../../browser_use/browser/watchdogs/crash_watchdog.py) *(disabled)* | (target crash / network hang) | BrowserError | Detects target crashes + hung requests |
+| [`LocalBrowserWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/local_browser_watchdog.py) | BrowserLaunch, BrowserKill, BrowserStop | — | Spawns/kills the local Chromium subprocess; returns `BrowserLaunchResult(cdp_url=…)` |
+| [`SecurityWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/security_watchdog.py) | NavigateToUrl, NavigationComplete, TabCreated | BrowserError | Enforces `allowed_domains`/`prohibited_domains` |
+| [`AboutBlankWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/aboutblank_watchdog.py) | BrowserStop, BrowserStopped, TabCreated, TabClosed | NavigateToUrl, CloseTab, AboutBlankDVDScreensaverShown | Keeps ≥1 about:blank tab; DVD animation |
+| [`DownloadsWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/downloads_watchdog.py) | BrowserLaunch, BrowserStateRequest, BrowserStopped, TabCreated, TabClosed, NavigationComplete | DownloadStarted, DownloadProgress, FileDownloaded | PDF auto-download, CDP + network download capture |
+| [`StorageStateWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/storage_state_watchdog.py) | BrowserConnected, BrowserStop, SaveStorageState, LoadStorageState | StorageStateSaved, StorageStateLoaded | Cookie/localStorage persistence |
+| [`PopupsWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/popups_watchdog.py) | TabCreated | — | Auto-accepts/dismisses JS dialogs (alert/confirm/prompt/beforeunload) |
+| [`PermissionsWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/permissions_watchdog.py) | BrowserConnected | — | Grants browser permissions (clipboard, camera, …) |
+| [`DefaultActionWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/default_action_watchdog.py) | Click/Type/Scroll/GoBack/GoForward/Refresh/Wait/SendKeys/UploadFile/ScrollToText/… | — | The bulk of interaction actions |
+| [`ScreenshotWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/screenshot_watchdog.py) | ScreenshotEvent | — | Returns base64 screenshot (RPC) |
+| [`DOMWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/dom_watchdog.py) | TabCreated, BrowserStateRequest | BrowserError | Builds the DOM tree + `BrowserStateSummary` (RPC); see [`03-dom-perception-pipeline.md`](03-dom-perception-pipeline.md) |
+| [`RecordingWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/recording_watchdog.py) | BrowserConnected, BrowserStop, AgentFocusChanged | — | Video (screencast) recording |
+| [`HarRecordingWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/har_recording_watchdog.py) | BrowserConnected, BrowserStop | — | HAR network capture |
+| [`CaptchaWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/captcha_watchdog.py) | BrowserConnected, BrowserStopped | CaptchaSolverStarted, CaptchaSolverFinished | Bridges proxy captcha-solver CDP events |
+| [`CrashWatchdog`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/crash_watchdog.py) *(disabled)* | (target crash / network hang) | BrowserError | Detects target crashes + hung requests |
 
 Note: `DefaultActionWatchdog` declares no `LISTENS_TO`, relying purely on the `on_<Event>` reflection to register its ~dozen handlers.
 
 ## The raw-CDP-callback → bubus bridge
 
-CDP is push-based: Chrome fires protocol events (`Browser.downloadWillBegin`, `Target.targetCrashed`, `Page.javascriptDialogOpening`, …) into the multiplexed WebSocket. Watchdogs subscribe to these with cdp-use's `cdp_client.register.<Domain>.<event>(callback)` (**not** bubus's `on`), then translate the raw callback into a bus `dispatch()`. Example from [`downloads_watchdog.py`](../../browser_use/browser/watchdogs/downloads_watchdog.py):
+CDP is push-based: Chrome fires protocol events (`Browser.downloadWillBegin`, `Target.targetCrashed`, `Page.javascriptDialogOpening`, …) into the multiplexed WebSocket. Watchdogs subscribe to these with cdp-use's `cdp_client.register.<Domain>.<event>(callback)` (**not** bubus's `on`), then translate the raw callback into a bus `dispatch()`. Example from [`downloads_watchdog.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/downloads_watchdog.py):
 
 ```python
 cdp_client.register.Browser.downloadWillBegin(download_will_begin_handler)
@@ -140,7 +146,7 @@ cdp_client.register.Browser.downloadProgress(download_progress_handler)
 self.event_bus.dispatch(FileDownloadedEvent(guid=guid, url=..., path=..., ...))
 ```
 
-Same pattern in [`crash_watchdog.py`](../../browser_use/browser/watchdogs/crash_watchdog.py) (`register.Target.targetCrashed`), [`popups_watchdog.py`](../../browser_use/browser/watchdogs/popups_watchdog.py) (`register.Page.javascriptDialogOpening`), and [`captcha_watchdog.py`](../../browser_use/browser/watchdogs/captcha_watchdog.py) (`register.BrowserUse.captchaSolver*`). This bridge is the boundary between the raw CDP plane and the bubus control plane: external CDP callbacks are the *sources* of many events, while agent/tool `dispatch()` calls are the other source. Session-lifecycle CDP callbacks (WebSocket drop → reconnect) similarly dispatch `BrowserReconnectingEvent`/`BrowserReconnectedEvent`/`BrowserErrorEvent` (see `_attach_ws_drop_callback` and the reconnect loop in [`session.py`](../../browser_use/browser/session.py)).
+Same pattern in [`crash_watchdog.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/crash_watchdog.py) (`register.Target.targetCrashed`), [`popups_watchdog.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/popups_watchdog.py) (`register.Page.javascriptDialogOpening`), and [`captcha_watchdog.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdogs/captcha_watchdog.py) (`register.BrowserUse.captchaSolver*`). This bridge is the boundary between the raw CDP plane and the bubus control plane: external CDP callbacks are the *sources* of many events, while agent/tool `dispatch()` calls are the other source. Session-lifecycle CDP callbacks (WebSocket drop → reconnect) similarly dispatch `BrowserReconnectingEvent`/`BrowserReconnectedEvent`/`BrowserErrorEvent` (see `_attach_ws_drop_callback` and the reconnect loop in [`session.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py)).
 
 ## Invariants & gotchas
 

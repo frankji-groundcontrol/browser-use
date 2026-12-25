@@ -1,5 +1,11 @@
 # MCP Server & Client Integration
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 browser-use speaks the [Model Context Protocol](https://modelcontextprotocol.io) in **both directions**: as a *server* it exposes 16 browser-automation tools over stdio JSON-RPC so an external agent (Claude Desktop, Claude Code, Codex) can drive a real Chromium; as a *client* it connects to arbitrary external MCP servers and folds their tools into the local action [Registry](04-tools-and-action-registry.md) so the browser-use Agent can call them. Both halves live in [`browser_use/mcp/`](../../browser_use/mcp/) and are thin adapters over the official `mcp` Python SDK.
 
 See the operator-facing walkthrough in [usage/tools/mcp-multi-agent-setup.md](../usage/tools/mcp-multi-agent-setup.md). For the sibling layers this glues together, see [Tools & Action Registry](04-tools-and-action-registry.md), [Agent Control Loop](05-agent-control-loop.md), and the [event bus](02-event-bus-and-watchdogs.md); index at [index.md](index.md).
@@ -8,12 +14,12 @@ See the operator-facing walkthrough in [usage/tools/mcp-multi-agent-setup.md](..
 
 | File | Role |
 | --- | --- |
-| [`server.py`](../../browser_use/mcp/server.py) | `BrowserUseServer` — the 16-tool stdio server (1287 lines). |
-| [`client.py`](../../browser_use/mcp/client.py) | `MCPClient` — canonical external-server client; JSON-Schema→pydantic action registration. |
-| [`controller.py`](../../browser_use/mcp/controller.py) | `MCPToolWrapper` — older/simpler client variant (`register_mcp_tools` helper). |
+| [`server.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/server.py) | `BrowserUseServer` — the 16-tool stdio server (1287 lines). |
+| [`client.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/client.py) | `MCPClient` — canonical external-server client; JSON-Schema→pydantic action registration. |
+| [`controller.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/controller.py) | `MCPToolWrapper` — older/simpler client variant (`register_mcp_tools` helper). |
 | [`__main__.py`](../../browser_use/mcp/__main__.py) | `python -m browser_use.mcp` → `server.main()`. |
 | [`__init__.py`](../../browser_use/mcp/__init__.py) | Exports `MCPClient`, `MCPToolWrapper`; lazy-imports `BrowserUseServer`. |
-| [`manifest.json`](../../browser_use/mcp/manifest.json) | Anthropic DXT descriptor (Claude Desktop one-click install, `user_config` schema). |
+| [`manifest.json`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/manifest.json) | Anthropic DXT descriptor (Claude Desktop one-click install, `user_config` schema). |
 
 Entry point: `browser-use --mcp` → [`cli.py`](../../browser_use/cli.py) `_run_mcp_server()` → `asyncio.run(server.main())`.
 
@@ -112,7 +118,7 @@ MCP stdio framing **owns stdout** — one stray log line or `print` corrupts the
 
 The mirror image: discover an external server's tools and register each as a native browser-use action so the Agent can invoke them exactly like `click`/`type`.
 
-### `MCPClient` ([`client.py`](../../browser_use/mcp/client.py))
+### `MCPClient` ([`client.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/client.py))
 
 ```python
 MCPClient(server_name, command, args=None, env=None)
@@ -140,7 +146,7 @@ registry.action(description=description, param_model=param_model, domains=domain
 
 `_format_mcp_result` normalises the SDK's response (`result.content` list/scalar, bare list, or `str`), pulling `.text` off each content item and `\n`-joining. On success the action returns `ActionResult(extracted_content=…, long_term_memory=f"Used MCP tool '{tool.name}' from {self.server_name}", include_extracted_content_only_once=True)`; on failure `ActionResult(error=…, success=False)`. `is_browser_tool`/`domains` are computed but currently inert (`domains` stays `None`) — a vestige of the removed `page_filter`.
 
-### `MCPToolWrapper` ([`controller.py`](../../browser_use/mcp/controller.py))
+### `MCPToolWrapper` ([`controller.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/controller.py))
 
 The older sibling, reachable via `register_mcp_tools(registry, mcp_command, mcp_args)`. Same JSON-Schema→pydantic idea, but: a flat type map (no recursion into nested objects/arrays), a `**kwargs` wrapper that strips injected specials (`browser_session`, `page_extraction_llm`, `file_system`, …) before calling the tool, and — critically — `connect()` opens `stdio_client`/`ClientSession` **inline** and then `await self._keep_session_alive()`, so `connect()` never returns until shutdown. Its own docstring flags this ("you'd want to manage this lifecycle better"). Prefer `MCPClient` for new code.
 

@@ -1,6 +1,12 @@
 # CDP Transport & Session Management
 
-The bottom layer of browser-use: a single multiplexed WebSocket to Chromium (via [cdp-use](https://github.com/browser-use/cdp-use)), wrapped for per-request timeout, plus a [`SessionManager`](../../browser_use/browser/session_manager.py) that is the single source of truth for every CDP target and session. Everything above it — watchdogs, DOM perception, tools, the agent — reaches the browser through this plane. See the [index](index.md) and the [system overview](00-system-overview.md) for how the layers stack.
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
+The bottom layer of browser-use: a single multiplexed WebSocket to Chromium (via [cdp-use](https://github.com/browser-use/cdp-use)), wrapped for per-request timeout, plus a [`SessionManager`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session_manager.py) that is the single source of truth for every CDP target and session. Everything above it — watchdogs, DOM perception, tools, the agent — reaches the browser through this plane. See the [index](index.md) and the [system overview](00-system-overview.md) for how the layers stack.
 
 ## The cdp-use send / register facades
 
@@ -9,13 +15,13 @@ cdp-use is a thin, fully-typed wrapper over the raw CDP WebSocket. All CDP traff
 - **Commands:** `await cdp_client.send.<Domain>.<method>(params=..., session_id=...)` — e.g. `cdp_client.send.Target.setAutoAttach(params={...}, session_id=sid)`. Each call awaits a future that resolves only when Chromium returns a response frame with the matching request id.
 - **Events:** `cdp_client.register.<Domain>.<eventName>(callback)` — e.g. `cdp_client.register.Target.attachedToTarget(on_attached)`. Note this is `register.`, **not** `cdp_client.on(...)` (which does not exist).
 
-CDP event callbacks are **synchronous** (a cdp-use requirement), so handlers that need to do async work spawn a task rather than blocking the reader. Throughout [`session_manager.py`](../../browser_use/browser/session_manager.py) this is done with `create_task_with_error_handling(...)` — see `on_attached` / `on_detached` / `on_target_info_changed` in `start_monitoring()`.
+CDP event callbacks are **synchronous** (a cdp-use requirement), so handlers that need to do async work spawn a task rather than blocking the reader. Throughout [`session_manager.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session_manager.py) this is done with `create_task_with_error_handling(...)` — see `on_attached` / `on_detached` / `on_target_info_changed` in `start_monitoring()`.
 
-cdp-use only owns the socket, framing, and request/response correlation. **All** session bookkeeping, target lifecycle, reconnection, and focus tracking live in browser-use ([`session.py`](../../browser_use/browser/session.py) + [`session_manager.py`](../../browser_use/browser/session_manager.py)).
+cdp-use only owns the socket, framing, and request/response correlation. **All** session bookkeeping, target lifecycle, reconnection, and focus tracking live in browser-use ([`session.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py) + [`session_manager.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session_manager.py)).
 
 ## One WebSocket, many sessions: the flatten model
 
-There is exactly one socket per `BrowserSession`, stored as `self._cdp_client_root` ([`session.py:555`](../../browser_use/browser/session.py)). Every page, iframe (including OOPIFs), and worker is driven over that same connection. The mechanism is CDP's flattened auto-attach:
+There is exactly one socket per `BrowserSession`, stored as `self._cdp_client_root` ([`session.py:555`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py)). Every page, iframe (including OOPIFs), and worker is driven over that same connection. The mechanism is CDP's flattened auto-attach:
 
 ```python
 await self._cdp_client_root.send.Target.setAutoAttach(
@@ -23,11 +29,11 @@ await self._cdp_client_root.send.Target.setAutoAttach(
 )
 ```
 
-`flatten=True` means child-target traffic is multiplexed over the root socket and demultiplexed by a `sessionId` field on each frame, instead of opening a nested socket per target. Auto-attach is **not** recursive by default: the root call only covers top-level targets, so `_handle_target_attached` re-issues `setAutoAttach(..., flatten=True, session_id=session_id)` on **each** newly attached session so its children (nested iframes, workers) attach too ([`session_manager.py:394`](../../browser_use/browser/session_manager.py)). The socket is created with `max_ws_frame_size=200 * 1024 * 1024` (200 MB) to survive very large DOM snapshots.
+`flatten=True` means child-target traffic is multiplexed over the root socket and demultiplexed by a `sessionId` field on each frame, instead of opening a nested socket per target. Auto-attach is **not** recursive by default: the root call only covers top-level targets, so `_handle_target_attached` re-issues `setAutoAttach(..., flatten=True, session_id=session_id)` on **each** newly attached session so its children (nested iframes, workers) attach too ([`session_manager.py:394`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session_manager.py)). The socket is created with `max_ws_frame_size=200 * 1024 * 1024` (200 MB) to survive very large DOM snapshots.
 
 ## TimeoutWrappedCDPClient
 
-[`_cdp_timeout.py`](../../browser_use/browser/_cdp_timeout.py) subclasses `cdp_use.CDPClient` to defend against a specific failure mode: a remote/cloud browser whose WebSocket stays alive at the TCP/keepalive layer while the browser container is dead or a proxy has lost its upstream. cdp-use's `send_raw()` awaits a future that would never resolve, hanging the whole agent.
+[`_cdp_timeout.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/_cdp_timeout.py) subclasses `cdp_use.CDPClient` to defend against a specific failure mode: a remote/cloud browser whose WebSocket stays alive at the TCP/keepalive layer while the browser container is dead or a proxy has lost its upstream. cdp-use's `send_raw()` awaits a future that would never resolve, hanging the whole agent.
 
 ```python
 class TimeoutWrappedCDPClient(CDPClient):
@@ -48,7 +54,7 @@ Both `connect()` and `reconnect()` instantiate this subclass, never the raw `CDP
 
 ## SessionManager: four dicts under one lock
 
-[`SessionManager`](../../browser_use/browser/session_manager.py) is declared the **single source of truth** for all targets and sessions. Its state is four dicts:
+[`SessionManager`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session_manager.py) is declared the **single source of truth** for all targets and sessions. Its state is four dicts:
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -57,7 +63,7 @@ Both `connect()` and `reconnect()` instantiate this subclass, never the raw `CDP
 | `_target_sessions` | `dict[TargetID, set[SessionID]]` | forward: a target's attached sessions |
 | `_session_to_target` | `dict[SessionID, TargetID]` | reverse index |
 
-Two data types back these (both `BaseModel`, `revalidate_instances='never'`, in [`session.py`](../../browser_use/browser/session.py)): `Target{target_id, target_type, url, title}` and `CDPSession{cdp_client, target_id, session_id}` plus private `_lifecycle_events` (a `deque(maxlen=50)`) and `_lifecycle_lock`.
+Two data types back these (both `BaseModel`, `revalidate_instances='never'`, in [`session.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py)): `Target{target_id, target_type, url, title}` and `CDPSession{cdp_client, target_id, session_id}` plus private `_lifecycle_events` (a `deque(maxlen=50)`) and `_lifecycle_lock`.
 
 **Invariants:**
 - All four dicts are mutated **only** under `self._lock` (a single `asyncio.Lock`), and **only** inside `_handle_target_attached` (the sole insertion point) and `_handle_target_detached` (the sole removal point). Reads elsewhere are lock-free snapshots.
@@ -71,7 +77,7 @@ Two data types back these (both `BaseModel`, `revalidate_instances='never'`, in 
 
 ## get_or_create_cdp_session: target_id → agent-focus resolver
 
-`get_or_create_cdp_session(target_id: TargetID | None = None, focus: bool = True) -> CDPSession` ([`session.py:1448`](../../browser_use/browser/session.py)) is the primary way the whole codebase obtains a session. Flow:
+`get_or_create_cdp_session(target_id: TargetID | None = None, focus: bool = True) -> CDPSession` ([`session.py:1448`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py)) is the primary way the whole codebase obtains a session. Flow:
 
 1. If `target_id is None`, call `session_manager.ensure_valid_focus(timeout=5.0)`; on success use `self.agent_focus_target_id`, else `ValueError`.
 2. Look up the session via `_get_session_for_target(target_id)`. If absent (attach event not yet processed), poll 20 × 0.1 s waiting for it; still absent → `ValueError('Target ... not found')`.
@@ -83,7 +89,7 @@ The internal `_get_session_for_target` picks an arbitrary session from the targe
 
 ## cdp_client_for_node: the four-strategy resolver
 
-Because a CDP `backendNodeId` is **only valid in the session where the DOM was captured**, resolving a session for a specific DOM node cannot just use agent focus. `cdp_client_for_node(node: EnhancedDOMTreeNode)` ([`session.py:3867`](../../browser_use/browser/session.py)) trusts the node's own recorded identity and tries, in order:
+Because a CDP `backendNodeId` is **only valid in the session where the DOM was captured**, resolving a session for a specific DOM node cannot just use agent focus. `cdp_client_for_node(node: EnhancedDOMTreeNode)` ([`session.py:3867`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py)) trusts the node's own recorded identity and tries, in order:
 
 1. **`node.session_id`** → `session_manager.get_session(session_id)` (most specific, exact channel).
 2. **`node.frame_id`** → `cdp_client_for_frame(frame_id)`, which builds a unified frame hierarchy across all targets (`get_all_frames()` / `find_frame_target()`) to locate the owning target, correctly handling OOPIFs. When `cross_origin_iframes` is disabled it short-circuits to the main session.
@@ -94,7 +100,7 @@ Last resort: `get_or_create_cdp_session()` (main session, logged as an error). T
 
 ## Connect lifecycle
 
-`connect(cdp_url=None)` ([`session.py:1759`](../../browser_use/browser/session.py)) must succeed or the browser is unusable (fails hard). Sequence:
+`connect(cdp_url=None)` ([`session.py:1759`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py)) must succeed or the browser is unusable (fails hard). Sequence:
 
 1. Resolve `cdp_url`. If it is HTTP, GET `/json/version` and read `webSocketDebuggerUrl` (localhost disables `trust_env` to dodge proxy env vars).
 2. Build `TimeoutWrappedCDPClient(cdp_url, additional_headers=..., max_ws_frame_size=200MB)`, `await .start()`.
@@ -107,19 +113,19 @@ On any exception it clears the SessionManager, stops the socket, nulls `_cdp_cli
 
 ## WS-drop detection & auto-reconnect
 
-**Detection** — `_attach_ws_drop_callback()` ([`session.py:2225`](../../browser_use/browser/session.py)) hooks a done-callback onto cdp-use's internal `_message_handler_task`. That task exiting means the read loop died, i.e. the socket dropped. The callback ignores the event if `_intentional_stop`, already `_reconnecting`, or no `cdp_url`; otherwise it schedules `_auto_reconnect()`.
+**Detection** — `_attach_ws_drop_callback()` ([`session.py:2225`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session.py)) hooks a done-callback onto cdp-use's internal `_message_handler_task`. That task exiting means the read loop died, i.e. the socket dropped. The callback ignores the event if `_intentional_stop`, already `_reconnecting`, or no `cdp_url`; otherwise it schedules `_auto_reconnect()`.
 
 **`_auto_reconnect(max_attempts=3)`** — guarded by `_reconnect_lock` + the `_reconnecting` flag against concurrent callers. Backoff `delays = [1.0, 2.0, 4.0]`; each attempt is `asyncio.wait_for(self.reconnect(), timeout=15.0)`. It dispatches `BrowserReconnectingEvent` before each try, `BrowserReconnectedEvent` on success, `BrowserErrorEvent('ReconnectionFailed')` if all exhaust. `finally` clears `_reconnecting` and `_reconnect_event.set()` to wake all waiters regardless of outcome.
 
 **`reconnect()`** — a full teardown/rebuild against the *same* `cdp_url`: stop old client, `session_manager.clear()`, null focus, new `TimeoutWrappedCDPClient`, new `SessionManager` + `start_monitoring`, re-enable root `setAutoAttach`, restore the previous focus target if it still exists (else `page_targets[0]`, else create a blank page), re-run proxy auth, re-attach the drop callback.
 
-**Consumers block, they don't fail.** `is_reconnecting` + `_reconnect_event` + `RECONNECT_WAIT_TIMEOUT = 54.0` (= 3×15 + (1+2+4) + 2 buffer) let callers wait out a reconnect. The [watchdog base](../../browser_use/browser/watchdog_base.py) has a circuit breaker: if `not is_cdp_connected` and `is_reconnecting`, it `await`s `_reconnect_event` (up to 54 s) before running a handler; the [agent loop](../../browser_use/agent/service.py) does the same at step boundaries. `is_cdp_connected` verifies the underlying `ws.state is State.OPEN`, so a closing/closed socket reports disconnected immediately rather than hanging.
+**Consumers block, they don't fail.** `is_reconnecting` + `_reconnect_event` + `RECONNECT_WAIT_TIMEOUT = 54.0` (= 3×15 + (1+2+4) + 2 buffer) let callers wait out a reconnect. The [watchdog base](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/watchdog_base.py) has a circuit breaker: if `not is_cdp_connected` and `is_reconnecting`, it `await`s `_reconnect_event` (up to 54 s) before running a handler; the [agent loop](../../browser_use/agent/service.py) does the same at step boundaries. `is_cdp_connected` verifies the underlying `ws.state is State.OPEN`, so a closing/closed socket reports disconnected immediately rather than hanging.
 
 ## Agent-focus recovery state machine
 
 `agent_focus_target_id` (a plain field on `BrowserSession`) names the page the agent drives. When that target detaches, `_handle_target_detached` clears the field and — if not already running — spawns `_recover_agent_focus(crashed_target_id)`. Recovery coordination state lives on the SessionManager: `_recovery_in_progress: bool`, `_recovery_complete_event: asyncio.Event | None`, `_recovery_lock: asyncio.Lock`, `_recovery_task`.
 
-`_recover_agent_focus` ([`session_manager.py:602`](../../browser_use/browser/session_manager.py)):
+`_recover_agent_focus` ([`session_manager.py:602`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/session_manager.py)):
 1. Under `_recovery_lock`, set `_recovery_in_progress` and a fresh `_recovery_complete_event`. If recovery is already running, await the existing event instead of starting a second one (prevents spawning duplicate emergency tabs).
 2. Pick a new target: the most-recent existing page (`get_all_page_targets()[-1]`), or `_cdp_create_new_page('about:blank')` if none remain (dispatching `TabCreatedEvent`).
 3. Poll 20 × 0.1 s for Chrome to fire `attachedToTarget` and populate the session (this poll is genuinely necessary — it waits on an external browser event). On success set focus, `Target.activateTarget` for existing tabs, dispatch `AgentFocusChangedEvent`.

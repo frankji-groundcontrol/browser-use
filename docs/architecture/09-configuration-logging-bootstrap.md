@@ -1,6 +1,12 @@
 # Configuration, Logging & Process Bootstrap
 
-The satellite layer that runs before any browser or LLM: a three-source config resolver ([`config.py`](../../browser_use/config.py)), Chrome launch-arg + display-geometry synthesis ([`browser/profile.py`](../../browser_use/browser/profile.py)), a custom logging setup with a `RESULT` level ([`logging_config.py`](../../browser_use/logging_config.py)), and the import-time side effects in the package `__init__` plus the `cli.py` dispatch surface. None of it is on the hot path, but all of it decides *what* the hot path sees.
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
+The satellite layer that runs before any browser or LLM: a three-source config resolver ([`config.py`](../../browser_use/config.py)), Chrome launch-arg + display-geometry synthesis ([`browser/profile.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/profile.py)), a custom logging setup with a `RESULT` level ([`logging_config.py`](../../browser_use/logging_config.py)), and the import-time side effects in the package `__init__` plus the `cli.py` dispatch surface. None of it is on the hot path, but all of it decides *what* the hot path sees.
 
 See the [architecture index](index.md); the CLI's default "run" path hands off to the native binary described in [`11-beta-rust-bridge.md`](11-beta-rust-bridge.md).
 
@@ -46,7 +52,7 @@ This is destructive migration by design: there is no field-by-field porting, jus
 
 ## BrowserProfile: launch-arg synthesis & display detection
 
-[`BrowserProfile`](../../browser_use/browser/profile.py) is the pydantic template of everything needed to launch/connect a browser. It multiply-inherits four arg models (`BrowserConnectArgs`, `BrowserLaunchPersistentContextArgs`, `BrowserLaunchArgs`, `BrowserNewContextArgs`) that mirror the old Playwright API surface, then adds browser-use-specific fields (`disable_security`, `deterministic_rendering`, `allowed_domains`/`prohibited_domains`, `proxy: ProxySettings`, `enable_default_extensions`, highlight/timing knobs, etc.).
+[`BrowserProfile`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/profile.py) is the pydantic template of everything needed to launch/connect a browser. It multiply-inherits four arg models (`BrowserConnectArgs`, `BrowserLaunchPersistentContextArgs`, `BrowserLaunchArgs`, `BrowserNewContextArgs`) that mirror the old Playwright API surface, then adds browser-use-specific fields (`disable_security`, `deterministic_rendering`, `allowed_domains`/`prohibited_domains`, `proxy: ProxySettings`, `enable_default_extensions`, highlight/timing knobs, etc.).
 
 ### Chrome argument tables
 
@@ -56,13 +62,13 @@ Module-level constants hold the flag sets, composed conditionally in `get_args()
 - `CHROME_DOCKER_ARGS` (`--no-sandbox`, `--disable-dev-shm-usage`, `--no-zygote`, …) — applied when `CONFIG.IN_DOCKER or not chromium_sandbox`.
 - `CHROME_HEADLESS_ARGS` (`--headless=new`), `CHROME_DISABLE_SECURITY_ARGS`, `CHROME_DETERMINISTIC_RENDERING_ARGS` — each gated on the matching field.
 
-[`get_args()`](../../browser_use/browser/profile.py) is the assembler. It starts from `CHROME_DEFAULT_ARGS` minus `ignore_default_args` (or `[]` if `ignore_default_args is True`), appends user `args`, `--user-data-dir`, `--profile-directory`, the conditional tables, window-size/position (or `--start-maximized` when headful with no explicit size), proxy and user-agent flags, and extension flags. It then does two dedup passes: (1) **merge** all `--disable-features=` occurrences into a single de-duplicated flag (so `disable_security=True` can't clobber the extension-critical feature list), and (2) round-trip every remaining flag through `args_as_dict()`/`args_as_list()` to collapse duplicate keys (last value wins).
+[`get_args()`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/profile.py) is the assembler. It starts from `CHROME_DEFAULT_ARGS` minus `ignore_default_args` (or `[]` if `ignore_default_args is True`), appends user `args`, `--user-data-dir`, `--profile-directory`, the conditional tables, window-size/position (or `--start-maximized` when headful with no explicit size), proxy and user-agent flags, and extension flags. It then does two dedup passes: (1) **merge** all `--disable-features=` occurrences into a single de-duplicated flag (so `disable_security=True` can't clobber the extension-critical feature list), and (2) round-trip every remaining flag through `args_as_dict()`/`args_as_list()` to collapse duplicate keys (last value wins).
 
 ### Display detection
 
-[`get_display_size()`](../../browser_use/browser/profile.py) (`@cache`) tries macOS `AppKit.NSScreen.mainScreen().frame()`, then `screeninfo.get_monitors()[0]` for Linux/Windows, returning a `ViewportSize | None`. [`get_window_adjustments()`](../../browser_use/browser/profile.py) returns per-platform title-bar offsets.
+[`get_display_size()`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/profile.py) (`@cache`) tries macOS `AppKit.NSScreen.mainScreen().frame()`, then `screeninfo.get_monitors()[0]` for Linux/Windows, returning a `ViewportSize | None`. [`get_window_adjustments()`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/profile.py) returns per-platform title-bar offsets.
 
-[`detect_display_configuration()`](../../browser_use/browser/profile.py) runs in `model_post_init` (alongside `_copy_profile()`). It resolves the interdependent `screen` / `window_size` / `window_position` / `viewport` / `no_viewport` / `device_scale_factor` fields from the detected display: crucially, **`headless` defaults to `not has_screen_available`** (headless when no display), and headful-vs-headless picks viewport-mode vs window-fit-mode. It closes with the invariant `assert not (self.headless and self.no_viewport)`.
+[`detect_display_configuration()`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/browser/profile.py) runs in `model_post_init` (alongside `_copy_profile()`). It resolves the interdependent `screen` / `window_size` / `window_position` / `viewport` / `no_viewport` / `device_scale_factor` fields from the detected display: crucially, **`headless` defaults to `not has_screen_available`** (headless when no display), and headful-vs-headless picks viewport-mode vs window-fit-mode. It closes with the invariant `assert not (self.headless and self.no_viewport)`.
 
 `_copy_profile()` clones a real Chrome `user_data_dir` into a `browser-use-user-data-dir-*` temp dir (Chrome channels only), skipping transient lock files and raising a clear error on Windows sharing violations. `_ensure_default_extensions_downloaded()` fetches/extracts uBlock Origin Lite, "I still don't care about cookies", and Force Background Tab CRX bundles into `CONFIG.BROWSER_USE_EXTENSIONS_DIR`, parses the `Cr24` CRX header (v2/v3) to reach the ZIP payload, rejects Manifest-V2 extensions, and patches the cookie extension's `background.js` to seed `cookie_whitelist_domains`.
 
@@ -104,7 +110,7 @@ The `[project.scripts]` entry points `browser-use`, `browseruse`, `bu`, `browser
 
 `_dispatch` routes by inspecting `sys.argv[1:]`:
 
-- `--mcp` → `_run_mcp_server()`: forces `BROWSER_USE_LOGGING_LEVEL=critical`, `BROWSER_USE_SETUP_LOGGING=false`, `logging.disable(CRITICAL)`, then `asyncio.run(mcp_main())` from [`mcp/server.py`](../../browser_use/mcp/server.py). See [`07-mcp-integration.md`](07-mcp-integration.md).
+- `--mcp` → `_run_mcp_server()`: forces `BROWSER_USE_LOGGING_LEVEL=critical`, `BROWSER_USE_SETUP_LOGGING=false`, `logging.disable(CRITICAL)`, then `asyncio.run(mcp_main())` from [`mcp/server.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/mcp/server.py). See [`07-mcp-integration.md`](07-mcp-integration.md).
 - `install` → `uvx playwright install chromium` (`--with-deps` on Linux, `--no-shell`).
 - `init` or `--template`/`-t` → `browser_use.init_cmd.main` (template scaffolding fetched from the GitHub template-library).
 - `skill` → `browser_use.skills.install.handle`.

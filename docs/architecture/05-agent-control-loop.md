@@ -1,5 +1,11 @@
 # Agent Orchestrator & LLM Action Loop
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 The `Agent` ([`browser_use/agent/service.py`](../../browser_use/agent/service.py)) is the top layer: it owns the task, the LLM, the `BrowserSession`, the `Tools` registry, and a `MessageManager`, and drives a bounded **perceive → decide → act** loop. Each iteration renders the browser state into a prompt, asks the LLM for a dynamically-typed `AgentOutput` (reasoning + a list of actions), executes those actions with mid-sequence guards, and records a history item — until an action calls `done` or the step budget runs out.
 
 This doc covers the layer-7 orchestrator. For what actions *do* see [`04-tools-and-action-registry.md`](04-tools-and-action-registry.md); for how `AgentOutput` gets turned into wire JSON see [`06-llm-provider-abstraction.md`](06-llm-provider-abstraction.md); for the state the loop perceives see [`03-dom-perception-pipeline.md`](03-dom-perception-pipeline.md). Index: [`index.md`](index.md).
@@ -13,7 +19,7 @@ This doc covers the layer-7 orchestrator. For what actions *do* see [`04-tools-a
 | `AgentState` | [`views.py`](../../browser_use/agent/views.py) | Mutable run state: `n_steps` (starts at **1**), `consecutive_failures`, `last_model_output`, `last_result`, `plan`, `paused`/`stopped`, `loop_detector`, `message_manager_state`. Serializable for checkpointing. |
 | `AgentOutput` | [`views.py`](../../browser_use/agent/views.py) | The structured LLM response — `thinking`, `evaluation_previous_goal`, `memory`, `next_goal`, `current_plan_item`, `plan_update`, and `action: list[ActionModel]`. |
 | `AgentStepInfo` | [`views.py`](../../browser_use/agent/views.py) | `(step_number, max_steps)` dataclass; `is_last_step()`. |
-| `MessageManager` | [`message_manager/service.py`](../../browser_use/agent/message_manager/service.py) | Builds the 3-slot prompt from history + browser state. |
+| `MessageManager` | [`message_manager/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/message_manager/service.py) | Builds the 3-slot prompt from history + browser state. |
 | `AgentHistoryList` | [`views.py`](../../browser_use/agent/views.py) | Ordered `AgentHistory` items; `final_result()`, `is_done()`, `structured_output()`, `usage`. |
 
 ## The 3-phase `step()` pipeline
@@ -65,7 +71,7 @@ Each variant is a `pydantic.create_model(..., action=(list[custom_actions], Fiel
 
 ## The 3-slot `MessageManager` & history compaction
 
-`MessageManager` holds a `MessageHistory` ([`message_manager/views.py`](../../browser_use/agent/message_manager/views.py)) with exactly **three slots**, always emitted in order by `get_messages()`:
+`MessageManager` holds a `MessageHistory` ([`message_manager/views.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/message_manager/views.py)) with exactly **three slots**, always emitted in order by `get_messages()`:
 
 1. `system_message` — the system prompt (set once).
 2. `state_message` — the single big user message rebuilt every step (task + agent history + browser state + screenshot + read-state).
@@ -73,13 +79,13 @@ Each variant is a `pydantic.create_model(..., action=(list[custom_actions], Fiel
 
 This is a deliberately **flat** context: rather than an ever-growing chat transcript, the entire run is re-serialized into one state message each step. The history itself lives as a list of frozen `HistoryItem`s (`step_number`, `evaluation_previous_goal`, `memory`, `next_goal`, `action_results`, or `error`/`system_message`) in `MessageManagerState.agent_history_items`; `agent_history_description` renders them, honoring `max_history_items` by keeping the first item + a `[... N previous steps omitted...]` marker + the most recent items.
 
-`create_state_messages()` decides screenshot inclusion from `use_vision` (`True` = always, `'auto'` = only if an `ActionResult.metadata['include_screenshot']` requested it, `False` = never), then delegates rendering to `AgentMessagePrompt` ([`prompts.py:104`](../../browser_use/agent/prompts.py)). Sensitive-data filtering happens on the state slot only (`_filter_sensitive_data`), since context/system slots don't carry post-substitution secrets.
+`create_state_messages()` decides screenshot inclusion from `use_vision` (`True` = always, `'auto'` = only if an `ActionResult.metadata['include_screenshot']` requested it, `False` = never), then delegates rendering to `AgentMessagePrompt` ([`prompts.py:104`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/prompts.py)). Sensitive-data filtering happens on the state slot only (`_filter_sensitive_data`), since context/system slots don't carry post-substitution secrets.
 
-**Compaction** (`maybe_compact_messages`, [`message_manager/service.py:213`](../../browser_use/agent/message_manager/service.py)) is a two-gate LLM summarizer: it fires only when `step_number - last_compaction_step >= compact_every_n_steps` **and** the rendered history exceeds `trigger_char_count` (default 40 000). It summarizes older items into `compacted_memory` (prefixed `<compacted_memory>` with an explicit "treat as unverified" warning to prevent the model from claiming un-reconfirmed steps as done), then truncates `agent_history_items` to `[first] + last keep_last_items`. The compaction LLM defaults to `page_extraction_llm` then the main `llm`.
+**Compaction** (`maybe_compact_messages`, [`message_manager/service.py:213`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/message_manager/service.py)) is a two-gate LLM summarizer: it fires only when `step_number - last_compaction_step >= compact_every_n_steps` **and** the rendered history exceeds `trigger_char_count` (default 40 000). It summarizes older items into `compacted_memory` (prefixed `<compacted_memory>` with an explicit "treat as unverified" warning to prevent the model from claiming un-reconfirmed steps as done), then truncates `agent_history_items` to `[first] + last keep_last_items`. The compaction LLM defaults to `page_extraction_llm` then the main `llm`.
 
 ## Prompt template selection
 
-`SystemPrompt` ([`prompts.py:28`](../../browser_use/agent/prompts.py)) picks one of eight markdown templates in [`system_prompts/`](../../browser_use/agent/system_prompts/) from three booleans — `is_browser_use_model` (`'browser-use/'` in model name), `is_anthropic` (`isinstance(llm, ChatAnthropic)`), `flash_mode`/`use_thinking` — plus a special case for Anthropic 4.5 models (Opus/Haiku 4.5 need ≥4096-token prompts for prompt caching). Precedence: fine-tuned browser-use templates first, then Anthropic-4.5-flash, then flash-anthropic, then flash, then thinking vs. no-thinking. `override_system_message` bypasses template loading; `extend_system_message` appends. The message is created with `cache=True`.
+`SystemPrompt` ([`prompts.py:28`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/prompts.py)) picks one of eight markdown templates in [`system_prompts/`](../../browser_use/agent/system_prompts/) from three booleans — `is_browser_use_model` (`'browser-use/'` in model name), `is_anthropic` (`isinstance(llm, ChatAnthropic)`), `flash_mode`/`use_thinking` — plus a special case for Anthropic 4.5 models (Opus/Haiku 4.5 need ≥4096-token prompts for prompt caching). Precedence: fine-tuned browser-use templates first, then Anthropic-4.5-flash, then flash-anthropic, then flash, then thinking vs. no-thinking. `override_system_message` bypasses template loading; `extend_system_message` appends. The message is created with `cache=True`.
 
 ## `multi_act` page-change guards
 
@@ -87,7 +93,7 @@ This is a deliberately **flat** context: rather than an ever-growing chat transc
 
 - **`done` is single-only**: any `done` at position `i > 0` aborts before executing.
 - **Inter-action delay**: `browser_profile.wait_between_actions` sleep before every action after the first.
-- **Layer 1 — static flag**: after an action, if its registry entry has `terminates_sequence=True` (navigate, search, `go_back`, switch-tab — [`tools/service.py`](../../browser_use/tools/service.py)), the remaining queue is skipped.
+- **Layer 1 — static flag**: after an action, if its registry entry has `terminates_sequence=True` (navigate, search, `go_back`, switch-tab — [`tools/service.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/tools/service.py)), the remaining queue is skipped.
 - **Layer 2 — runtime detection**: pre-action `(url, agent_focus_target_id)` are compared to their post-action values; **any** change aborts the remainder.
 - Each action runs through `tools.act(...)`; the loop breaks on `is_done`, `error`, or last index. `InterruptedError` and connection-like errors re-raise (so stop/reconnect logic upstream handles them); other exceptions are caught, appended as an `ActionResult(error=...)`, and returned **with partial results** so the model learns which actions landed.
 
@@ -107,7 +113,7 @@ Planning is not a separate LLM pass — it rides on the same `AgentOutput`. When
 
 ## History & GIF export
 
-Each step appends an `AgentHistory{model_output, result, state: BrowserStateHistory, metadata: StepMetadata, state_message}` to `AgentHistoryList`. `BrowserStateHistory` records URL/title/tabs, the `interacted_element` list (resolved via `AgentHistory.get_interacted_element` against the live selector map), and a **path** to the persisted screenshot (not the base64 blob). `final_result()` returns the last done action's content; `structured_output` re-parses it against `_output_model_schema` when the agent was constructed with an `output_model_schema` (the schema is also injected into the task text via `_enhance_task_with_schema`). `save_history()` serializes the list to JSON; `run()` optionally calls `create_history_gif(task, history, output_path, duration=3000, ...)` ([`gif.py:35`](../../browser_use/agent/gif.py)) to render an annotated GIF with per-step goal overlays, emitting a `CreateAgentOutputFileEvent`.
+Each step appends an `AgentHistory{model_output, result, state: BrowserStateHistory, metadata: StepMetadata, state_message}` to `AgentHistoryList`. `BrowserStateHistory` records URL/title/tabs, the `interacted_element` list (resolved via `AgentHistory.get_interacted_element` against the live selector map), and a **path** to the persisted screenshot (not the base64 blob). `final_result()` returns the last done action's content; `structured_output` re-parses it against `_output_model_schema` when the agent was constructed with an `output_model_schema` (the schema is also injected into the task text via `_enhance_task_with_schema`). `save_history()` serializes the list to JSON; `run()` optionally calls `create_history_gif(task, history, output_path, duration=3000, ...)` ([`gif.py:35`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/agent/gif.py)) to render an annotated GIF with per-step goal overlays, emitting a `CreateAgentOutputFileEvent`.
 
 ## Invariants & gotchas
 

@@ -1,5 +1,11 @@
 # LLM Provider Abstraction & Structured Output
 
+> **Historical (Python 0.13.13).** Upstream 1.0 deleted this design. It is kept because
+> the Rust port was modelled on it; source links are pinned to the last 0.x tree,
+> `902978d29`. For the current Python engine see
+> [13 — Python 1.0 engine](13-python-1-0-engine.md); for this fork's product see
+> [12 — Rust implementation](12-rust-implementation.md).
+
 A provider-agnostic async layer over ~15 chat-completion backends behind one
 narrow contract: `ainvoke(messages, output_format) -> ChatInvokeCompletion`. It
 normalizes messages, coerces structured output per provider, and reports token
@@ -7,7 +13,7 @@ usage. Source: [`browser_use/llm/`](../../browser_use/llm/).
 
 ## The contract: `BaseChatModel`
 
-[`base.py`](../../browser_use/llm/base.py) defines `BaseChatModel` as a
+[`base.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/llm/base.py) defines `BaseChatModel` as a
 `@runtime_checkable` `Protocol` (not an ABC) — any object with the right shape
 satisfies it, and `__get_pydantic_core_schema__` lets it be embedded as a typed
 field in pydantic models (e.g. agent settings).
@@ -32,11 +38,11 @@ completion; a pydantic `type[T]` → a validated `T`**. `T` is bound to
 
 ## Messages and results
 
-- [`messages.py`](../../browser_use/llm/messages.py) — the provider-agnostic
+- [`messages.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/llm/messages.py) — the provider-agnostic
   message model (`BaseMessage` and friends), replacing the former LangChain types
   (see the module docstring). Each provider serializer maps these to its wire
   format.
-- [`views.py`](../../browser_use/llm/views.py):
+- [`views.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/llm/views.py):
   - `ChatInvokeCompletion[T]` — `completion: T`, plus `thinking` /
     `redacted_thinking` (reasoning models), `usage`, `stop_reason`,
     `stop_details`.
@@ -49,7 +55,7 @@ completion; a pydantic `type[T]` → a validated `T`**. `T` is bound to
 
 ## Structured output: `SchemaOptimizer`
 
-[`schema.py`](../../browser_use/llm/schema.py) — `SchemaOptimizer.create_optimized_json_schema(model, remove_min_items=, remove_defaults=)`
+[`schema.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/llm/schema.py) — `SchemaOptimizer.create_optimized_json_schema(model, remove_min_items=, remove_defaults=)`
 takes a pydantic model's `model_json_schema()` and:
 
 - **flattens all `$ref`/`$defs`** inline (many providers choke on refs) while
@@ -63,7 +69,7 @@ JSON-tree-walking, the easiest to port.
 ## Per-provider structured-output divergence
 
 There is no single "structured output" mechanism; each provider needs different
-handling. Example from [`openai/chat.py`](../../browser_use/llm/openai/chat.py):
+handling. Example from [`openai/chat.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/llm/openai/chat.py):
 
 - Builds a strict `response_format` JSON schema
   (`ResponseFormatJSONSchema(json_schema={strict: True, schema: SchemaOptimizer...})`).
@@ -83,7 +89,7 @@ subpackages: `openai`, `anthropic`, `aws` (Bedrock), `azure`, `google`, `groq`,
 
 ## Error taxonomy
 
-[`exceptions.py`](../../browser_use/llm/exceptions.py): `ModelError` →
+[`exceptions.py`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/llm/exceptions.py): `ModelError` →
 `ModelProviderError` (has `status_code`, `model`) → `ModelRateLimitError`. The
 agent's fallback-LLM logic and retry loop key off these (see
 [05-agent-control-loop.md](05-agent-control-loop.md)).
@@ -103,4 +109,4 @@ agent's fallback-LLM logic and retry loop key off these (see
   `ChatInvokeCompletion<T>` with `usage`/`thinking`/`stop_reason` parity.
 
 See also [index.md](index.md) and the LLM subsystem's own
-[`browser_use/llm/README.md`](../../browser_use/llm/README.md).
+[`browser_use/llm/README.md`](https://github.com/frankji-groundcontrol/browser-use/blob/902978d29/browser_use/llm/README.md).

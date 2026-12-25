@@ -1,5 +1,9 @@
 # Tools
 
+> **0.x API.** These pages describe Python 0.13.13. Upstream 1.0 keeps the common
+> surface but replaced the engine; check
+> [`MIGRATING.md`](../../../MIGRATING.md) and the [`README`](../../../README.md) first.
+
 The action registry: basics, adding custom tools, the built-in set, removing tools, and tool responses.
 
 > Upstream library documentation, kept in `docs/` so the router files stay thin.

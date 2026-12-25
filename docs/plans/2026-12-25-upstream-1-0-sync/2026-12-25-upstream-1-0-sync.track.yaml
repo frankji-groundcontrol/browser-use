@@ -1,0 +1,18 @@
+version: 2
+task: Merge upstream browser-use 1.0.12 and align browser-use-rs
+coordinator: Claude
+history_file: 2026-12-25-upstream-1-0-sync.track.history.jsonl
+main:
+  outcome: Upstream 1.0.12 merged, 1.0 features in Rust, both Macs on one build
+  owner: Claude
+  status: in_progress
+  next_evidence: Merge commit with Python gates compared against pristine upstream
+side_tracks: []
+updated_at: '2026-12-25T11:05:00Z'
+plan:
+- {step: Merge upstream and reapply fork policies, owner: Claude, status: in_progress}
+- {step: Align the LLM layer, owner: Claude, status: pending}
+- {step: Align the browser layer, owner: Claude, status: pending}
+- {step: Add the REPL and browser_exec, owner: Claude, status: pending}
+- {step: Align the agent loop, owner: Claude, status: pending}
+- {step: Review, release gates, push and install on both Macs, owner: Claude, status: pending}

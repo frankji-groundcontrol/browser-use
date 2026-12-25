@@ -1,5 +1,9 @@
 # Browser
 
+> **0.x API.** These pages describe Python 0.13.13. Upstream 1.0 keeps the common
+> surface but replaced the engine; check
+> [`MIGRATING.md`](../../../MIGRATING.md) and the [`README`](../../../README.md) first.
+
 The `Browser` class: basics, every parameter, connecting to a real local Chrome, and remote/cloud browsers.
 
 > Upstream library documentation, kept in `docs/` so the router files stay thin.

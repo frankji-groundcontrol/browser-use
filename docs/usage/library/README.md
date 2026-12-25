@@ -1,5 +1,9 @@
 # Library guide
 
+> **0.x API.** These pages describe Python 0.13.13. Upstream 1.0 keeps the common
+> surface but replaced the engine; check
+> [`MIGRATING.md`](../../../MIGRATING.md) and the [`README`](../../../README.md) first.
+
 Upstream's browser-use library documentation — how to install it, drive the
 `Agent`, configure the `Browser`, and extend the tool registry.
 
