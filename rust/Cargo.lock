@@ -666,6 +666,7 @@ dependencies = [
  "futures-util",
  "libc",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

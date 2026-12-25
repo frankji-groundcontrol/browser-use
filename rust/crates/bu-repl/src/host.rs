@@ -196,6 +196,12 @@ impl Host {
             }
             "close_tab" => self.close_tab(text("target_id")).await,
             "iframe_target" => self.iframe_target(text("url").unwrap_or_default()).await,
+            // All that `parse` left of a request it cannot read.
+            "" => Err(Failure::Runtime(format!(
+                "these parameters cannot be sent: {}. Pass a deeply nested value as a JSON string and \
+                 JSON.parse() it in the page.",
+                request["error"]["message"].as_str().unwrap_or_default()
+            ))),
             other => Err(Failure::Runtime(format!("unknown request {other:?}"))),
         }
     }

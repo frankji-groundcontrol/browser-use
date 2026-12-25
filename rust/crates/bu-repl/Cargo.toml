@@ -12,6 +12,7 @@ bu-actor = { path = "../bu-actor" }
 futures-util.workspace = true
 libc = "0.2"
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 tracing.workspace = true

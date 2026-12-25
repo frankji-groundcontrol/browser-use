@@ -3,10 +3,10 @@
 
 use std::collections::HashMap;
 
-use chromiumoxide::cdp::browser_protocol::dom::Node;
 use serde_json::Value;
 
 use crate::dom::{attr_value, node_tag, EnhancedNode, SelectorMapCandidate};
+use crate::dom_tree::{DomTree, Link, Node};
 
 /// States worth telling a caller, from a node's accessibility properties.
 pub(crate) fn ax_states(properties: &HashMap<String, Value>) -> Vec<&'static str> {
@@ -42,16 +42,21 @@ pub(crate) fn ax_states(properties: &HashMap<String, Value>) -> Vec<&'static str
 }
 
 /// The label a `<select>` shows. Its own text is every option label run together.
-pub(crate) fn select_text(select: &Node, nodes: &HashMap<i64, EnhancedNode>) -> Option<String> {
-    let mut options = Vec::new();
-    collect(select, "option", &mut options);
-    let label = |option: &&Node| {
+pub(crate) fn select_text(
+    tree: &DomTree,
+    select: usize,
+    nodes: &HashMap<i64, EnhancedNode>,
+) -> Option<String> {
+    let options: Vec<_> = elements(tree, select, "option").collect();
+    let label = |(at, _): &(usize, &Node)| {
         // Not through the shadow root: Chrome keeps a copy of the text there.
-        let mut parts = Vec::new();
-        light_text(option, &mut parts);
-        parts.join(" ")
+        tree.walk(*at, |node| node.link == Link::Child)
+            .filter(|(_, node)| node.node_type == 3)
+            .flat_map(|(_, node)| node.node_value.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
     };
-    let selected = options.iter().find(|option| {
+    let selected = options.iter().find(|(_, option)| {
         nodes
             .get(option.backend_node_id.inner())
             .is_some_and(|node| node.option_selected)
@@ -64,23 +69,12 @@ pub(crate) fn select_text(select: &Node, nodes: &HashMap<i64, EnhancedNode>) -> 
     (!text.is_empty()).then_some(text)
 }
 
-fn light_text<'a>(node: &'a Node, parts: &mut Vec<&'a str>) {
-    if node.node_type == 3 {
-        parts.extend(node.node_value.split_whitespace());
-    }
-    for child in node.children.iter().flatten() {
-        light_text(child, parts);
-    }
-}
-
 /// Adds the file inputs that have no index of their own, after everything visible.
 ///
 /// Most upload widgets hide the real input behind a styled button. Its node still
 /// takes files, so it needs an index.
-pub(crate) fn add_hidden_file_inputs(root: &Node, candidates: &mut Vec<SelectorMapCandidate>) {
-    let mut inputs = Vec::new();
-    collect(root, "input", &mut inputs);
-    for input in inputs {
+pub(crate) fn add_hidden_file_inputs(tree: &DomTree, candidates: &mut Vec<SelectorMapCandidate>) {
+    for (_, input) in elements(tree, 0, "input") {
         let is_file =
             attr_value(input, "type").is_some_and(|kind| kind.eq_ignore_ascii_case("file"));
         if !is_file
@@ -101,20 +95,15 @@ pub(crate) fn add_hidden_file_inputs(root: &Node, candidates: &mut Vec<SelectorM
     }
 }
 
-/// Elements with `tag` below `node`, through shadow roots and frames. Template
+/// Elements with `tag` from `at` down, through shadow roots and frames. Template
 /// content is inert, so it is left out.
-fn collect<'a>(node: &'a Node, tag: &str, found: &mut Vec<&'a Node>) {
-    if node.node_type == 1 && node_tag(node) == tag {
-        found.push(node);
-    }
-    let children = node.children.iter().flatten();
-    let shadow_roots = node.shadow_roots.iter().flatten();
-    for child in children
-        .chain(shadow_roots)
-        .chain(node.content_document.as_deref())
-    {
-        collect(child, tag, found);
-    }
+fn elements<'a>(
+    tree: &'a DomTree,
+    at: usize,
+    tag: &'a str,
+) -> impl Iterator<Item = (usize, &'a Node)> + 'a {
+    tree.walk(at, |node| node.link != Link::TemplateContent)
+        .filter(move |(_, node)| node.node_type == 1 && node_tag(node) == tag)
 }
 
 #[cfg(test)]

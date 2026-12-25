@@ -4,12 +4,13 @@
 use std::collections::{HashMap, HashSet};
 
 use chromiumoxide::cdp::browser_protocol::{
-    dom::{BackendNodeId, Node},
+    dom::BackendNodeId,
     dom_snapshot::{
         ArrayOfStrings, CaptureSnapshotReturns, NodeTreeSnapshot, Rectangle, StringIndex,
     },
 };
 
+use crate::dom_tree::{DomTree, Link, Node};
 use crate::element_info::{ax_states, select_text};
 use crate::geometry::{Rect, RectUnion, CONTAINMENT_THRESHOLD};
 use crate::SelectorMapElement;
@@ -75,6 +76,8 @@ const UNTYPED_INPUT_TYPES: &[&str] = &[
 /// Longest live `value` kept, in characters. A pasted document in a textarea
 /// should not be able to flood `browser_get_state`.
 const MAX_LIVE_VALUE_CHARS: usize = 200;
+/// Longest text of an element, in characters.
+const MAX_TEXT_CHARS: usize = 80;
 const MAX_IMAGE_ATTRIBUTE_CHARS: usize = 4096;
 const MAX_IMAGE_CONTEXTS: usize = 3;
 const MAX_IMAGE_DESCENDANTS: usize = 100;
@@ -132,43 +135,36 @@ impl SelectorMapCandidate {
     }
 }
 
-/// Adds `node` and everything below it to `nodes`. `sensitive_seen` is as in [`merge_snapshot`].
+/// Adds every node to `nodes`. `sensitive_seen` is as in [`merge_snapshot`].
 pub(crate) fn collect_enhanced_dom_nodes(
-    node: &Node,
+    tree: &DomTree,
     nodes: &mut HashMap<i64, EnhancedNode>,
     sensitive_seen: &HashSet<i64>,
 ) {
-    let backend_node_id = *node.backend_node_id.inner();
-    let tag = node_tag(node);
-    let attributes = node_attributes(node);
-    let text = if node.node_type == 1 {
-        short_text(node_label(node, sensitive_seen))
-    } else if node.node_type == 3 {
-        short_text(node.node_value.trim().to_owned())
-    } else {
-        String::new()
-    };
+    for (at, node) in tree.nodes.iter().enumerate() {
+        let backend_node_id = *node.backend_node_id.inner();
+        let tag = node_tag(node);
+        let attributes = node_attributes(node);
+        let text = if node.node_type == 1 {
+            short_text(node_label(tree, at, sensitive_seen))
+        } else if node.node_type == 3 {
+            short_text(node.node_value.trim().to_owned())
+        } else {
+            String::new()
+        };
 
-    let enhanced = nodes.entry(backend_node_id).or_default();
-    enhanced.backend_node_id = Some(node.backend_node_id);
-    enhanced.secret_field = is_secret_field(node, sensitive_seen);
-    if !tag.is_empty() {
-        enhanced.tag = tag;
-    }
-    if !attributes.is_empty() {
-        enhanced.attributes = attributes;
-    }
-    if !text.is_empty() {
-        enhanced.text = text;
-    }
-
-    let children = node.children.iter().flatten();
-    for child in children
-        .chain(node.shadow_roots.iter().flatten())
-        .chain(node.content_document.as_deref())
-        .chain(node.template_content.as_deref())
-    {
-        collect_enhanced_dom_nodes(child, nodes, sensitive_seen);
+        let enhanced = nodes.entry(backend_node_id).or_default();
+        enhanced.backend_node_id = Some(node.backend_node_id);
+        enhanced.secret_field = is_secret_field(node, sensitive_seen);
+        if !tag.is_empty() {
+            enhanced.tag = tag;
+        }
+        if !attributes.is_empty() {
+            enhanced.attributes = attributes;
+        }
+        if !text.is_empty() {
+            enhanced.text = text;
+        }
     }
 }
 
@@ -502,58 +498,52 @@ pub(crate) fn visible_backend_node_ids(nodes: &HashMap<i64, EnhancedNode>) -> Ve
 }
 
 pub(crate) fn collect_interactive_elements(
-    node: &Node,
+    tree: &DomTree,
     enhanced_nodes: &HashMap<i64, EnhancedNode>,
     elements: &mut Vec<SelectorMapCandidate>,
 ) {
-    if node.node_type == 1 {
-        if let Some(enhanced) = enhanced_nodes.get(node.backend_node_id.inner()) {
-            if is_visible_enhanced_node(enhanced) && is_interactive_enhanced_node(enhanced) {
-                if let (Some(backend_node_id), Some(bounds)) =
-                    (enhanced.backend_node_id, enhanced.bounds)
-                {
-                    let mut text = enhanced.text.clone();
-                    if enhanced.tag == "select" && !enhanced.secret_field {
-                        text = select_text(node, enhanced_nodes).unwrap_or(text);
-                    }
-                    let image_context = image_context(node);
-                    if !image_context.is_empty() {
-                        if !text.is_empty() {
-                            text.push(' ');
-                        }
-                        text.push_str(&image_context);
-                    }
-                    elements.push(SelectorMapCandidate {
-                        backend_node_id,
-                        tag: enhanced.tag.clone(),
-                        text,
-                        href: enhanced.attributes.get("href").cloned(),
-                        bounds,
-                        value: enhanced.input_value.clone(),
-                        checked: enhanced.input_checked,
-                        states: ax_states(&enhanced.ax_properties),
-                        hidden: false,
-                    });
+    let mut next = 0;
+    while let Some(node) = tree.nodes.get(next) {
+        let at = next;
+        next += 1;
+        if node.node_type != 1 {
+            continue;
+        }
+        let Some(enhanced) = enhanced_nodes.get(node.backend_node_id.inner()) else {
+            continue;
+        };
+        if is_visible_enhanced_node(enhanced) && is_interactive_enhanced_node(enhanced) {
+            if let (Some(backend_node_id), Some(bounds)) =
+                (enhanced.backend_node_id, enhanced.bounds)
+            {
+                let mut text = enhanced.text.clone();
+                if enhanced.tag == "select" && !enhanced.secret_field {
+                    text = select_text(tree, at, enhanced_nodes).unwrap_or(text);
                 }
-            }
-            // Its parts show what it holds: the editor inside an input, the chosen option.
-            if enhanced.secret_field {
-                return;
+                let image_context = image_context(tree, at);
+                if !image_context.is_empty() {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(&image_context);
+                }
+                elements.push(SelectorMapCandidate {
+                    backend_node_id,
+                    tag: enhanced.tag.clone(),
+                    text,
+                    href: enhanced.attributes.get("href").cloned(),
+                    bounds,
+                    value: enhanced.input_value.clone(),
+                    checked: enhanced.input_checked,
+                    states: ax_states(&enhanced.ax_properties),
+                    hidden: false,
+                });
             }
         }
-    }
-
-    for child in node.children.iter().flatten() {
-        collect_interactive_elements(child, enhanced_nodes, elements);
-    }
-    for shadow_root in node.shadow_roots.iter().flatten() {
-        collect_interactive_elements(shadow_root, enhanced_nodes, elements);
-    }
-    if let Some(content_document) = &node.content_document {
-        collect_interactive_elements(content_document, enhanced_nodes, elements);
-    }
-    if let Some(template_content) = &node.template_content {
-        collect_interactive_elements(template_content, enhanced_nodes, elements);
+        // Its parts show what it holds: the editor inside an input, the chosen option.
+        if enhanced.secret_field {
+            next = node.end;
+        }
     }
 }
 
@@ -611,54 +601,32 @@ pub(crate) fn apply_paint_order_occlusion_filter(
 /// propagate DOWN the DOM tree (ancestor -> descendant only), never across
 /// siblings, so a stretched-link sibling cannot drop a sibling button.
 pub(crate) fn apply_bounding_box_containment_filter(
-    dom_tree: &Node,
+    tree: &DomTree,
     enhanced: &HashMap<i64, EnhancedNode>,
     candidates: &mut Vec<SelectorMapCandidate>,
 ) {
     let mut excluded: HashSet<i64> = HashSet::new();
-    filter_tree_recursive(dom_tree, None, enhanced, &mut excluded);
-    candidates.retain(|candidate| !excluded.contains(&candidate.backend_node_id_value()));
-}
-
-fn filter_tree_recursive(
-    node: &Node,
-    active_bounds: Option<Rect>,
-    enhanced: &HashMap<i64, EnhancedNode>,
-    excluded: &mut HashSet<i64>,
-) {
-    if node.node_type == 1 {
-        let backend_node_id = *node.backend_node_id.inner();
-        if let Some(bounds) = active_bounds {
-            if should_exclude_child(backend_node_id, enhanced, bounds) {
+    // What each node passes on to the nodes below it.
+    let mut propagated: Vec<Option<Rect>> = Vec::with_capacity(tree.nodes.len());
+    for node in &tree.nodes {
+        let mut bounds = node.parent.and_then(|parent| propagated[parent]);
+        if node.node_type == 1 {
+            let backend_node_id = *node.backend_node_id.inner();
+            if bounds.is_some_and(|bounds| should_exclude_child(backend_node_id, enhanced, bounds))
+            {
                 excluded.insert(backend_node_id);
             }
+            // A propagating element starts new bounds for its whole subtree (even if it
+            // was itself excluded).
+            bounds = enhanced
+                .get(&backend_node_id)
+                .filter(|node| is_propagating_element(node))
+                .and_then(|node| node.bounds)
+                .or(bounds);
         }
+        propagated.push(bounds);
     }
-
-    // A propagating element starts new bounds for its whole subtree (even if it
-    // was itself excluded).
-    let mut new_bounds = None;
-    if node.node_type == 1 {
-        if let Some(enhanced_node) = enhanced.get(node.backend_node_id.inner()) {
-            if is_propagating_element(enhanced_node) {
-                new_bounds = enhanced_node.bounds;
-            }
-        }
-    }
-    let propagate = new_bounds.or(active_bounds);
-
-    for child in node.children.iter().flatten() {
-        filter_tree_recursive(child, propagate, enhanced, excluded);
-    }
-    for shadow_root in node.shadow_roots.iter().flatten() {
-        filter_tree_recursive(shadow_root, propagate, enhanced, excluded);
-    }
-    if let Some(content_document) = &node.content_document {
-        filter_tree_recursive(content_document, propagate, enhanced, excluded);
-    }
-    if let Some(template_content) = &node.template_content {
-        filter_tree_recursive(template_content, propagate, enhanced, excluded);
-    }
+    candidates.retain(|candidate| !excluded.contains(&candidate.backend_node_id_value()));
 }
 
 /// Mirrors Python's `_should_exclude_child`: exclude a contained descendant
@@ -886,21 +854,16 @@ fn node_attributes(node: &Node) -> HashMap<String, String> {
         .collect()
 }
 
-/// The ids of the frames below `node` whose documents are part of this tree.
-pub(crate) fn collect_frame_ids(node: &Node, frame_ids: &mut Vec<String>) {
-    if node.content_document.is_some() {
-        frame_ids.extend(node.frame_id.as_ref().map(|id| id.inner().clone()));
-    }
-    let children = node.children.iter().flatten();
-    for child in children
-        .chain(node.shadow_roots.iter().flatten())
-        .chain(node.content_document.as_deref())
-    {
-        collect_frame_ids(child, frame_ids);
-    }
+/// The ids of the frames whose documents are part of this tree.
+pub(crate) fn frame_ids(tree: &DomTree) -> Vec<String> {
+    tree.walk(0, |node| node.link != Link::TemplateContent)
+        .filter(|(_, node)| node.link == Link::ContentDocument)
+        .filter_map(|(_, document)| tree.nodes[document.parent?].frame_id.clone())
+        .collect()
 }
 
-fn node_label(node: &Node, sensitive_seen: &HashSet<i64>) -> String {
+fn node_label(tree: &DomTree, at: usize, sensitive_seen: &HashSet<i64>) -> String {
+    let node = &tree.nodes[at];
     let secret = is_secret_field(node, sensitive_seen);
     ["aria-label", "title", "placeholder", "value", "alt"]
         .into_iter()
@@ -908,37 +871,17 @@ fn node_label(node: &Node, sensitive_seen: &HashSet<i64>) -> String {
         .filter_map(|name| attr_value(node, name))
         .find(|value| !value.trim().is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            let mut parts = Vec::new();
-            collect_text(node, sensitive_seen, &mut parts);
-            parts.join(" ")
-        })
+        .unwrap_or_else(|| text_below(tree, at, sensitive_seen))
 }
 
 /// Image clues supplement a control's label, including directly clickable images.
-fn image_context(node: &Node) -> String {
-    let mut contexts = Vec::new();
-    if let Some(context) = image_clues(node) {
-        contexts.push(context);
-    }
-    let mut children = vec![node.children.as_deref().unwrap_or_default().iter()];
-    let mut visited = 0;
-    while let Some(iterator) = children.last_mut() {
-        if contexts.len() >= MAX_IMAGE_CONTEXTS || visited >= MAX_IMAGE_DESCENDANTS {
-            break;
-        }
-        let Some(child) = iterator.next() else {
-            children.pop();
-            continue;
-        };
-        visited += 1;
-        if let Some(context) = image_clues(child) {
-            contexts.push(context);
-        }
-        if let Some(descendants) = child.children.as_deref() {
-            children.push(descendants.iter());
-        }
-    }
+fn image_context(tree: &DomTree, at: usize) -> String {
+    let images = tree.walk(at, |node| node.link == Link::Child);
+    let contexts: Vec<String> = images
+        .take(1 + MAX_IMAGE_DESCENDANTS)
+        .filter_map(|(_, node)| image_clues(node))
+        .take(MAX_IMAGE_CONTEXTS)
+        .collect();
     contexts.join(" ")
 }
 
@@ -991,35 +934,35 @@ fn image_file_name(src: &str) -> Option<String> {
     (!file_name.is_empty()).then(|| file_name.to_owned())
 }
 
-/// The text below `node`, without what secret fields hold: Chrome keeps the live value of a field
-/// as text in its shadow root.
-fn collect_text(node: &Node, sensitive_seen: &HashSet<i64>, parts: &mut Vec<String>) {
-    if is_secret_field(node, sensitive_seen) {
-        return;
-    }
-    if node.node_type == 3 {
-        let text = node.node_value.trim();
-        if !text.is_empty() {
-            parts.push(text.to_owned());
+/// The text below an element, without what secret fields hold: Chrome keeps the live value of a
+/// field as text in its shadow root. It ends where [`short_text`] cuts it anyway, or a deep page
+/// would be read again for every element around it.
+fn text_below(tree: &DomTree, at: usize, sensitive_seen: &HashSet<i64>) -> String {
+    let shown = |node: &Node| {
+        matches!(node.link, Link::Child | Link::ShadowRoot)
+            && !is_secret_field(node, sensitive_seen)
+    };
+    let mut text = String::new();
+    for (_, node) in tree.walk(at, shown).filter(|(_, node)| node.node_type == 3) {
+        for word in node.node_value.split_whitespace() {
+            text.push_str(word);
+            text.push(' ');
+        }
+        // A character takes at most 4 bytes.
+        if text.len() > 4 * MAX_TEXT_CHARS {
+            break;
         }
     }
-
-    for child in node.children.iter().flatten() {
-        collect_text(child, sensitive_seen, parts);
-    }
-    for shadow_root in node.shadow_roots.iter().flatten() {
-        collect_text(shadow_root, sensitive_seen, parts);
-    }
+    text
 }
 
 pub(crate) fn short_text(text: String) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    const MAX_CHARS: usize = 80;
-    if compact.chars().count() <= MAX_CHARS {
+    if compact.chars().count() <= MAX_TEXT_CHARS {
         return compact;
     }
 
-    compact.chars().take(MAX_CHARS).collect()
+    compact.chars().take(MAX_TEXT_CHARS).collect()
 }
 
 pub(crate) fn attr_value<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
@@ -1034,12 +977,23 @@ pub(crate) fn attr_value<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
 mod tests {
     use super::{
         attribute_is_sensitive, cap_live_value, collect_interactive_elements, image_file_name,
-        is_toggle_type, EnhancedNode, Node, Rect, MAX_LIVE_VALUE_CHARS,
+        is_toggle_type, DomTree, EnhancedNode, Node, Rect, MAX_LIVE_VALUE_CHARS,
     };
     use std::collections::HashMap;
 
-    fn element(id: i64, tag: &str, attributes: &[(&str, &str)], children: Vec<Node>) -> Node {
-        serde_json::from_value(serde_json::json!({
+    /// An element and what is below it, as Chrome lists them.
+    fn element(
+        id: i64,
+        tag: &str,
+        attributes: &[(&str, &str)],
+        children: Vec<Vec<Node>>,
+    ) -> Vec<Node> {
+        let mut listed = Vec::new();
+        for child in children {
+            listed.extend(child);
+            listed.last_mut().expect("a child").parent_id = Some(id);
+        }
+        let node = serde_json::from_value(serde_json::json!({
             "nodeId": id,
             "backendNodeId": id,
             "nodeType": 1,
@@ -1047,12 +1001,15 @@ mod tests {
             "localName": tag,
             "nodeValue": "",
             "attributes": attributes.iter().flat_map(|(name, value)| [name, value]).collect::<Vec<_>>(),
-            "children": children,
         }))
-        .expect("valid DOM fixture")
+        .expect("valid DOM fixture");
+        listed.push(node);
+        listed
     }
 
-    fn control_text(node: &Node, label: &str) -> String {
+    fn control_text(listed: Vec<Node>, label: &str) -> String {
+        let tree = DomTree::new(listed);
+        let node = &tree.nodes[0];
         let enhanced = EnhancedNode {
             backend_node_id: Some(node.backend_node_id),
             tag: node.local_name.clone(),
@@ -1068,7 +1025,7 @@ mod tests {
         };
         let nodes = HashMap::from([(*node.backend_node_id.inner(), enhanced)]);
         let mut candidates = Vec::new();
-        collect_interactive_elements(node, &nodes, &mut candidates);
+        collect_interactive_elements(&tree, &nodes, &mut candidates);
         assert_eq!(candidates.len(), 1);
         candidates
             .pop()
@@ -1099,7 +1056,7 @@ mod tests {
             ),
             element(1, "img", &image_attributes, vec![]),
         ] {
-            let text = control_text(&node, "Existing label");
+            let text = control_text(node, "Existing label");
             for clue in [
                 "Existing label",
                 "image_alt=Payment card",
@@ -1120,7 +1077,7 @@ mod tests {
             "\u{1f}da\tta:image/png;base64,must-not-leak\r",
         ] {
             let node = element(1, "img", &[("alt", "Card"), ("src", src)], vec![]);
-            let text = control_text(&node, "Card");
+            let text = control_text(node, "Card");
             assert!(text.contains("image_alt=Card"));
             assert!(
                 !text.contains("image_src="),
@@ -1134,7 +1091,7 @@ mod tests {
             &[("src", "\0 /icons/ca\rrd.png?token=private\x1f")],
             vec![],
         );
-        assert_eq!(control_text(&node, ""), "image_src=card.png");
+        assert_eq!(control_text(node, ""), "image_src=card.png");
     }
 
     #[test]
@@ -1158,7 +1115,7 @@ mod tests {
             ),
         ] {
             let node = element(1, "img", &[("src", src)], vec![]);
-            let text = control_text(&node, "Safe label");
+            let text = control_text(node, "Safe label");
             assert_eq!(text, want);
             for private_part in ["image-user", "<password>", "image.test", "hidden"] {
                 assert!(!text.contains(private_part));
@@ -1181,11 +1138,11 @@ mod tests {
             ],
             vec![],
         );
-        assert_eq!(control_text(&node, "Existing label"), "Existing label");
+        assert_eq!(control_text(node, "Existing label"), "Existing label");
 
         let source_at_limit = format!("/{}/card.png", "é".repeat(4086));
         let node = element(1, "img", &[("src", &source_at_limit)], vec![]);
-        assert_eq!(control_text(&node, ""), "image_src=card.png");
+        assert_eq!(control_text(node, ""), "image_src=card.png");
     }
 
     #[test]
@@ -1200,13 +1157,13 @@ mod tests {
         };
         let node = element(1, "button", &[], images());
         assert_eq!(
-            control_text(&node, ""),
+            control_text(node, ""),
             "image_src=first.png image_src=second.png image_src=third.png"
         );
 
         let node = element(1, "img", &[("src", "/self.png")], images());
         assert_eq!(
-            control_text(&node, ""),
+            control_text(node, ""),
             "image_src=self.png image_src=first.png image_src=second.png"
         );
     }
@@ -1227,7 +1184,7 @@ mod tests {
             children.push(element(200, "img", &[("src", "/last.png")], vec![]));
             let node = element(1, "button", &[], children);
             assert_eq!(
-                control_text(&node, ""),
+                control_text(node, ""),
                 want,
                 "{ignored} preceding descendants"
             );

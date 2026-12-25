@@ -1,12 +1,27 @@
 //! JSON from Chrome and Python, where a page can put half a surrogate pair into any string.
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[derive(Deserialize)]
+struct Head {
+    id: u64,
+}
 
 /// Parses `text`. serde_json refuses lone surrogate escapes such as `\ud83d`, which JavaScript
 /// strings may hold; those become U+FFFD instead of losing the whole message.
+///
+/// It also refuses more than 128 levels. Of such a message its `id` is left, and an `error` that
+/// says so: somebody waits for it.
 pub(crate) fn parse(text: &str) -> Option<Value> {
     serde_json::from_str(text)
         .or_else(|_| serde_json::from_str(&without_lone_surrogates(text)))
+        .or_else(|error| {
+            let Head { id } = serde_json::from_str(text)?;
+            Ok::<_, serde_json::Error>(
+                json!({ "id": id, "error": { "message": error.to_string() } }),
+            )
+        })
         .ok()
 }
 
@@ -52,5 +67,15 @@ mod tests {
         assert_eq!(value["c"], "\\ud83d");
         assert_eq!(value["d"], "\u{FFFD}");
         assert!(parse("{\"a\":\"\\").is_none());
+    }
+
+    #[test]
+    fn a_message_nested_too_deep_keeps_its_id() {
+        let deep = |head: &str| format!("{{{head}\"x\":{}{}}}", "[".repeat(5000), "]".repeat(5000));
+        let message = parse(&deep("\"id\":7,")).unwrap();
+        assert_eq!(message["id"], 7);
+        let error = message["error"]["message"].as_str().unwrap();
+        assert!(error.starts_with("recursion limit exceeded"), "{error}");
+        assert!(parse(&deep("")).is_none());
     }
 }
