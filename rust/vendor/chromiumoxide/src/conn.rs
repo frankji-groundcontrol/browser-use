@@ -10,7 +10,8 @@ use futures::task::{Context, Poll};
 use futures::{SinkExt, StreamExt};
 
 use chromiumoxide_cdp::cdp::browser_protocol::target::SessionId;
-use chromiumoxide_types::{CallId, EventMessage, Message, MethodCall, MethodId};
+use chromiumoxide_types::{CallId, EventMessage, Message, MethodCall, MethodId, Response};
+use serde::Deserialize;
 
 use crate::error::CdpError;
 use crate::error::Result;
@@ -111,6 +112,55 @@ impl<T: EventMessage> Connection<T> {
     }
 }
 
+/// vendored change: what a message is, when the rest of it does not parse
+#[derive(Deserialize)]
+struct Head {
+    id: Option<CallId>,
+    method: Option<String>,
+}
+
+/// vendored change: reads one message. An answer that does not parse, such as one nested deeper than
+/// `serde_json` goes, becomes an error for its command, which would otherwise wait for its time limit.
+/// `None` is an event that does not parse: new Chrome versions add events and change them.
+fn read<T: EventMessage>(text: String) -> Option<Result<Message<T>>> {
+    let text = crate::surrogates::replace_lone_surrogates(text);
+    let err = match serde_json::from_str::<Message<T>>(&text) {
+        Ok(msg) => {
+            tracing::trace!("Received {:?}", msg);
+            return Some(Ok(msg));
+        }
+        Err(err) => err,
+    };
+    match serde_json::from_str(&text) {
+        Ok(Head { id: Some(id), .. }) => {
+            let why = serde_json::from_str::<Response>(&text).err().unwrap_or(err);
+            tracing::error!("Failed to deserialize the answer to command {}: {}", id, why);
+            let error = chromiumoxide_types::Error {
+                code: -32700,
+                message: format!("unreadable answer: {why}"),
+            };
+            Some(Ok(Message::Response(Response {
+                id,
+                result: None,
+                error: Some(error),
+            })))
+        }
+        Ok(Head {
+            method: Some(method),
+            ..
+        }) => {
+            let why = serde_json::from_str::<T>(&text).err();
+            tracing::debug!(%method, ?why, "Skipped an event that this version does not know");
+            None
+        }
+        _ => {
+            tracing::debug!(target: "chromiumoxide::conn::raw_ws::parse_errors", msg = text, "Failed to parse raw WS message");
+            tracing::error!("Failed to deserialize WS response {}", err);
+            Some(Err(err.into()))
+        }
+    }
+}
+
 impl<T: EventMessage + Unpin> Stream for Connection<T> {
     type Item = Result<Message<T>>;
 
@@ -139,22 +189,14 @@ impl<T: EventMessage + Unpin> Stream for Connection<T> {
 
         // read from the ws
         match ready!(pin.ws.poll_next_unpin(cx)) {
-            Some(Ok(WsMessage::Text(text))) => {
-                // vendored change
-                let text = crate::surrogates::replace_lone_surrogates(text);
-                let ready = match serde_json::from_str::<Message<T>>(&text) {
-                    Ok(msg) => {
-                        tracing::trace!("Received {:?}", msg);
-                        Ok(msg)
-                    }
-                    Err(err) => {
-                        tracing::debug!(target: "chromiumoxide::conn::raw_ws::parse_errors", msg = text, "Failed to parse raw WS message");
-                        tracing::error!("Failed to deserialize WS response {}", err);
-                        Err(err.into())
-                    }
-                };
-                Poll::Ready(Some(ready))
-            }
+            // vendored change: see `read`
+            Some(Ok(WsMessage::Text(text))) => match read(text) {
+                Some(msg) => Poll::Ready(Some(msg)),
+                None => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            },
             Some(Ok(WsMessage::Close(_))) => Poll::Ready(None),
             // ignore ping and pong
             Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {

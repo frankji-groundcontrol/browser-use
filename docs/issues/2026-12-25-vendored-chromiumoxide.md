@@ -1,10 +1,10 @@
-# `chromiumoxide` 0.7.0 is vendored with four fixes
+# `chromiumoxide` 0.7.0 is vendored with five fixes
 
 Status: open
 Found: 2026-12-25
 
 `rust/vendor/chromiumoxide` is the published 0.7.0 crate (its source matches the
-crates.io archive whose checksum was in `Cargo.lock`) plus about 90 lines, each
+crates.io archive whose checksum was in `Cargo.lock`) plus about 150 lines, each
 marked "vendored change":
 
 1. Half of a cut emoji arrives as a lone `\udXXX` escape, which `serde_json`
@@ -17,6 +17,20 @@ marked "vendored change":
    whose caller had given up. Both are now dropped at once.
 4. A page whose setup took over 30 s was closed: that popup while its dialog waits
    for a Python cell's answer. The setup now starts over.
+5. The crate knows the DevTools protocol of mid-2024, and logged an error for every
+   message that did not fit. Chromium 158 sends three such events, each several times
+   per page: `Network.requestWillBeSentExtraInfo` and `Network.responseReceivedExtraInfo`
+   (the address space `Loopback` is new and `privateNetworkRequestPolicy` is gone), and
+   `Page.frameRequestedNavigation` (the reason `initialFrameNavigation` is new). Nothing
+   here uses them. Such an event is now skipped with a debug line that names it. An
+   answer that does not parse left its command waiting for 30 s; it now fails the
+   command at once.
+
+An answer to `DOM.getDocument` still does not parse when the page is nested about 60
+elements deep: `serde_json` stops at 128 levels. `browser_get_state` then fails at once,
+where it used to wait 30 s first. A cell that asks for the whole document still waits
+for its time limit, because `bu-repl` reads answers with the same limit. Lifting it is
+not enough: reading nodes nested that deep overflowed a 2 MB stack in a debug build.
 
 All have to be made inside the crate. Releases 0.8.0, 0.9.0 and 0.9.1 exist; whether
 they contain any of the fixes was not checked.
@@ -27,5 +41,7 @@ Move the workspace to the newest `chromiumoxide`, delete `rust/vendor`, and run
 `half_an_emoji_in_the_page_does_not_break_reading_it`,
 `a_dialog_in_a_popup_does_not_freeze_the_tools`,
 `a_popups_own_dialog_waits_for_the_cells_answer` and the `navigation` tests in `bu-mcp`,
-and `a_download_or_a_silent_server_is_no_page_and_spares_the_next_one` in `bu-cdp`. If
-one fails, offer that fix upstream and keep only its part of the copy.
+and `a_download_or_a_silent_server_is_no_page_and_spares_the_next_one`,
+`an_event_newer_than_the_client_is_no_error` and
+`a_command_whose_answer_cannot_be_read_fails_at_once` in `bu-cdp`. If one fails, offer
+that fix upstream and keep only its part of the copy.
