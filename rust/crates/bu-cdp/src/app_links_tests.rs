@@ -238,6 +238,11 @@ async fn a_clicked_link_leaves_its_page_alone_on_any_profile() -> anyhow::Result
             (format!("{site}/"), ""),
             (format!("{site}/"), "cover()"),
             (format!("{site}/no-origin"), ""),
+            // A click within the click must not cost the first one its listener.
+            (
+                format!("{site}/no-origin"),
+                "addEventListener('click', event => { if (event.isTrusted) document.body.click(); })",
+            ),
             (
                 format!("{site}/"),
                 "document.body.innerHTML = `<iframe sandbox='allow-scripts allow-popups' \

@@ -93,8 +93,8 @@ pub(crate) fn block_in(profile: &Path) -> Result<()> {
 
 /// Nothing tells of a navigation in a document without an origin (a `data:` page, a sandboxed one), nor
 /// of one that a frame starts in the tab around it. The click on a link is heard there too, after
-/// every handler of the page, which may have dealt with the link itself: hence the new place at the
-/// end of the line for each click.
+/// every handler of the page, which may have dealt with the link itself: hence a listener at the end
+/// of the line for each click, also for one that the page makes while it handles another.
 fn listener() -> String {
     format!(
         "{{ const stop = (event, url) => {{ \
@@ -110,9 +110,13 @@ fn listener() -> String {
                 stop(event, (link.href.baseVal ?? link.href).trim()); \
         }}; \
         for (const type of ['click', 'auxclick']) \
-            addEventListener(type, () => {{ \
-                removeEventListener(type, clicked); \
-                addEventListener(type, clicked); \
+            addEventListener(type, event => {{ \
+                const last = heard => {{ \
+                    if (heard !== event) return; \
+                    removeEventListener(type, last); \
+                    clicked(event); \
+                }}; \
+                addEventListener(type, last); \
             }}, {{ capture: true }}); }}",
         json!(BROWSER_SCHEMES)
     )
