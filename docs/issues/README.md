@@ -5,7 +5,7 @@
 - [2026-12-25 — Vendored `chromiumoxide`](2026-12-25-vendored-chromiumoxide.md) — 0.7.0 carries four fixes in `rust/vendor` until a release has them.
 
 - [2026-12-25 — Headless shell chosen over full Chromium](2026-12-25-headless-shell-chosen-over-full-chromium.md)
-  — text sorting picks the wrong browser, so clipboard reads are empty on MBP-local; fixed on a work branch, not installed.
+  — resolved: text sorting picked the wrong browser, so clipboard reads were empty on MBP-local.
 
 - [2026-10-25 — Rust module size follow-up](2026-10-25-rust-module-size-debt.md) — bounded responsibility splits after the upstream behavior ports.
 

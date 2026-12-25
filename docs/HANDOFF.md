@@ -2,19 +2,18 @@
 
 ## Current: upstream 1.0 alignment (2026-12-25)
 
-- **Published:** `franky-rust`, now the fork's default branch, contains upstream
-  1.0.12 (`9047c4afa`). Changes are pushed to it directly, without pull requests.
-- **In progress, not published:** the Rust work that matches 1.0 is on the local branch
-  `sync/integ`. A review found 56 defects, 5 of them blockers. The model, agent and browser fixes are
-  merged there; the REPL fixes are being finished on `sync/fixrepl`. Do not install
-  `sync/integ` before both are merged and the full suite passes.
-- **Installed:** nothing new. This Mac runs the 2026-10-25 build. MBP-local runs one
-  from 2026-09-22, where clipboard reads come back empty
-  ([issue](issues/2026-12-25-headless-shell-chosen-over-full-chromium.md)).
-- **MBP-local host:** its `chromium` command was repaired
-  ([record](changelogs/2026-12-25-mbp-local-chromium-wrapper.md)).
-- **Next:** the open steps in the
-  [plan](plans/2026-12-25-upstream-1-0-sync/2026-12-25-upstream-1-0-sync.md).
+- **Released:** `franky-rust`, now the fork's default branch, contains upstream 1.0.12
+  and the matching Rust work. Changes are pushed to it directly, without pull requests.
+- **Installed on both Macs:** source `25ff38f18`, 23 tools. Reconnect MCP clients to load
+  it. Roll back with `~/.local/bin/browser-use-rs.prev-20261225`.
+- **Read first:** [what changes for users](changelogs/2026-12-25-upstream-1-0-sync/index.md)
+  and the [verification](changelogs/2026-12-25-upstream-1-0-sync/verification.md).
+- **Owner's decision:** whether `browser_exec`, which runs Python as the user, stays on
+  by default. `BROWSER_USE_DISABLE_EXEC=true` turns it and the agent off.
+- **Open:** [clicks after an app link](issues/2026-12-25-app-links-swallow-clicks.md) and
+  the [vendored `chromiumoxide`](issues/2026-12-25-vendored-chromiumoxide.md).
+- **Upstream since:** `63b4db793` and `8120d1d56` change only a packaging workflow and
+  are not merged.
 
 ## Earlier local sync (2026-10-25)
 

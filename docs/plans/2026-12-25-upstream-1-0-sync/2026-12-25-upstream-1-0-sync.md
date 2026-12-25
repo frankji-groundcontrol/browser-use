@@ -2,7 +2,7 @@
 
 Date: 2026-12-25
 Owner: Claude
-Status: in progress
+Status: complete
 
 ## Outcome
 
@@ -47,19 +47,21 @@ agent now writes Python in a persistent REPL over raw CDP. See
       second reviewer confirmed the 35 from code review; the tester reproduced the
       other 21 on the built server.
 - [x] Model and agent fixes (`4ea365224`) and browser fixes (`12af9d373`), merged into
-      `sync/integ` as `961362070`. The combined tree has not been tested yet.
-- [ ] REPL fixes on `sync/fixrepl`: wrong element after a cell, domain-limit bypass
+      `sync/integ` as `961362070`.
+- [x] REPL fixes (`89f0aca06`): wrong element after a cell, domain-limit bypass
       through a redirect, lost tabs, dialogs, download location.
-- [ ] Merge `sync/fixrepl`, run the full suite, and replay the reported defects.
-- [ ] Push, install on both Macs, and pass the clipboard check on MBP-local.
+- [x] Merge everything, pass the full suite (441 tests) and replay the five blockers. The
+      replay found one more defect, fixed for direct navigation (`794e9012d`).
+- [x] Push `25ff38f18`, install on both Macs, and pass the clipboard check on MBP-local.
 
-The `sync/*` branches are local to this machine and not pushed.
+Evidence: [verification](../../changelogs/2026-12-25-upstream-1-0-sync/verification.md).
+Left open: [app links swallow clicks](../../issues/2026-12-25-app-links-swallow-clicks.md).
 
 ## Host repairs asked for by the owner
 
 - [x] The `chromium` command on MBP-local:
       [change record](../../changelogs/2026-12-25-mbp-local-chromium-wrapper.md).
-- [ ] Empty clipboard reads on MBP-local, delivered by this release:
+- [x] Empty clipboard reads on MBP-local, delivered by this release:
       [issue](../../issues/2026-12-25-headless-shell-chosen-over-full-chromium.md).
 
 ## Open question for the owner

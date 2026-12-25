@@ -1,6 +1,6 @@
 # Playwright's headless shell is chosen over full Chromium, and its clipboard reads are empty
 
-Status: fixed on a work branch, not installed
+Status: resolved 2026-12-25
 Found: 2026-12-25
 
 `browser_read_clipboard` on MBP-local returns 0 characters right after a page's Copy
@@ -21,8 +21,8 @@ Only a host whose `~/.cache/ms-playwright` leads to both kinds of build is affec
 ## Resolution
 
 Full builds are compared by numeric revision first; a headless shell is used only when
-there is no full build. The fix is on `sync/integ`, not installed yet. It was not
-shipped alone because full Chromium makes `browser_go_back` wait 5 s and saves
-downloads to `~/Downloads`; both are fixed in the same release.
+there is no full build. It shipped together with fixes for two things full Chromium does
+differently: `browser_go_back` waited 5 s, and downloads went to `~/Downloads`.
 
-Done when: the clipboard check passes against the installed binary on MBP-local.
+The clipboard check passes against the installed binary on MBP-local; see the
+[verification](../changelogs/2026-12-25-upstream-1-0-sync/verification.md#delivery).
