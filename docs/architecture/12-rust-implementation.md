@@ -63,8 +63,8 @@ worker leaves the browser alone, and variables survive a browser relaunch.
   running, and later calls return the rest. Only `browser_close_all` or the end
   of the server stops it, with everything it started.
 - **Exclusion.** `browser_exec` and `retry_with_browser_use_agent` refuse to run
-  beside each other. `BROWSER_USE_DISABLE_EXEC=true` turns both off, because the
-  agent runs Python too.
+  beside each other. `BROWSER_USE_DISABLE_EXEC=true` turns both off and lists
+  neither, because the agent runs Python too.
 - **Environment.** The child gets an allowlist: no keys, no `BROWSER_USE_CDP_URL`.
   This keeps secrets out of printed output; it is not a sandbox.
 - **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
@@ -123,7 +123,8 @@ whole conversation goes out with every request.
 - **Cells.** One at a time, killed after 120 s, in a private workspace directory.
   What `screenshot()` and `show_image()` show follows the tool results as a user
   message, which every wire format accepts. Above 20 messages with images, all but
-  the newest 2 lose them. `use_vision=false` sends no image anywhere.
+  the newest 2 lose them. `use_vision=false` sends no image anywhere. When the
+  model refuses images, the run goes on from text and the report says so.
 - **Budgets.** `max_steps` turns may act. A run they leave unfinished gets one turn
   that can only deliver, and one repair. So does a run at 90% of its 1700 s, or
   earlier on a shorter one. Cells and requests stop where that turn starts.
@@ -131,10 +132,17 @@ whole conversation goes out with every request.
   to run lead to the delivery turn and status `error`. A provider failure or a
   browser that cannot be started again ends the acting at once, and no further
   request is made to dress up the result: the report holds the last
-  `checkpoint(..., partial=True)`, else the model's last text.
+  `checkpoint(..., partial=True)`, else the model's last text. One exception: a rate
+  limit, server or connection error in the last minute before the delivery turn
+  leads to that turn, which has time of its own.
 - **Long runs.** Above 180,000 characters, or when the provider says the request is
   too long, everything before the last two turns becomes a summary with a link to
   the full text in the workspace.
+- **Claude's thinking** is [signed](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)
+  together with the system prompt, the tools and every earlier message, and refused
+  once any of them changed. So with `anthropic-messages` the delivery turn still
+  lists `python`, which then runs nothing, and whenever old images or turns are
+  replaced, the thinking after them is left out.
 - **Judge.** One more request to the same model, at low effort, with the trace and
   the last 4 distinct screenshots. Its verdict stands beside the agent's own, which
   is `unknown` when the agent gave none.
@@ -156,10 +164,12 @@ behind the `bedrock` feature. Endpoint, API key, API kind and model are explicit
 legacy provider variables do not select a backend. `complete` and `stream`
 share one request path: a 429 gets 11 attempts and honours the
 provider's own wait up to 60 s, a server or connection error gets 6, and a reply
-that fails or breaks off after it started is repeated once. An exhausted quota is
-reported at once. A caller can set a deadline, which bounds both the waits and the
-answer. Failures downcast to `LlmError`, whose kind tells a caller what it can do;
-its text names the root cause and carries no key. Requests are stateless
+that fails or breaks off after it started is repeated once. So is an unstreamed
+request whose connection broke, because it may have been answered and billed. An
+exhausted quota or a withheld reply (`content_filter`, `refusal`) is reported at once.
+A caller can set a deadline, which bounds both the waits and the answer. Failures
+downcast to `LlmError`, whose kind tells a caller what it can do; its text names the
+root cause and carries neither the key nor the gateway's host. Requests are stateless
 (`store: false`), so `Completion::replay` holds the reasoning the next request has
 to send back.
 

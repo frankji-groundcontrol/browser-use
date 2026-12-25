@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 
 use crate::completion::{build_request, parse_completion};
 use crate::error::Sent;
+use crate::stream::StreamState;
 use crate::test_server::{client_with, json_ok, reply, sent_bodies, serve, sse, Reply};
 use crate::{
     message, message_with_image, Completion, CompletionRequest, ConversationMessage, LlmApi,
@@ -410,6 +411,16 @@ async fn reasoning_goes_back_as_the_provider_sent_it() {
         body["messages"][1]["tool_calls"][0]["function"]["arguments"],
         "{}"
     );
+
+    // Gemini refuses a call that comes back without the signature beside it.
+    let signed = json!([
+        {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}, "extra_content": {"google": {"thought_signature": "signed"}}},
+        {"id": "c2", "type": "function", "function": {"name": "lookup", "arguments": "{}"}},
+    ]);
+    let turn = json!({"content": null, "tool_calls": signed});
+    let reply = json_ok(json!({"choices": [{"message": turn}]}).to_string());
+    let (_, body) = replayed(LlmApi::OpenAiChat, reply).await;
+    assert_eq!(body["messages"][1]["tool_calls"], signed);
 }
 
 #[tokio::test]
@@ -519,6 +530,38 @@ fn a_reply_at_the_output_limit_is_a_typed_error_on_every_format() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_reply_the_provider_withheld_is_never_an_answer() {
+    let part = json!([{"type": "text", "text": "The first three rows are"}]);
+    let details = json!({"type": "refusal", "category": "cyber", "explanation": "It could enable cyber harm."});
+    for (api, body, reason) in [
+        (
+            LlmApi::OpenAiChat,
+            json!({"choices": [{"message": {"content": "The first three rows are"}, "finish_reason": "content_filter"}]}),
+            "content_filter",
+        ),
+        (
+            LlmApi::AnthropicMessages,
+            json!({"content": part, "stop_reason": "refusal", "stop_details": details}),
+            "It could enable cyber harm.",
+        ),
+        (
+            LlmApi::AnthropicMessages,
+            json!({"content": [], "stop_reason": "refusal", "stop_details": null}),
+            "refusal",
+        ),
+    ] {
+        let error = parsed(api, body).unwrap_err();
+        // Not `InvalidReply`: the same request would be refused again.
+        assert_eq!(error.kind, LlmErrorKind::Other, "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let mut state = StreamState::new(LlmApi::AnthropicMessages, Sent::default());
+    let end = json!({"type": "message_delta", "delta": {"stop_reason": "refusal", "stop_details": details}});
+    let error = state.event(&end.to_string(), &mut |_| {}).unwrap_err();
+    assert!(error.to_string().contains("cyber harm"), "{error}");
 }
 
 #[test]

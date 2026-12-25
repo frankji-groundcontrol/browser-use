@@ -75,7 +75,7 @@ pub(crate) struct StreamState {
     tools: BTreeMap<usize, PartialTool>,
     /// The reply in the provider's own form, for [`Completion::replay`].
     items: BTreeMap<usize, Value>,
-    usage: Option<TokenUsage>,
+    pub(crate) usage: Option<TokenUsage>,
     finish_reason: Option<String>,
     done: bool,
 }
@@ -226,6 +226,7 @@ impl StreamState {
                 }
             }
             "response.incomplete" => {
+                self.usage = responses::usage(&value["response"]["usage"]);
                 let reason = value["response"]["incomplete_details"]["reason"].as_str();
                 return Err(LlmError::incomplete(reason.unwrap_or("unknown")).into());
             }
@@ -330,11 +331,9 @@ impl StreamState {
                 }
             }
             "message_delta" => {
+                anthropic::check_stop(&value["delta"])?;
                 if let Some(reason) = value["delta"]["stop_reason"].as_str() {
                     self.finish_reason = Some(reason.to_owned());
-                    if matches!(reason, "max_tokens" | "model_context_window_exceeded") {
-                        return Err(LlmError::incomplete(reason).into());
-                    }
                 }
                 if let Some(output_tokens) = value["usage"]["output_tokens"].as_u64() {
                     let previous = self.usage.clone().unwrap_or_default();

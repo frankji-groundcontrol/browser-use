@@ -238,10 +238,17 @@ impl LlmClient {
         let clock = Clock::start(deadline);
         let end = clock.end_after(self.answer_timeout);
         let sending = self.authenticate(self.http.post(url)).json(body).send();
-        let mut response = clock
-            .until(end, sending)
-            .await?
-            .map_err(|error| broken(error, Retry::Transient))?;
+        let mut response = clock.until(end, sending).await?.map_err(|error| {
+            // Unless it streams, the head comes once the answer is complete, so a broken
+            // connection may have carried one that is billed.
+            let unanswered = body["stream"] == true || error.is_connect();
+            let retry = if unanswered {
+                Retry::Transient
+            } else {
+                Retry::Once
+            };
+            broken(error, retry)
+        })?;
         let status = response.status();
         let headers = response.headers().clone();
         let content_type = headers
@@ -301,9 +308,14 @@ impl LlmClient {
         {
             for event in decoder.push(&chunk)? {
                 end = clock.end_after(self.stream_timeout);
-                state.event(&event, emit)?;
+                state
+                    .event(&event, emit)
+                    .map_err(|error| LlmError::from(error).costing(state.usage.clone()))?;
                 if state.is_done() {
-                    return Ok(state.finish()?);
+                    let usage = state.usage.clone();
+                    return state
+                        .finish()
+                        .map_err(|error| LlmError::from(error).costing(usage));
                 }
             }
         }
@@ -329,10 +341,7 @@ impl LlmClient {
         }
         let endpoint = self.config.api.label();
         // Cut after it is scrubbed: half a key would no longer be recognised.
-        let said: String = scrub(&said, &self.config.api_key)
-            .chars()
-            .take(300)
-            .collect();
+        let said: String = self.scrub(&said).chars().take(300).collect();
         let message = if unknown_model {
             format!(
                 "{:?} is not a model this {endpoint} endpoint offers (HTTP {status}: {said}); check BROWSER_USE_LLM_MODEL",
@@ -348,10 +357,20 @@ impl LlmClient {
         Failure::Failed(LlmError { message, ..error }, headers)
     }
 
-    /// The error as callers get it. Providers quote the key they were sent.
+    /// The error as callers get it.
     fn report(&self, error: LlmError) -> anyhow::Error {
-        let message = scrub(&error.message, &self.config.api_key);
+        let message = self.scrub(&error.message);
         LlmError { message, ..error }.into()
+    }
+
+    /// `text` without the key and the gateway's host. Providers quote the one, error pages the other.
+    fn scrub(&self, text: &str) -> String {
+        let url = reqwest::Url::parse(&self.config.base_url).ok();
+        let text = match url.as_ref().and_then(|url| url.host_str()) {
+            Some(host) => text.replace(host, "<gateway>"),
+            None => text.to_owned(),
+        };
+        scrub(&text, &self.config.api_key)
     }
 
     /// Applies the protocol's authentication. Anthropic uses `x-api-key` plus a

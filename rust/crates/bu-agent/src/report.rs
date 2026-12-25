@@ -2,7 +2,7 @@
 
 use std::{fmt::Write, path::PathBuf};
 
-use bu_llm::Completion;
+use bu_llm::TokenUsage;
 
 use crate::judge::Judgement;
 
@@ -43,10 +43,10 @@ pub struct RunUsage {
 }
 
 impl RunUsage {
-    pub(crate) fn add(&mut self, reply: &Completion) {
+    /// Counts one reply. Some servers report no usage.
+    pub(crate) fn add(&mut self, usage: Option<&TokenUsage>) {
         self.requests += 1;
-        // Some servers report none.
-        if let Some(usage) = &reply.usage {
+        if let Some(usage) = usage {
             self.input += usage.input_tokens;
             self.cache_read += usage.cache_read_tokens;
             self.cache_write += usage.cache_write_tokens;
@@ -74,6 +74,8 @@ pub struct AgentRunReport {
     pub urls_visited: Vec<String>,
     pub seconds: f64,
     pub usage: RunUsage,
+    /// The model refused the screenshots, so the run went on without them.
+    pub text_only: bool,
     /// The workspace, if the agent left files in it.
     pub files: Option<PathBuf>,
     pub judgement: Option<Judgement>,
@@ -134,6 +136,12 @@ impl AgentRunReport {
             "Usage: {} input tokens ({} from cache), {} output tokens, {} requests",
             usage.input, usage.cache_read, usage.output, usage.requests
         ));
+        if self.text_only {
+            line(
+                "Note: the model refused the screenshots, so the run went on from text only"
+                    .to_owned(),
+            );
+        }
         if let Some(files) = &self.files {
             line(format!("Files left in: {}", files.display()));
         }

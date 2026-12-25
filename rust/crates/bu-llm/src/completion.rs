@@ -28,7 +28,7 @@ pub struct ToolCall {
     pub name: String,
     pub arguments: Value,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TokenUsage {
     /// All input, the cached part included.
     pub input_tokens: u64,
@@ -86,6 +86,23 @@ impl From<Completion> for ConversationMessage {
             text: completion.text,
             tool_calls: completion.tool_calls,
             replay: completion.replay,
+        }
+    }
+}
+impl ConversationMessage {
+    /// Takes Claude's thinking out of a turn. Its signature covers the system prompt,
+    /// the tools and every message before it, and Claude refuses it once any of those
+    /// changed, so this goes with every rewrite of an earlier message. After a rewrite
+    /// all later thinking has to go: a gap within it is refused too.
+    /// <https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks>
+    pub fn drop_signed_thinking(&mut self) {
+        if let Self::Assistant { replay, .. } = self {
+            replay.retain(|block| {
+                !matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            });
         }
     }
 }
@@ -149,7 +166,16 @@ pub(crate) fn parse_completion(api: LlmApi, body: &str, sent: Sent) -> Result<Co
     if let Some(error) = LlmError::inside_200(&value, sent) {
         return Err(error.into());
     }
-    parse_value(api, &value)
+    parse_value(api, &value).map_err(|error| {
+        let usage = match api {
+            LlmApi::OpenAiChat => openai::usage(&value["usage"]),
+            LlmApi::OpenAiResponses => responses::usage(&value["usage"]),
+            LlmApi::AnthropicMessages => anthropic::usage(&value["usage"]),
+            #[cfg(feature = "bedrock")]
+            LlmApi::Bedrock => None,
+        };
+        LlmError::from(error).costing(usage).into()
+    })
 }
 
 /// Reads a reply that is known not to be a failure.

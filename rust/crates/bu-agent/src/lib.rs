@@ -49,6 +49,8 @@ impl RunOptions {
 #[cfg(all(test, feature = "live-chrome"))]
 mod live_tests;
 #[cfg(test)]
+mod provider_tests;
+#[cfg(test)]
 mod test_server;
 #[cfg(test)]
 mod tests;

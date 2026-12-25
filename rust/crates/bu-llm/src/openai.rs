@@ -37,7 +37,7 @@ pub(crate) fn build(config: &LlmConfig, request: CompletionRequest) -> Value {
                 for (field, value) in replay.iter().filter_map(Value::as_object).flatten() {
                     turn[field] = value.clone();
                 }
-                if !tool_calls.is_empty() {
+                if !tool_calls.is_empty() && turn["tool_calls"].is_null() {
                     turn["tool_calls"] = tool_calls
                         .into_iter()
                         .map(|call| json!({"type": "function", "id": call.id, "function": {"name": call.name, "arguments": call.arguments.to_string()}}))
@@ -129,22 +129,24 @@ pub(crate) fn parse(body: &Value) -> Result<Completion> {
         return Err(anyhow!("LLM chat response contained no choices"));
     }
     let finish_reason = choice["finish_reason"].as_str();
-    if finish_reason == Some("length") {
-        return Err(LlmError::incomplete("length").into());
+    if let Some(reason @ ("length" | "content_filter")) = finish_reason {
+        return Err(LlmError::incomplete(reason).into());
     }
     let message = &choice["message"];
-    let reasoning: serde_json::Map<String, Value> = REASONING_FIELDS
+    let mut replay: serde_json::Map<String, Value> = REASONING_FIELDS
         .into_iter()
         .filter(|field| !message[*field].is_null())
         .map(|field| (field.to_owned(), message[field].clone()))
         .collect();
+    let calls = message["tool_calls"].as_array().into_iter().flatten();
+    // Gemini signs its calls in there and refuses one that comes back without it.
+    if calls.clone().any(|call| !call["extra_content"].is_null()) {
+        replay.insert("tool_calls".to_owned(), message["tool_calls"].clone());
+    }
     Ok(Completion {
         // Reasoning models, refusals and tool calls send a null content.
         text: message["content"].as_str().unwrap_or_default().to_owned(),
-        tool_calls: message["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        tool_calls: calls
             .map(|call| {
                 tool_call(
                     call["id"].as_str().unwrap_or_default(),
@@ -155,8 +157,8 @@ pub(crate) fn parse(body: &Value) -> Result<Completion> {
             .collect::<Result<_, _>>()?,
         usage: usage(&body["usage"]),
         finish_reason: finish_reason.map(str::to_owned),
-        replay: (!reasoning.is_empty())
-            .then_some(Value::Object(reasoning))
+        replay: (!replay.is_empty())
+            .then_some(Value::Object(replay))
             .into_iter()
             .collect(),
     })

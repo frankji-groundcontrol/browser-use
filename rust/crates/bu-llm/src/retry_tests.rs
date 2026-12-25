@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::test_server::{client_with, json_ok, reply, sent_bodies, serve, sse, Reply};
+use crate::test_server::{
+    client_with, drain_request, json_ok, reply, sent_bodies, serve, sse, Reply,
+};
 use crate::{message, ChatMessage, LlmApi, LlmError, LlmErrorKind};
 
 const HTTP_APIS: [LlmApi; 3] = [
@@ -282,6 +284,65 @@ async fn a_connection_failure_names_its_cause_and_not_the_host() {
             "{shown}"
         );
         assert!(!shown.contains(&port.to_string()), "{shown}");
+    }
+}
+
+#[tokio::test]
+async fn an_error_page_does_not_name_the_gateway() {
+    // As Cloudflare titles it: with the host the request went to.
+    let page = |status| Reply {
+        content_type: "text/html; charset=UTF-8",
+        ..reply(
+            status,
+            "<!DOCTYPE html><title>127.0.0.1 | 524: A timeout occurred</title>",
+        )
+    };
+    let json = reply(
+        "400 Bad Request",
+        format!(
+            r#"{{"error":{{"message":"{}http://127.0.0.1/v1 refused it"}}}}"#,
+            "x".repeat(200)
+        ),
+    );
+    for (replies, shown) in [
+        (vec![page("524 X").header("retry-after", "61")], "HTTP 524"),
+        (vec![page("404 Not Found"); 2], "HTTP 404"),
+        (vec![json], "refused it"),
+    ] {
+        let (result, _) = outcome(LlmApi::OpenAiResponses, replies).await;
+        let error = result.unwrap_err();
+        assert!(error.contains(shown), "{error}");
+        assert!(!error.contains("127.0.0.1"), "{error}");
+    }
+}
+
+/// Without streaming the head comes once the answer is complete, and that may be what was cut.
+#[tokio::test]
+async fn a_request_that_may_have_been_answered_is_repeated_once() {
+    for (api, repeats) in [
+        (LlmApi::OpenAiChat, 2..=2),
+        (LlmApi::AnthropicMessages, 2..=2),
+        (LlmApi::OpenAiResponses, 3..=6),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, requests) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                drain_request(&mut stream.unwrap());
+                let _ = seen.send(());
+            }
+        });
+        let mut request: crate::CompletionRequest = hi().into();
+        // Room for the first waits.
+        request.deadline = Some(Instant::now() + Duration::from_millis(3200));
+        let error = client_with(&base, api, &[])
+            .complete(request)
+            .await
+            .unwrap_err();
+        assert_eq!(kind_of(&error), LlmErrorKind::Transport, "{error}");
+        let sent = requests.try_iter().count();
+        assert!(repeats.contains(&sent), "{api:?}: {sent}");
     }
 }
 

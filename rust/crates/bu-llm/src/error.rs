@@ -5,7 +5,7 @@ use std::{fmt, sync::LazyLock};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::completion::{CompletionRequest, ToolChoice};
+use crate::completion::{CompletionRequest, TokenUsage, ToolChoice};
 use crate::message::{ContentPart, MessageContent};
 use crate::retry::Retry;
 use crate::ConversationMessage;
@@ -48,6 +48,8 @@ pub struct LlmError {
     pub status: Option<u16>,
     /// The provider's own error code.
     pub code: Option<String>,
+    /// What a reply that arrived but cannot be used has cost.
+    pub usage: Option<TokenUsage>,
     pub(crate) message: String,
     pub(crate) retry: Retry,
 }
@@ -136,6 +138,7 @@ impl LlmError {
             kind,
             status: None,
             code: None,
+            usage: None,
             message: message.into(),
             retry: Retry::Never,
         }
@@ -143,6 +146,16 @@ impl LlmError {
 
     pub(crate) fn retrying(self, retry: Retry) -> Self {
         Self { retry, ..self }
+    }
+
+    pub(crate) fn costing(self, usage: Option<TokenUsage>) -> Self {
+        Self { usage, ..self }
+    }
+
+    /// Whether the same request may succeed later: a rate limit, a server error or a
+    /// broken connection, whose retries were used up or would have passed the deadline.
+    pub fn is_transient(&self) -> bool {
+        self.kind == LlmErrorKind::Transport || self.retry != Retry::Never
     }
 
     /// Reads a provider's error. `status` is the HTTP status of the response, or
@@ -209,6 +222,7 @@ impl LlmError {
             kind,
             status,
             code,
+            usage: None,
             message: format!("the provider reported a failure: {shown}"),
             retry,
         }

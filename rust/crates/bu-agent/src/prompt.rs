@@ -111,8 +111,8 @@ fn limits(policy: &BrowserUrlPolicy) -> Option<String> {
     Some(parts.join(" "))
 }
 
-/// `python` and the two delivery tools, or only those two on the delivery turn.
-pub(crate) fn tools(delivery_only: bool) -> Vec<ToolDefinition> {
+/// The two delivery tools, after `python` if the model gets it.
+pub(crate) fn tools(with_python: bool) -> Vec<ToolDefinition> {
     let tool = |name: &str, description: &str, properties, required: &str| ToolDefinition {
         name: name.to_owned(),
         description: description.to_owned(),
@@ -139,7 +139,7 @@ pub(crate) fn tools(delivery_only: bool) -> Vec<ToolDefinition> {
             "result",
         ),
     ];
-    if !delivery_only {
+    if with_python {
         tools.insert(
             0,
             tool(
@@ -213,7 +213,7 @@ mod tests {
         ] {
             assert!(!SYSTEM.contains(absent), "{absent}");
         }
-        let finish = serde_json::to_string(&tools(true)).unwrap();
+        let finish = serde_json::to_string(&tools(false)).unwrap();
         assert_eq!(finish.matches("never fill it from memory").count(), 2);
         assert!(!finish.contains("\"success\"]"), "the verdict is optional");
     }

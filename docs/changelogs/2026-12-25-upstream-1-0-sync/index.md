@@ -10,7 +10,7 @@ gives `browser-use-rs` the same capabilities without removing any existing tool.
 
 - **`browser_exec` runs arbitrary Python as you**, with your files and network. A
   client that already auto-approves every `browser-use` tool approves it too, without
-  a new prompt. `BROWSER_USE_DISABLE_EXEC=true` removes it and refuses agent runs.
+  a new prompt. `BROWSER_USE_DISABLE_EXEC=true` removes it and the agent tool.
 - **`retry_with_browser_use_agent` is a different agent.** It writes Python instead of
   picking one action per step, so it needs `python3` 3.9 or newer. It stops acting
   after 1700 s, and a run that fails is now a tool error. The same model judges each
@@ -48,6 +48,8 @@ gives `browser-use-rs` the same capabilities without removing any existing tool.
   browser is refused, never blanked.
 - Rate limits, exhausted quotas, failures inside an HTTP 200 and cut-off responses are
   told apart. Errors name their cause and never the gateway address or the key.
+- A reply that the provider withheld (`content_filter`, Claude's `refusal`) is an error
+  and no longer passes for the answer.
 
 ## Not ported
 

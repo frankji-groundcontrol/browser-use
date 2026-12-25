@@ -111,6 +111,17 @@ impl LlmProvider {
         }
     }
 
+    /// Whether replies bring thinking that is only good with the system prompt and tools it was
+    /// made with (see [`ConversationMessage::drop_signed_thinking`]).
+    pub fn signs_thinking(&self) -> bool {
+        match self {
+            Self::Http(client) => client.config().api == LlmApi::AnthropicMessages,
+            // Its thinking is not sent back.
+            #[cfg(feature = "bedrock")]
+            Self::Bedrock(_) => false,
+        }
+    }
+
     /// Human-readable provider + model label for logs and reports.
     pub fn label(&self) -> String {
         match self {

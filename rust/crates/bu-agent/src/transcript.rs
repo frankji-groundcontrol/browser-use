@@ -113,13 +113,22 @@ impl Transcript {
     }
 
     pub fn prune_images(&mut self) {
-        let with_images: Vec<usize> = (0..self.messages.len())
-            .filter(|&at| parts(&self.messages[at]).iter().any(is_image))
-            .collect();
-        if with_images.len() <= PRUNE_IMAGES_AT {
-            return;
+        if self.with_images().len() > PRUNE_IMAGES_AT {
+            self.remove_images(KEEP_IMAGE_MESSAGES, "[older screenshot removed]");
         }
-        for &at in &with_images[..with_images.len() - KEEP_IMAGE_MESSAGES] {
+    }
+
+    fn with_images(&self) -> Vec<usize> {
+        (0..self.messages.len())
+            .filter(|&at| parts(&self.messages[at]).iter().any(is_image))
+            .collect()
+    }
+
+    /// Puts `note` in place of every image, but for the newest `keep` messages that have some.
+    pub fn remove_images(&mut self, keep: usize, note: &str) {
+        let with_images = self.with_images();
+        let rewritten = &with_images[..with_images.len().saturating_sub(keep)];
+        for &at in rewritten {
             if let ConversationMessage::Chat(ChatMessage {
                 content: MessageContent::Parts(parts),
                 ..
@@ -127,11 +136,21 @@ impl Transcript {
             {
                 for part in parts.iter_mut().filter(|part| is_image(part)) {
                     *part = ContentPart::Text {
-                        text: "[older screenshot removed]".to_owned(),
+                        text: note.to_owned(),
                     };
                 }
             }
         }
+        if let Some(&first) = rewritten.iter().find(|&&at| at >= self.covered) {
+            self.drop_signed_thinking(first);
+        }
+    }
+
+    /// For when message `from` is no longer what the turns after it were an answer to.
+    fn drop_signed_thinking(&mut self, from: usize) {
+        self.messages[from..]
+            .iter_mut()
+            .for_each(ConversationMessage::drop_signed_thinking);
     }
 
     pub fn is_long(&self) -> bool {
@@ -200,6 +219,7 @@ impl Transcript {
         }
         self.checkpoint = Some(checkpoint);
         self.covered = done.covers;
+        self.drop_signed_thinking(self.covered);
         Ok(())
     }
 }

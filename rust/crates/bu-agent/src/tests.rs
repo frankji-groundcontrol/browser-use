@@ -15,7 +15,7 @@ use crate::{
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
-fn options(max_steps: usize) -> RunOptions {
+pub(crate) fn options(max_steps: usize) -> RunOptions {
     RunOptions {
         max_steps,
         judge: false,
@@ -23,7 +23,7 @@ fn options(max_steps: usize) -> RunOptions {
     }
 }
 
-async fn run(model: &Model, options: RunOptions) -> AgentRunReport {
+pub(crate) async fn run(model: &Model, options: RunOptions) -> AgentRunReport {
     let report = run_task(&options, &ActorHandle::spawn(), &model.provider, |_| {}).await;
     if let Some(files) = &report.files {
         std::fs::remove_dir_all(files).unwrap();
@@ -59,11 +59,11 @@ fn tools(request: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn is_delivery_only(request: &Value) -> bool {
+pub(crate) fn is_delivery_only(request: &Value) -> bool {
     request["tool_choice"] == "required" && tools(request) == ["finish_from_repl", "finish"]
 }
 
-fn show_image() -> Reply {
+pub(crate) fn show_image() -> Reply {
     python(format!(
         "print('looked')\nPath('i.png').write_bytes(base64.b64decode('{PNG}'))\n_ = show_image('i.png')"
     ))
@@ -676,7 +676,7 @@ async fn images_follow_the_tool_results_on_every_wire_format() {
     }
 }
 
-fn verdict() -> Value {
+pub(crate) fn verdict() -> Value {
     json!({
         "success": false,
         "failure_reason": "The price is missing.",
@@ -861,4 +861,42 @@ async fn a_dropped_run_stops_its_cell() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(size(), left, "the cell still runs");
     std::fs::remove_file(beat).unwrap();
+}
+
+/// The report that names the directory never comes, so only what the agent saved for the user stays.
+#[tokio::test]
+async fn a_dropped_run_removes_its_workspace_unless_the_agent_saved_something() {
+    let shoot = "Path('screenshots').mkdir(); _ = Path('screenshots/0.jpg').write_text('x')";
+    let save = "_ = Path('leads.csv').write_text('a')";
+    let sleep = "import time; print('x', flush=True); time.sleep(100)";
+    for (last, kept) in [
+        (python(shoot), false),
+        (python(sleep), false),
+        (python(save), true),
+    ] {
+        let model = Model::new(vec![python("os.getcwd()"), last, Reply::Silence]);
+        let (options, actor) = (options(10), ActorHandle::spawn());
+        let workspace = || {
+            let requests = model.requests();
+            Some(std::path::PathBuf::from(
+                results(requests.get(1)?)[0].trim(),
+            ))
+        };
+        let there = |name: &str| workspace().is_some_and(|dir| dir.join(name).exists());
+        tokio::select! {
+            report = run_task(&options, &actor, &model.provider, |_| {}) => panic!("{report:?}"),
+            () = async {
+                // The second cell runs, or has run and the model is asked for the third.
+                while !there("cells/0002.txt") && model.requests().len() < 3 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+        let workspace = workspace().unwrap();
+        assert_eq!(workspace.exists(), kept, "{}", workspace.display());
+        if kept {
+            assert!(workspace.join("leads.csv").exists());
+            std::fs::remove_dir_all(workspace).unwrap();
+        }
+    }
 }

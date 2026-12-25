@@ -1,6 +1,7 @@
 use super::*;
 use crate::error::Sent;
 use crate::stream::{SseDecoder, StreamState};
+use crate::test_server::{client_with, serve, sse};
 use crate::LlmApi;
 use serde_json::json;
 
@@ -35,6 +36,22 @@ fn finish_reason_does_not_discard_later_usage_or_accept_truncation() {
         .unwrap();
     assert!(!state.is_done());
     assert!(state.finish().is_err());
+}
+
+#[tokio::test]
+async fn a_streamed_reply_that_is_not_usable_still_reports_its_usage() {
+    let usage = json!({"input_tokens": 1000, "output_tokens": 7});
+    let call = json!({"type": "function_call", "call_id": "c", "name": "lookup", "arguments": "{"});
+    for end in [
+        json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}, "usage": usage}}),
+        json!({"type": "response.completed", "response": {"status": "completed", "output": [call], "usage": usage}}),
+    ] {
+        let (base, _requests) = serve(vec![sse(format!("data: {end}\n\n"))]);
+        let client = client_with(&base, LlmApi::OpenAiResponses, &[]);
+        let error = client.chat(vec![message("user", "hi")]).await.unwrap_err();
+        let usage = error.downcast_ref::<LlmError>().unwrap().usage.as_ref();
+        assert_eq!(usage.map(|usage| usage.total_tokens), Some(1007), "{error}");
+    }
 }
 
 #[test]

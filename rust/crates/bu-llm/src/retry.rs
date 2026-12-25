@@ -22,8 +22,8 @@ pub(crate) enum Retry {
     RateLimit,
     /// A server error or a connection that never carried a response.
     Transient,
-    /// A failure after the response started. The provider may have billed it, so
-    /// it is repeated once and without a wait.
+    /// A failure after the response started, or may have. The provider may have billed
+    /// it, so it is repeated once and without a wait.
     Once,
 }
 

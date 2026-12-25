@@ -54,6 +54,8 @@ pub async fn run_task(
         workspace.display()
     );
 
+    // Declared before `run`, whose worker has to be gone when this goes.
+    let mut scratch = Scratch(Some(workspace.clone()));
     let system = prompt::system(&workspace, &actor.policy());
     let end = started + options.timeout;
     let mut run = Run {
@@ -70,6 +72,7 @@ pub async fn run_task(
         over: None,
         ending: None,
         unforced: false,
+        text_only: false,
         split_turn: None,
         repaired: false,
         last_text: String::new(),
@@ -84,6 +87,7 @@ pub async fn run_task(
 
     report.steps = run.steps;
     report.usage = run.usage;
+    report.text_only = run.text_only;
     report.urls_visited = run.repl.visited();
     let undelivered = run.ending.take();
     (report.status, report.error) = match (run.error.take(), &run.delivered, undelivered) {
@@ -116,7 +120,8 @@ pub async fn run_task(
 
     // A run that ended in an error had a model that does not answer usefully: it cannot judge either.
     let judged = options.judge && report.steps > 0 && report.status != RunStatus::Error;
-    let last_page = if judged && options.use_vision && !report.urls_visited.is_empty() {
+    let sees = options.use_vision && !report.text_only;
+    let last_page = if judged && sees && !report.urls_visited.is_empty() {
         last_page(&run.repl).await
     } else {
         None
@@ -131,12 +136,21 @@ pub async fn run_task(
         }
     }
     if has_files(&run.workspace) || report.text().contains("screenshots/") {
-        report.files = Some(run.workspace);
-    } else {
-        // Nobody is told of what is in there, and it can show private pages.
-        let _ = std::fs::remove_dir_all(&run.workspace);
+        report.files = scratch.0.take();
     }
     report
+}
+
+/// The workspace of a run whose caller has not been told of it. It goes with the run, also with one
+/// that is cancelled, because it can show private pages; not so what the agent saved for the user.
+struct Scratch(Option<std::path::PathBuf>);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(workspace) = self.0.take().filter(|workspace| !has_files(workspace)) {
+            let _ = std::fs::remove_dir_all(workspace);
+        }
+    }
 }
 
 /// When the delivery-only turn starts: at 90% of the time, or earlier on a short one, which
@@ -212,6 +226,8 @@ struct Run<'a, F> {
     ending: Option<Ending>,
     /// The model refused a forced delivery.
     unforced: bool,
+    /// The model refused images: it gets no more of them.
+    text_only: bool,
     /// The one turn whose deliveries were refused because it held more than one call for the end.
     split_turn: Option<usize>,
     /// An empty delivery was sent back; the next is taken as it is.
@@ -251,6 +267,16 @@ impl<F: FnMut(&str) + Send> Run<'_, F> {
                         LlmErrorKind::Timeout => {
                             tracing::warn!("{error} Asking again");
                             error.to_string()
+                        }
+                        // The delivery has time of its own, which such a failure may not outlast.
+                        _ if error.is_transient()
+                            && self.ending.is_none()
+                            && self.is_near_delivery() =>
+                        {
+                            tracing::warn!("{error} Asking for the delivery only");
+                            self.over =
+                                Some(Ending::new(RunStatus::Error, Some(error.to_string())));
+                            continue;
                         }
                         _ => {
                             self.error = Some(error.to_string());
@@ -295,6 +321,12 @@ impl<F: FnMut(&str) + Send> Run<'_, F> {
         Some(Ending::new(status, None))
     }
 
+    /// Whether the client may have given up because its next wait would have reached into the time
+    /// of the delivery. It never waits longer than a minute.
+    fn is_near_delivery(&self) -> bool {
+        self.deliver_at.saturating_duration_since(Instant::now()) <= Duration::from_secs(61)
+    }
+
     /// Nothing can follow this turn, so its delivery is taken whatever it looks like.
     fn is_last_turn(&self) -> bool {
         let ending = self.ending.as_ref();
@@ -322,9 +354,11 @@ impl<F: FnMut(&str) + Send> Run<'_, F> {
         loop {
             let delivery_only = self.ending.is_some();
             let forced = delivery_only && !self.unforced;
+            // `python` is refused on the delivery turn either way.
+            let with_python = !delivery_only || self.llm.signs_thinking();
             let request = CompletionRequest {
                 messages: self.transcript.to_send(),
-                tools: prompt::tools(delivery_only),
+                tools: prompt::tools(with_python),
                 tool_choice: if forced {
                     ToolChoice::Required
                 } else {
@@ -334,15 +368,25 @@ impl<F: FnMut(&str) + Send> Run<'_, F> {
             };
             let error: LlmError = match self.llm.complete(request).await {
                 Ok(reply) => {
-                    self.usage.add(&reply);
+                    self.usage.add(reply.usage.as_ref());
                     return Ok(reply);
                 }
                 Err(error) => error.into(),
             };
+            if error.usage.is_some() {
+                self.usage.add(error.usage.as_ref());
+            }
             match error.kind {
                 LlmErrorKind::ToolChoiceRejected if forced => {
                     tracing::warn!("the model rejected the forced delivery tool choice; asking again without forcing it");
                     self.unforced = true;
+                }
+                // Not again: without images the request cannot be refused for them.
+                LlmErrorKind::ImageRejected => {
+                    tracing::warn!("{error} Going on without images");
+                    self.text_only = true;
+                    self.transcript
+                        .remove_images(0, "[screenshot removed: the model refused it]");
                 }
                 // Once per turn: it leaves two turns, and there is nothing before those to summarize.
                 LlmErrorKind::ContextWindow if self.compact().await => {
@@ -373,7 +417,7 @@ impl<F: FnMut(&str) + Send> Run<'_, F> {
         let done = async {
             let request = std::mem::take(&mut compaction.request);
             let reply = self.llm.at_low_effort()?.complete(request).await?;
-            self.usage.add(&reply);
+            self.usage.add(reply.usage.as_ref());
             self.transcript
                 .compact(compaction, &reply.text, &self.workspace)
         };
@@ -488,9 +532,13 @@ impl<F: FnMut(&str) + Send> Run<'_, F> {
             let error = "the browser is gone and could not be started again".to_owned();
             self.over = Some(Ending::new(RunStatus::Error, Some(error)));
         }
-        if !self.options.use_vision && !outcome.images.is_empty() {
-            text =
-                format!("{text}\n(screenshot not shown: use_vision=False; read the page as text)");
+        let blind = match (self.options.use_vision, self.text_only) {
+            (false, _) => Some("use_vision=False"),
+            (true, true) => Some("the model refuses images"),
+            (true, false) => None,
+        };
+        if let Some(why) = blind.filter(|_| !outcome.images.is_empty()) {
+            text = format!("{text}\n(screenshot not shown: {why}; read the page as text)");
             text = text.trim().to_owned();
             outcome.images.clear();
         }

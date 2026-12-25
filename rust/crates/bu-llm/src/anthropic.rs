@@ -160,10 +160,7 @@ fn split_data_url(url: &str) -> Option<(String, &str)> {
 /// Reads a Messages response. Its content blocks go back unchanged in the next
 /// request: thinking blocks are signed and tied to the tool calls after them.
 pub(crate) fn parse(body: &Value) -> Result<Completion> {
-    let stop_reason = body["stop_reason"].as_str();
-    if let Some(reason @ ("max_tokens" | "model_context_window_exceeded")) = stop_reason {
-        return Err(LlmError::incomplete(reason).into());
-    }
+    check_stop(body)?;
     let content = body["content"]
         .as_array()
         .filter(|content| !content.is_empty());
@@ -175,7 +172,7 @@ pub(crate) fn parse(body: &Value) -> Result<Completion> {
     })?;
     let mut completion = Completion {
         usage: usage(&body["usage"]),
-        finish_reason: stop_reason.map(str::to_owned),
+        finish_reason: body["stop_reason"].as_str().map(str::to_owned),
         replay: content.clone(),
         ..Default::default()
     };
@@ -193,6 +190,28 @@ pub(crate) fn parse(body: &Value) -> Result<Completion> {
         }
     }
     Ok(completion)
+}
+
+/// Refuses a reply that is not whole. `end` is the body, or the delta that ends a stream.
+pub(crate) fn check_stop(end: &Value) -> Result<(), LlmError> {
+    match end["stop_reason"].as_str() {
+        Some(reason @ ("max_tokens" | "model_context_window_exceeded")) => {
+            Err(LlmError::incomplete(reason))
+        }
+        // What came before it is not an answer either, says Anthropic.
+        Some("refusal") => {
+            let details = &end["stop_details"];
+            let why = details["explanation"].as_str();
+            let why = why
+                .or(details["category"].as_str())
+                .unwrap_or("no reason given");
+            Err(LlmError::new(
+                LlmErrorKind::Other,
+                format!("the model declined the request (refusal): {why}"),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Anthropic counts cached input apart from `input_tokens`.
