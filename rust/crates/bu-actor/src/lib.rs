@@ -8,12 +8,16 @@ use std::{
     },
 };
 
-use anyhow::{anyhow, Context, Result};
-use bu_cdp::{BrowserPage, BrowserSession, PageState, SelectorMapElement, TabInfo, UrlPolicy};
+use anyhow::{anyhow, bail, Context, Result};
+use bu_cdp::{
+    BrowserPage, BrowserSession, FileInput, PageState, SelectorMapElement, TabInfo, UrlPolicy,
+};
 use tokio::sync::{mpsc, oneshot};
 
 pub use bu_cdp::ScreenshotFormat;
 pub use bu_cdp::SelectOptionOutcome;
+pub use bu_cdp::TypeOutcome;
+pub use bu_cdp::UploadOutcome;
 pub use bu_cdp::UrlPolicy as BrowserUrlPolicy;
 
 const SESSION_ID: &str = "default";
@@ -30,6 +34,13 @@ fn command_timeout_from_env() -> std::time::Duration {
         .unwrap_or(DEFAULT_COMMAND_TIMEOUT)
 }
 
+/// Told once after a relaunch, because the caller would otherwise only see a blank
+/// page or a missing element.
+const RELAUNCHED: &str = "browser connection lost: the browser ended; a new one was started at \
+    about:blank, without the earlier tabs or any login outside a saved profile";
+const REATTACHED: &str = "browser connection lost; connected again, and the tab in use may be a \
+    different one";
+
 type Reply<T> = oneshot::Sender<Result<T>>;
 
 /// Browser state returned by the actor for `browser_get_state`.
@@ -43,6 +54,9 @@ pub struct BrowserStateSnapshot {
     pub tabs: Vec<TabInfo>,
     /// Optional screenshot bytes (JPEG: state captures feed vision prompts).
     pub screenshot: Option<Vec<u8>>,
+    /// What happened on its own since the last report, one line each; see
+    /// [`ActorHandle::take_notices`].
+    pub notices: Vec<String>,
 }
 
 /// Handle used by callers to send serialized commands to the browser actor.
@@ -142,6 +156,21 @@ impl ActorHandle {
         self.request(|reply| Command::PageState { reply }).await
     }
 
+    /// Returns, once, what happened on its own since the last call: dialogs that were
+    /// accepted, tabs reset by the URL policy, a browser that had to be replaced.
+    /// [`Self::get_state`] returns them in its snapshot instead.
+    pub async fn take_notices(&self) -> Result<Vec<String>> {
+        self.request(|reply| Command::TakeNotices { reply }).await
+    }
+
+    /// Whether JavaScript dialogs are accepted as they open (the default). Off leaves
+    /// them open for someone else to answer; on again accepts one still open. Holds
+    /// for browsers launched later too.
+    pub async fn accept_dialogs(&self, on: bool) -> Result<()> {
+        self.request(|reply| Command::AcceptDialogs { on, reply })
+            .await
+    }
+
     /// Clicks an element by the index from the last selector snapshot.
     pub async fn click(&self, index: usize, new_tab: bool) -> Result<ClickOutcome> {
         self.request(|reply| Command::Click {
@@ -159,19 +188,20 @@ impl ActorHandle {
     }
 
     /// Types into an element by the index from the last selector snapshot.
-    pub async fn type_text(&self, index: usize, text: String) -> Result<()> {
+    pub async fn type_text(&self, index: usize, text: String) -> Result<TypeOutcome> {
         self.request(|reply| Command::Type { index, text, reply })
             .await
     }
 
-    /// Clicks viewport coordinates and types into the focused element.
+    /// Clicks viewport coordinates and types into the focused element. Returns
+    /// whether that is a password field.
     pub async fn type_at_coordinates(
         &self,
         x: f64,
         y: f64,
         text: String,
         clear: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.request(|reply| Command::TypeAtCoordinates {
             x,
             y,
@@ -182,14 +212,15 @@ impl ActorHandle {
         .await
     }
 
-    /// Clicks viewport coordinates and pastes text via the clipboard.
+    /// Clicks viewport coordinates and pastes text via the clipboard. Returns whether
+    /// a password field took it.
     pub async fn paste_at_coordinates(
         &self,
         x: f64,
         y: f64,
         text: String,
         clear: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.request(|reply| Command::PasteAtCoordinates {
             x,
             y,
@@ -226,6 +257,23 @@ impl ActorHandle {
         .await
     }
 
+    /// Puts local files on the file input with this index, else on the first match of
+    /// `selector`. Relative paths start at this process's working directory.
+    pub async fn upload_files(
+        &self,
+        index: Option<usize>,
+        selector: Option<String>,
+        paths: Vec<String>,
+    ) -> Result<UploadOutcome> {
+        self.request(|reply| Command::UploadFiles {
+            index,
+            selector,
+            paths,
+            reply,
+        })
+        .await
+    }
+
     /// Scrolls the active page.
     pub async fn scroll(&self, direction: String) -> Result<()> {
         self.request(|reply| Command::Scroll { direction, reply })
@@ -237,11 +285,18 @@ impl ActorHandle {
         self.request(|reply| Command::GoBack { reply }).await
     }
 
-    /// Captures a screenshot of the active page.
-    pub async fn screenshot(&self, full_page: bool, format: ScreenshotFormat) -> Result<Vec<u8>> {
+    /// Captures a screenshot of the active page, shrunk so that neither side has more
+    /// than `max_dim` pixels.
+    pub async fn screenshot(
+        &self,
+        full_page: bool,
+        format: ScreenshotFormat,
+        max_dim: Option<u32>,
+    ) -> Result<Vec<u8>> {
         self.request(|reply| Command::Screenshot {
             full_page,
             format,
+            max_dim,
             reply,
         })
         .await
@@ -369,6 +424,13 @@ enum Command {
     PageState {
         reply: Reply<PageState>,
     },
+    TakeNotices {
+        reply: Reply<Vec<String>>,
+    },
+    AcceptDialogs {
+        on: bool,
+        reply: Reply<()>,
+    },
     Click {
         index: usize,
         new_tab: bool,
@@ -382,21 +444,21 @@ enum Command {
     Type {
         index: usize,
         text: String,
-        reply: Reply<()>,
+        reply: Reply<TypeOutcome>,
     },
     TypeAtCoordinates {
         x: f64,
         y: f64,
         text: String,
         clear: bool,
-        reply: Reply<()>,
+        reply: Reply<bool>,
     },
     PasteAtCoordinates {
         x: f64,
         y: f64,
         text: String,
         clear: bool,
-        reply: Reply<()>,
+        reply: Reply<bool>,
     },
     PressKey {
         key: String,
@@ -409,6 +471,12 @@ enum Command {
         option_index: Option<usize>,
         reply: Reply<SelectOptionOutcome>,
     },
+    UploadFiles {
+        index: Option<usize>,
+        selector: Option<String>,
+        paths: Vec<String>,
+        reply: Reply<UploadOutcome>,
+    },
     Scroll {
         direction: String,
         reply: Reply<()>,
@@ -419,6 +487,7 @@ enum Command {
     Screenshot {
         full_page: bool,
         format: ScreenshotFormat,
+        max_dim: Option<u32>,
         reply: Reply<Vec<u8>>,
     },
     SetViewport {
@@ -501,17 +570,24 @@ struct BrowserActor {
     launch_counter: Option<Arc<AtomicUsize>>,
     policy: UrlPolicy,
     command_timeout: std::time::Duration,
+    accept_dialogs: bool,
+    /// What to say about a browser that was replaced, until it has been said.
+    lost: Option<&'static str>,
 }
 
 impl BrowserActor {
     fn new(launch_counter: Option<Arc<AtomicUsize>>) -> Self {
+        let policy = UrlPolicy::from_env();
+        warn_if_denylist_is_ignored(&policy);
         Self {
             session: None,
             page: None,
             selector_cache: SelectorCache::default(),
             launch_counter,
-            policy: UrlPolicy::from_env(),
+            policy,
             command_timeout: command_timeout_from_env(),
+            accept_dialogs: true,
+            lost: None,
         }
     }
 
@@ -559,6 +635,7 @@ impl BrowserActor {
                 let _ = reply.send(Ok(()));
             }
             Command::SetPolicy { policy, reply } => {
+                warn_if_denylist_is_ignored(&policy);
                 let previous = std::mem::replace(&mut self.policy, policy);
                 let _ = reply.send(Ok(previous));
             }
@@ -584,6 +661,16 @@ impl BrowserActor {
             }
             Command::PageState { reply } => {
                 let _ = reply.send(self.page_state().await);
+            }
+            Command::TakeNotices { reply } => {
+                let _ = reply.send(Ok(self.take_notices()));
+            }
+            Command::AcceptDialogs { on, reply } => {
+                self.accept_dialogs = on;
+                if let Some(session) = &self.session {
+                    session.accept_dialogs(on);
+                }
+                let _ = reply.send(Ok(()));
             }
             Command::Click {
                 index,
@@ -649,6 +736,14 @@ impl BrowserActor {
             } => {
                 let _ = reply.send(self.select_option(index, value, label, option_index).await);
             }
+            Command::UploadFiles {
+                index,
+                selector,
+                paths,
+                reply,
+            } => {
+                let _ = reply.send(self.upload_files(index, selector.as_deref(), &paths).await);
+            }
             Command::Scroll { direction, reply } => {
                 let result =
                     async { self.guard_active_url().await?.scroll(&direction).await }.await;
@@ -661,9 +756,10 @@ impl BrowserActor {
             Command::Screenshot {
                 full_page,
                 format,
+                max_dim,
                 reply,
             } => {
-                let _ = reply.send(self.screenshot(full_page, format).await);
+                let _ = reply.send(self.screenshot(full_page, format, max_dim).await);
             }
             Command::SetViewport {
                 width,
@@ -745,25 +841,22 @@ impl BrowserActor {
         // reset to about:blank (mirrors on_NavigationCompleteEvent).
         if !self.policy.is_unrestricted() {
             let landed = page.state().await?;
-            if !self.policy.is_url_allowed(&landed.url) {
-                let _ = page.navigate("about:blank").await;
+            if let Some(why) = self.policy.blocked(&landed.url) {
+                if self.opened_tab(&page).await? {
+                    let _ = page.navigate("about:blank").await;
+                }
                 self.selector_cache.clear();
-                return Err(anyhow!(
-                    "navigation blocked by security policy: redirected to disallowed URL {}",
-                    landed.url
-                ));
+                bail!("navigation blocked by security policy: {why}");
             }
         }
         Ok(loading_status)
     }
 
     fn ensure_url_allowed(&self, url: &str) -> Result<()> {
-        if !self.policy.is_url_allowed(url) {
-            return Err(anyhow!(
-                "navigation blocked by security policy: {url} is not in the allowed domains"
-            ));
+        match self.policy.blocked(url) {
+            Some(why) => Err(anyhow!("navigation blocked by security policy: {why}")),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Resolve even the first attached tab before checking policy. Unreadable
@@ -783,16 +876,36 @@ impl BrowserActor {
             .state()
             .await
             .context("cannot verify active page URL")?;
-        if !self.policy.is_url_allowed(&state.url) {
-            self.selector_cache.clear();
-            page.navigate("about:blank")
-                .await
-                .context("security policy denied page; failed to reset it")?;
-            return Err(anyhow!(
-                "active page blocked by security policy; reset to about:blank"
-            ));
+        let Some(why) = self.policy.blocked(&state.url) else {
+            return Ok(());
+        };
+        self.selector_cache.clear();
+        // Blanking a tab its user opened would lose what they had there.
+        if !self.opened_tab(page).await? {
+            bail!(
+                "active page blocked by security policy: {why}. Browser-use did not open this \
+                 tab, so it was left as it is; open an allowed URL in a new tab"
+            );
         }
-        Ok(())
+        page.navigate("about:blank")
+            .await
+            .context("security policy denied page; failed to reset it")?;
+        bail!("active page blocked by security policy: {why}; reset to about:blank")
+    }
+
+    async fn opened_tab(&self, page: &BrowserPage) -> Result<bool> {
+        match &self.session {
+            Some(session) => session.opened_tab(&page.target_id()).await,
+            None => Ok(false),
+        }
+    }
+
+    fn take_notices(&mut self) -> Vec<String> {
+        let mut notices: Vec<String> = self.lost.take().map(str::to_owned).into_iter().collect();
+        if let Some(session) = &self.session {
+            notices.extend(session.take_notices());
+        }
+        notices
     }
 
     async fn get_state(&mut self, include_screenshot: bool) -> Result<BrowserStateSnapshot> {
@@ -810,7 +923,7 @@ impl BrowserActor {
         let screenshot = if include_screenshot {
             screenshot_or_none(
                 SCREENSHOT_BUDGET,
-                page.screenshot_image(false, ScreenshotFormat::Jpeg),
+                page.screenshot_image(false, ScreenshotFormat::Jpeg, None),
             )
             .await
         } else {
@@ -823,6 +936,7 @@ impl BrowserActor {
             elements,
             tabs,
             screenshot,
+            notices: self.take_notices(),
         })
     }
 
@@ -851,20 +965,13 @@ impl BrowserActor {
         Ok(ClickOutcome::Clicked)
     }
 
-    async fn type_text(&mut self, index: usize, text: &str) -> Result<()> {
+    async fn type_text(&mut self, index: usize, text: &str) -> Result<TypeOutcome> {
         let page = self.guard_active_url().await?;
         let backend_node_id = self.backend_node_id_for_index(&page, index).await?;
         self.guard_page_url(&page).await?;
         let result = async {
-            if page
-                .fill_native_backend_node_id(backend_node_id, text)
-                .await?
-            {
-                return Ok(());
-            }
-            page.clear_backend_node_id(backend_node_id).await?;
-            if text.is_empty() {
-                return Ok(());
+            if let Some(done) = page.replace_field(backend_node_id, text).await? {
+                return Ok(done);
             }
             self.guard_page_url(&page).await?;
             page.type_into_backend_node_id(backend_node_id, text).await
@@ -896,10 +1003,35 @@ impl BrowserActor {
         result
     }
 
-    async fn screenshot(&mut self, full_page: bool, format: ScreenshotFormat) -> Result<Vec<u8>> {
+    async fn upload_files(
+        &mut self,
+        index: Option<usize>,
+        selector: Option<&str>,
+        paths: &[String],
+    ) -> Result<UploadOutcome> {
+        let page = self.guard_active_url().await?;
+        let input = match (index, selector) {
+            (Some(index), _) => {
+                FileInput::Node(self.backend_node_id_for_index(&page, index).await?)
+            }
+            (None, Some(selector)) => FileInput::Selector(selector),
+            (None, None) => bail!("an upload needs an index or a selector"),
+        };
+        self.guard_page_url(&page).await?;
+        let result = page.upload_files(input, paths).await;
+        self.selector_cache.clear();
+        result
+    }
+
+    async fn screenshot(
+        &mut self,
+        full_page: bool,
+        format: ScreenshotFormat,
+        max_dim: Option<u32>,
+    ) -> Result<Vec<u8>> {
         self.guard_active_url()
             .await?
-            .screenshot_image(full_page, format)
+            .screenshot_image(full_page, format, max_dim)
             .await
     }
 
@@ -929,22 +1061,52 @@ impl BrowserActor {
         let Some(session) = self.session.as_ref() else {
             return Ok(Vec::new());
         };
-        let mut tabs = session.tabs(self.page.as_ref()).await?;
-        // Never surface disallowed background tabs (e.g. a JS window.open to an
-        // off-allowlist URL) to the model — that would leak the URL and title.
-        if !self.policy.is_unrestricted() {
-            tabs.retain(|tab| self.policy.is_url_allowed(&tab.url));
+        let tabs = session.tabs(self.page.as_ref()).await?;
+        if self.policy.is_unrestricted() {
+            return Ok(tabs);
         }
-        Ok(tabs)
+        let mut allowed = Vec::with_capacity(tabs.len());
+        for mut tab in tabs {
+            if let Some(why) = self.policy.blocked(&tab.url) {
+                // Someone else's tab: leave it alone, and leave its URL and title out.
+                if !session.opened_tab(&tab.target_id).await? {
+                    continue;
+                }
+                // Ours, a popup for example: it would keep running with its cookies.
+                let reset = async {
+                    let page = session.tab(&tab.target_id).await?;
+                    page.navigate("about:blank").await
+                };
+                if let Err(error) = reset.await {
+                    let error: String = format!("{error:#}").chars().take(100).collect();
+                    session.note(format!(
+                        "[{why}. Tab {} shows it and could not be reset ({error}); close it]",
+                        tab.id
+                    ));
+                    continue;
+                }
+                session.note(format!(
+                    "[{why}. Tab {} showed it; browser-use navigated that tab to about:blank]",
+                    tab.id
+                ));
+                tab.url = "about:blank".to_owned();
+                tab.title.clear();
+            }
+            allowed.push(tab);
+        }
+        Ok(allowed)
     }
 
     async fn switch_tab(&mut self, tab: &str) -> Result<PageState> {
         let session = self.active_session().await?;
-        let page = session.switch_tab(tab).await?;
-        self.page = Some(page.clone());
+        let page = session.tab(tab).await?;
         self.selector_cache.clear();
-        // Reset the tab if it (e.g. a JS-opened tab) is on a disallowed URL.
+        // A refused tab does not become the active one.
         self.guard_page_url(&page).await?;
+        page.activate()
+            .await
+            .with_context(|| format!("failed to activate tab {tab}"))?;
+        self.page = Some(page.clone());
         page.state().await
     }
 
@@ -1016,6 +1178,10 @@ impl BrowserActor {
         if let Some(backend_node_id) = self.selector_cache.backend_node_id_for_index(index) {
             return Ok(backend_node_id);
         }
+        // The index belonged to a page that went away with its browser.
+        if let Some(lost) = self.lost.take() {
+            bail!(lost);
+        }
 
         let elements = page.selector_map().await?;
         self.selector_cache.replace(&elements);
@@ -1057,20 +1223,29 @@ impl BrowserActor {
             return Ok(self.session.as_ref().expect("session checked above"));
         }
 
-        if self.session.is_some() {
+        let had_browser = self.session.take().is_some();
+        if had_browser {
             tracing::warn!("browser session is unhealthy; dropping it before relaunch");
+            self.lost = Some(RELAUNCHED);
         }
-        self.session = None;
         self.page = None;
         self.selector_cache.clear();
 
         if let Some(counter) = &self.launch_counter {
             counter.fetch_add(1, Ordering::SeqCst);
         }
-        self.session = Some(BrowserSession::launch_from_env().await?);
-        self.session
-            .as_ref()
-            .ok_or_else(|| anyhow!("browser session was not initialized"))
+        let session = BrowserSession::launch_from_env().await?;
+        session.accept_dialogs(self.accept_dialogs);
+        if had_browser && session.is_attached() {
+            self.lost = Some(REATTACHED);
+        }
+        Ok(self.session.insert(session))
+    }
+}
+
+fn warn_if_denylist_is_ignored(policy: &UrlPolicy) {
+    if !policy.allowed_domains.is_empty() && !policy.prohibited_domains.is_empty() {
+        tracing::warn!("prohibited_domains is ignored because allowed_domains is set");
     }
 }
 

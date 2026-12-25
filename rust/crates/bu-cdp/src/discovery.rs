@@ -55,7 +55,7 @@ fn parse_cdp_url(raw: Option<String>) -> Option<String> {
 /// Expands a leading `~/`. MCP servers are configured with JSON env blocks, which
 /// no shell ever expands, so a literal `~/...` would otherwise create a directory
 /// named `~` in the cwd.
-fn expand_tilde(path: &str) -> PathBuf {
+pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     match path.strip_prefix("~/") {
         Some(rest) => match env::var_os("HOME") {
             Some(home) => PathBuf::from(home).join(rest),
@@ -78,7 +78,6 @@ pub(crate) fn chromium_path_from_env() -> Option<PathBuf> {
 }
 
 pub(crate) fn find_playwright_chromium() -> Option<PathBuf> {
-    // Newest install first; within an install, full Chrome before headless shell.
     for root in playwright_roots() {
         if let Some(path) = chromium_candidates(&root)
             .into_iter()
@@ -109,27 +108,26 @@ fn chromium_candidates(root: &Path) -> Vec<PathBuf> {
         return Vec::new();
     };
 
-    // Prefer higher revision folders (chromium-1234 > chromium-1228).
-    let mut version_dirs: Vec<PathBuf> = entries
+    // Full Chrome before any headless shell, then the highest revision, as a number.
+    let mut installs: Vec<(bool, u32, PathBuf)> = entries
         .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.starts_with("chromium-") || name.starts_with("chromium_headless_shell-")
-                })
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (kind, revision) = name.to_str()?.rsplit_once('-')?;
+            let full = match kind {
+                "chromium" => true,
+                "chromium_headless_shell" => false,
+                _ => return None,
+            };
+            Some((full, revision.parse().ok()?, entry.path()))
         })
         .collect();
-    version_dirs.sort();
-    // Newest first so find_playwright_chromium can take the first existing path.
-    version_dirs.reverse();
+    installs.sort_by(|a, b| b.cmp(a));
 
-    let mut out = Vec::new();
-    for path in version_dirs {
-        out.extend(chromium_binaries_for_install(&path));
-    }
-    out
+    installs
+        .iter()
+        .flat_map(|(_, _, install)| chromium_binaries_for_install(install))
+        .collect()
 }
 
 /// Platform-specific Playwright Chromium binaries under one install folder.
@@ -341,5 +339,34 @@ mod tests {
             p.to_string_lossy()
                 .contains("chrome-mac-arm64/Google Chrome for Testing.app")
         }));
+    }
+
+    #[test]
+    fn the_newest_full_chrome_wins_and_a_headless_shell_is_the_last_resort() {
+        let root = env::temp_dir().join(format!("bu-discovery-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install = |folder: &str, binary: &str| {
+            let path = root.join(folder).join(binary);
+            fs::create_dir_all(path.parent().expect("has a parent")).expect("create install");
+            fs::write(&path, "").expect("create binary");
+            path
+        };
+        let shell = "chrome-headless-shell-linux64/chrome-headless-shell";
+        install("chromium_headless_shell-999", shell);
+        let newest_shell = install("chromium_headless_shell-1255", shell);
+        let older = install("chromium-999", "chrome-linux64/chrome");
+        let newest = install("chromium-1254", "chrome-linux64/chrome");
+        fs::create_dir_all(root.join("chromium-1300")).expect("a deleted build leaves its folder");
+
+        let mut found = Vec::new();
+        for installed in [&newest, &older, &newest_shell] {
+            let first = chromium_candidates(&root)
+                .into_iter()
+                .find(|path| path.is_file());
+            found.push(first);
+            fs::remove_file(installed).expect("uninstall");
+        }
+        fs::remove_dir_all(&root).expect("clean up");
+        assert_eq!(found, [Some(newest), Some(older), Some(newest_shell)]);
     }
 }

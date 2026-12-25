@@ -4,13 +4,13 @@
 use std::collections::{HashMap, HashSet};
 
 use chromiumoxide::cdp::browser_protocol::{
-    accessibility::{AxNode, AxValue},
     dom::{BackendNodeId, Node},
     dom_snapshot::{
         ArrayOfStrings, CaptureSnapshotReturns, NodeTreeSnapshot, Rectangle, StringIndex,
     },
 };
 
+use crate::element_info::{ax_states, select_text};
 use crate::geometry::{Rect, RectUnion, CONTAINMENT_THRESHOLD};
 use crate::SelectorMapElement;
 
@@ -29,7 +29,6 @@ pub(crate) struct EnhancedNode {
     pub(crate) attributes: HashMap<String, String>,
     pub(crate) text: String,
     pub(crate) ax_role: Option<String>,
-    pub(crate) ax_name: Option<String>,
     pub(crate) ax_properties: HashMap<String, serde_json::Value>,
     pub(crate) computed_styles: HashMap<String, String>,
     pub(crate) bounds: Option<Rect>,
@@ -46,6 +45,8 @@ pub(crate) struct EnhancedNode {
     /// Live checked state of a checkbox or radio, which the `checked` attribute
     /// misses once JavaScript has changed it.
     pub(crate) input_checked: Option<bool>,
+    /// Whether this `<option>` is the one its `<select>` currently shows.
+    pub(crate) option_selected: bool,
 }
 /// Input types whose live value never enters the snapshot, so it cannot reach a
 /// caller, a log, or an LLM prompt by any later serialization.
@@ -79,6 +80,8 @@ pub(crate) struct SelectorMapCandidate {
     bounds: Rect,
     value: Option<String>,
     checked: Option<bool>,
+    states: Vec<&'static str>,
+    hidden: bool,
 }
 
 impl SelectorMapCandidate {
@@ -86,15 +89,22 @@ impl SelectorMapCandidate {
         *self.backend_node_id.inner()
     }
 
-    /// Lowercase tag name, used to identify `<select>` candidates for text
-    /// enrichment (their `descendant_text` concatenates every option label;
-    /// the selector map replaces it with the selected option's label).
-    pub(crate) fn tag(&self) -> &str {
-        &self.tag
+    pub(crate) fn is_node(&self, backend_node_id: BackendNodeId) -> bool {
+        self.backend_node_id == backend_node_id
     }
 
-    pub(crate) fn set_text(&mut self, text: String) {
-        self.text = text;
+    pub(crate) fn hidden_file_input(backend_node_id: BackendNodeId, name: &str) -> Self {
+        Self {
+            backend_node_id,
+            tag: "input".to_owned(),
+            text: short_text(name.to_owned()),
+            href: None,
+            bounds: Rect::default(),
+            value: None,
+            checked: None,
+            states: Vec::new(),
+            hidden: true,
+        }
     }
 
     pub(crate) fn into_element(self, index: usize) -> SelectorMapElement {
@@ -108,6 +118,8 @@ impl SelectorMapCandidate {
             y: self.bounds.y + self.bounds.height / 2.0,
             value: self.value,
             checked: self.checked,
+            states: self.states,
+            hidden: self.hidden,
         }
     }
 }
@@ -179,6 +191,19 @@ pub(crate) fn merge_snapshot(
         let document_frame_id = snapshot_string(snapshot, document.frame_id).map(str::to_owned);
         let live_values = live_input_values(snapshot, &document.nodes, sensitive_seen);
         let live_checked = live_checked_indices(&document.nodes);
+        for node_index in document
+            .nodes
+            .option_selected
+            .iter()
+            .flat_map(|options| &options.index)
+        {
+            if let Some(id) = usize::try_from(*node_index)
+                .ok()
+                .and_then(|index| backend_node_ids.get(index))
+            {
+                nodes.entry(*id.inner()).or_default().option_selected = true;
+            }
+        }
 
         for (node_index, backend_node_id) in backend_node_ids.iter().enumerate() {
             let backend_node_id_value = *backend_node_id.inner();
@@ -437,41 +462,6 @@ fn cap_live_value(value: &str) -> String {
     capped
 }
 
-pub(crate) fn merge_ax_tree(ax_nodes: &[AxNode], nodes: &mut HashMap<i64, EnhancedNode>) {
-    for ax_node in ax_nodes {
-        let Some(backend_node_id) = ax_node.backend_dom_node_id else {
-            continue;
-        };
-
-        let enhanced = nodes.entry(*backend_node_id.inner()).or_default();
-        enhanced.backend_node_id = Some(backend_node_id);
-        enhanced.ax_role = ax_node.role.as_ref().and_then(ax_value_string);
-        enhanced.ax_name = ax_node.name.as_ref().and_then(ax_value_string);
-
-        if enhanced.text.is_empty() {
-            if let Some(name) = &enhanced.ax_name {
-                enhanced.text = short_text(name.clone());
-            }
-        }
-
-        if let Some(properties) = &ax_node.properties {
-            enhanced.ax_properties = properties
-                .iter()
-                .map(|property| {
-                    (
-                        property.name.as_ref().to_owned(),
-                        property
-                            .value
-                            .value
-                            .clone()
-                            .unwrap_or(serde_json::Value::Null),
-                    )
-                })
-                .collect();
-        }
-    }
-}
-
 pub(crate) fn visible_backend_node_ids(nodes: &HashMap<i64, EnhancedNode>) -> Vec<BackendNodeId> {
     nodes
         .values()
@@ -492,6 +482,9 @@ pub(crate) fn collect_interactive_elements(
                     (enhanced.backend_node_id, enhanced.bounds)
                 {
                     let mut text = enhanced.text.clone();
+                    if enhanced.tag == "select" {
+                        text = select_text(node, enhanced_nodes).unwrap_or(text);
+                    }
                     let image_context = image_context(node);
                     if !image_context.is_empty() {
                         if !text.is_empty() {
@@ -507,6 +500,8 @@ pub(crate) fn collect_interactive_elements(
                         bounds,
                         value: enhanced.input_value.clone(),
                         checked: enhanced.input_checked,
+                        states: ax_states(&enhanced.ax_properties),
+                        hidden: false,
                     });
                 }
             }
@@ -836,16 +831,7 @@ fn rect_from_snapshot(rectangle: &Rectangle) -> Option<Rect> {
     })
 }
 
-fn ax_value_string(value: &AxValue) -> Option<String> {
-    match value.value.as_ref()? {
-        serde_json::Value::String(value) => Some(value.clone()),
-        serde_json::Value::Number(value) => Some(value.to_string()),
-        serde_json::Value::Bool(value) => Some(value.to_string()),
-        _ => None,
-    }
-}
-
-fn node_tag(node: &Node) -> String {
+pub(crate) fn node_tag(node: &Node) -> String {
     let tag = if node.local_name.is_empty() {
         &node.node_name
     } else {
@@ -972,7 +958,7 @@ fn collect_text(node: &Node, parts: &mut Vec<String>) {
     }
 }
 
-fn short_text(text: String) -> String {
+pub(crate) fn short_text(text: String) -> String {
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     const MAX_CHARS: usize = 80;
     if compact.chars().count() <= MAX_CHARS {
@@ -982,7 +968,7 @@ fn short_text(text: String) -> String {
     compact.chars().take(MAX_CHARS).collect()
 }
 
-fn attr_value<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+pub(crate) fn attr_value<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
     node.attributes.as_ref()?.chunks_exact(2).find_map(|chunk| {
         chunk[0]
             .eq_ignore_ascii_case(name)

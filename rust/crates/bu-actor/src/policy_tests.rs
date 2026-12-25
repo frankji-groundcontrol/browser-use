@@ -54,6 +54,7 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
         "click",
         "type",
         "select",
+        "upload",
         "scroll",
         "viewport",
         "html",
@@ -61,26 +62,36 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
         page.navigate(&url).await?;
         actor.page = Some(page.clone());
         let result = match action {
-            "coordinates" | "type_at" | "paste_at" | "press_key" | "scroll" => {
+            "type_at" | "paste_at" => {
+                let (reply, rx) = oneshot::channel();
+                let (x, y, text, clear) = (10.0, 10.0, "private".into(), true);
+                actor
+                    .dispatch(if action == "type_at" {
+                        Command::TypeAtCoordinates {
+                            x,
+                            y,
+                            text,
+                            clear,
+                            reply,
+                        }
+                    } else {
+                        Command::PasteAtCoordinates {
+                            x,
+                            y,
+                            text,
+                            clear,
+                            reply,
+                        }
+                    })
+                    .await;
+                rx.await?.map(|_| ())
+            }
+            "coordinates" | "press_key" | "scroll" => {
                 let (reply, rx) = oneshot::channel();
                 let command = match action {
                     "coordinates" => Command::ClickCoordinates {
                         x: 10.0,
                         y: 10.0,
-                        reply,
-                    },
-                    "type_at" => Command::TypeAtCoordinates {
-                        x: 10.0,
-                        y: 10.0,
-                        text: "private".into(),
-                        clear: true,
-                        reply,
-                    },
-                    "paste_at" => Command::PasteAtCoordinates {
-                        x: 10.0,
-                        y: 10.0,
-                        text: "private".into(),
-                        clear: true,
                         reply,
                     },
                     "press_key" => Command::PressKey {
@@ -96,9 +107,13 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
                 rx.await?
             }
             "click" => actor.click(1, false).await.map(|_| ()),
-            "type" => actor.type_text(1, "private").await,
+            "type" => actor.type_text(1, "private").await.map(|_| ()),
             "select" => actor
                 .select_option(1, Some("a".into()), None, None)
+                .await
+                .map(|_| ()),
+            "upload" => actor
+                .upload_files(None, Some("input"), &["Cargo.toml".into()])
                 .await
                 .map(|_| ()),
             "viewport" => actor.set_viewport(400, 300, false).await,
@@ -137,5 +152,132 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
     assert!(actor.get_html(None).await.is_err());
     actor.close_all().await?;
     server.abort();
+    Ok(())
+}
+
+/// Serves a page per path: `/opens/<path>` opens a popup on `localhost`, which the
+/// tests' policy (`127.0.0.1` only) forbids.
+async fn serve() -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = socket.read(&mut request).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&request[..read]).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("/");
+                let script = path.strip_prefix("/opens").map_or(String::new(), |next| {
+                    format!("<script>window.open('http://localhost:{port}{next}')</script>")
+                });
+                let body = format!("<title>{path}</title><input id=draft>{script}");
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok((format!("http://127.0.0.1:{port}"), task))
+}
+
+fn loopback_only() -> UrlPolicy {
+    UrlPolicy {
+        allowed_domains: vec!["127.0.0.1".into()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn popups_left_on_a_forbidden_page_are_reset_and_named() -> Result<()> {
+    let (base, server) = serve().await?;
+    let mut actor = BrowserActor::new(None);
+    actor.session = Some(BrowserSession::launch_headless().await?);
+    actor.policy = loopback_only();
+    // A popup, and a popup of that popup.
+    actor
+        .navigate(&format!("{base}/opens/opens/last"), false)
+        .await?;
+    let mut notices = Vec::new();
+    let mut tabs = Vec::new();
+    for _ in 0..20 {
+        let state = actor.get_state(false).await?;
+        notices.extend(state.notices);
+        tabs = state.tabs;
+        if notices.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let urls: Vec<String> = actor
+        .session
+        .as_ref()
+        .expect("session")
+        .tabs(None)
+        .await?
+        .into_iter()
+        .map(|tab| tab.url)
+        .collect();
+    actor.close_all().await?;
+    server.abort();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    for notice in &notices {
+        assert!(
+            notice.starts_with("[blocked: localhost is not in allowed_domains (127.0.0.1). Tab "),
+            "{notice}"
+        );
+        assert!(notice.ends_with("navigated that tab to about:blank]"));
+    }
+    assert_eq!(tabs.len(), 3, "a reset tab stays listed: {tabs:?}");
+    assert!(
+        urls.iter().all(|url| !url.contains("localhost")),
+        "{urls:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tab_its_user_opened_is_never_reset() -> Result<()> {
+    let (base, server) = serve().await?;
+    let forbidden = base.replace("127.0.0.1", "localhost") + "/theirs";
+    let owner = BrowserSession::launch_headless().await?;
+    let theirs = owner.primary_page().await?;
+    theirs.navigate(&forbidden).await?;
+    theirs.evaluate_json("draft.value = 'unsent'; true").await?;
+
+    let mut actor = BrowserActor::new(None);
+    actor.session = Some(BrowserSession::attach(&owner.websocket_url().await).await?);
+    actor.policy = loopback_only();
+    // Adopting it, naming it, and listing next to it must all leave it alone.
+    let adopted = actor.get_state(false).await.unwrap_err().to_string();
+    assert!(
+        adopted.contains("blocked: localhost is not in allowed_domains (127.0.0.1)"),
+        "{adopted}"
+    );
+    let switched = actor.switch_tab(&theirs.target_id()).await;
+    assert!(switched.is_err());
+    actor.navigate(&format!("{base}/ours"), true).await?;
+    let state = actor.get_state(false).await?;
+    assert_eq!(state.page.title, "/ours");
+    assert_eq!(state.notices, Vec::<String>::new());
+    assert!(state.tabs.iter().all(|tab| !tab.url.contains("localhost")));
+
+    // Our own tab in the same browser is still reset.
+    let ours = actor.page.clone().expect("active page");
+    ours.navigate(&forbidden).await?;
+    let reset = actor.get_state(false).await.unwrap_err().to_string();
+    assert!(reset.contains("reset to about:blank"), "{reset}");
+    assert_eq!(ours.state().await?.url, "about:blank");
+
+    let draft = theirs.evaluate_json("[location.href, draft.value]").await?;
+    actor.close_all().await?;
+    owner.close().await?;
+    server.abort();
+    assert_eq!(draft, serde_json::json!([forbidden, "unsent"]));
     Ok(())
 }

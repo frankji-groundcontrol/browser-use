@@ -1,87 +1,317 @@
-//! Shared native form filling and ordinary keyboard input.
+//! Form filling by node. Everything here acts on the node itself, never on the top
+//! document's `activeElement`: for a field in a frame or a shadow root that is the
+//! frame or the host.
 
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::cdp::{
-    browser_protocol::dom::{FocusParams, ResolveNodeParams},
-    js_protocol::runtime::{CallFunctionOnParams, ReleaseObjectParams},
+    browser_protocol::{
+        dom::{BackendNodeId, FocusParams, ResolveNodeParams},
+        input::InsertTextParams,
+    },
+    js_protocol::runtime::{
+        CallArgument, CallFunctionOnParams, ExceptionDetails, ReleaseObjectGroupParams,
+        RemoteObject, RemoteObjectId,
+    },
 };
+use serde_json::{json, Value};
 
 use super::BrowserPage;
 
+/// What typing into an indexed element did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeOutcome {
+    /// The element is a native `<select>`; the option with this label was picked.
+    Selected(String),
+    /// Text went into a field.
+    Typed {
+        /// The field holds a secret, so neither text may be shown.
+        sensitive: bool,
+        /// What the field holds instead, when that is not the text typed.
+        shown: Option<String>,
+    },
+}
+
+const OBJECT_GROUP: &str = "browser-use-input";
+
+/// The element that takes the text once `this` has focus. A combobox often moves
+/// focus to an overlay input of its own.
+const FIELD: &str = r#"function() {
+    let active = this.ownerDocument.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    for (let up = active; up; up = up.parentNode || up.host) if (up === this) return this;
+    const text = active && (['INPUT', 'TEXTAREA'].includes(active.tagName) || active.isContentEditable);
+    return text ? active : this;
+}"#;
+
+/// True when `this` is a date or time input, which takes a value but no typed text.
+const FILL_NATIVE: &str = r#"function(value) {
+    if (this.tagName !== 'INPUT' || !['date', 'time', 'datetime-local', 'month', 'week'].includes(this.type))
+        return false;
+    if (this.disabled || this.readOnly) throw new Error('input is disabled or read-only');
+    const view = this.ownerDocument.defaultView;
+    const setter = Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, 'value').set;
+    const probe = this.cloneNode(false);
+    setter.call(probe, value);
+    if (value !== '' && probe.value === '') throw new Error('invalid native input value');
+    setter.call(this, value);
+    this.dispatchEvent(new view.Event('input', { bubbles: true }));
+    this.dispatchEvent(new view.Event('change', { bubbles: true }));
+    if (this.value !== probe.value) throw new Error('native input value was reverted');
+    return true;
+}"#;
+
+const CLEAR: &str = r#"function() {
+    const view = this.ownerDocument.defaultView;
+    if (this instanceof view.HTMLInputElement || this instanceof view.HTMLTextAreaElement) {
+        // React patches the INSTANCE value setter to track values, so a direct
+        // `el.value = ''` makes its tracker conclude nothing changed: the input
+        // event is ignored and the controlled component keeps the old text. Go
+        // through the prototype's native setter to get past it.
+        const proto = this instanceof view.HTMLTextAreaElement
+            ? view.HTMLTextAreaElement.prototype
+            : view.HTMLInputElement.prototype;
+        try {
+            Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');
+        } catch (e) {
+            this.value = '';
+        }
+    } else if ('value' in this) {
+        // Web components keep their own setter; the HTMLInputElement one throws
+        // Illegal invocation on them.
+        this.value = '';
+    } else {
+        this.textContent = '';
+    }
+    this.dispatchEvent(new view.Event('input', { bubbles: true }));
+    this.dispatchEvent(new view.Event('change', { bubbles: true }));
+}"#;
+
+/// Modern frameworks (Vue 3 v-model, React controlled inputs) sometimes miss the
+/// final value because the native event races with their reactivity tick. Sending
+/// the events again is a no-op when they already saw the change.
+const NOTIFY: &str = r#"function() {
+    const view = this.ownerDocument.defaultView;
+    this.dispatchEvent(new view.Event('input', { bubbles: true }));
+    this.dispatchEvent(new view.Event('change', { bubbles: true }));
+}"#;
+
+const READ: &str = "function() { \
+    return this.isContentEditable ? this.innerText : 'value' in this ? this.value : null; }";
+
+/// The focused element, through shadow roots and same-origin frames.
+const FOCUSED: &str = r#"(() => {
+    let active = document.activeElement;
+    for (let inner = active; inner; inner = inner.shadowRoot?.activeElement || inner.contentDocument?.activeElement)
+        active = inner;
+    return active;
+})()"#;
+
 impl BrowserPage {
-    /// Fills a native date/time input, or returns false for ordinary text fields.
-    pub async fn fill_native_backend_node_id(
+    /// Empties a field so that `text` can replace what it held.
+    ///
+    /// A `<select>` and a native date or time input take their value here instead;
+    /// `None` means the text still has to be typed.
+    pub async fn replace_field(
         &self,
         backend_node_id: i64,
         text: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<TypeOutcome>> {
         let element = self
             .current_element_by_backend_node_id(backend_node_id)
             .await?;
+        if element.tag == "select" {
+            let picked = self
+                .pick_option(backend_node_id, json!({ "typed": text }))
+                .await?;
+            return Ok(Some(TypeOutcome::Selected(picked.label)));
+        }
+        let node = self.focused_node(backend_node_id).await?;
+        if self.call_on(&node, FILL_NATIVE, &[text.into()]).await? == true {
+            self.release_objects().await;
+            return Ok(Some(TypeOutcome::Typed {
+                sensitive: false,
+                shown: None,
+            }));
+        }
+        let field = self.field(&node).await?;
+        self.call_on(&field, CLEAR, &[])
+            .await
+            .context("failed to clear focused element")?;
+        Ok(None)
+    }
+
+    /// Focuses a node, types `text` where its focus leads, and reads the field back.
+    pub async fn type_into_backend_node_id(
+        &self,
+        backend_node_id: i64,
+        text: &str,
+    ) -> Result<TypeOutcome> {
+        let node = self.focused_node(backend_node_id).await?;
+        let field = self.field(&node).await?;
+        if !text.is_empty() {
+            self.insert_text(text).await?;
+            // Typing may have moved on to another page or replaced the field.
+            let _ = self.call_on(&field, NOTIFY, &[]).await;
+        }
+        let held = self.call_on(&field, READ, &[]).await.unwrap_or_default();
+        self.release_objects().await;
+        Ok(TypeOutcome::Typed {
+            sensitive: self
+                .sensitive_nodes_guard()
+                .get(self.page.target_id().inner())
+                .is_some_and(|nodes| nodes.contains(&backend_node_id)),
+            shown: held
+                .as_str()
+                .filter(|held| !same_text(held, text))
+                .map(str::to_owned),
+        })
+    }
+
+    /// Types into whatever has focus. Returns whether that is a password field.
+    pub(crate) async fn insert_text_into_focused_element(&self, text: &str) -> Result<bool> {
+        self.insert_text(text).await?;
+        self.eval(format!(
+            "(el => {{ if (!el) return false; ({NOTIFY}).call(el); return el.type === 'password' }})({FOCUSED})"
+        ))
+        .await
+        .context("failed to dispatch framework input events after typing")?
+        .into_value()
+        .context("failed to read the focused element")
+    }
+
+    /// Whether a password field has focus.
+    pub(crate) async fn password_is_focused(&self) -> bool {
+        self.eval(format!("{FOCUSED}?.type === 'password'"))
+            .await
+            .is_ok_and(|result| result.into_value().unwrap_or(false))
+    }
+
+    async fn insert_text(&self, text: &str) -> Result<()> {
+        if let Err(insert_error) = self.page.execute(InsertTextParams::new(text)).await {
+            self.dispatch_text_as_key_events(text)
+                .await
+                .with_context(|| {
+                    format!("failed to type text after insertText failed: {insert_error}")
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn focused_node(&self, backend_node_id: i64) -> Result<RemoteObjectId> {
         self.page
             .execute(
                 FocusParams::builder()
-                    .backend_node_id(element.backend_node_id)
+                    .backend_node_id(BackendNodeId::new(backend_node_id))
                     .build(),
             )
             .await
             .with_context(|| format!("failed to focus backend node id {backend_node_id}"))?;
-        let resolved = self
-            .page
+        self.node_object(backend_node_id).await
+    }
+
+    async fn field(&self, node: &RemoteObjectId) -> Result<RemoteObjectId> {
+        self.call(node, FIELD, &[], false)
+            .await?
+            .object_id
+            .context("the focused field has no remote object")
+    }
+
+    /// The node as a JavaScript object. [`Self::release_objects`] frees it.
+    pub(crate) async fn node_object(&self, backend_node_id: i64) -> Result<RemoteObjectId> {
+        self.page
             .execute(
                 ResolveNodeParams::builder()
-                    .backend_node_id(element.backend_node_id)
+                    .backend_node_id(BackendNodeId::new(backend_node_id))
+                    .object_group(OBJECT_GROUP)
                     .build(),
             )
-            .await?;
-        let object_id = resolved
+            .await
+            .with_context(|| format!("backend node id {backend_node_id} is gone"))?
+            .result
             .object
             .object_id
-            .clone()
-            .context("input element has no remote object")?;
-        let value = serde_json::to_string(text)?;
+            .with_context(|| format!("backend node id {backend_node_id} has no remote object"))
+    }
+
+    pub(crate) async fn release_objects(&self) {
+        let _ = self
+            .page
+            .execute(ReleaseObjectGroupParams::new(OBJECT_GROUP))
+            .await;
+    }
+
+    /// Calls `function` with `object` as `this`, in that object's own frame.
+    pub(crate) async fn call_on(
+        &self,
+        object: &RemoteObjectId,
+        function: &str,
+        arguments: &[Value],
+    ) -> Result<Value> {
+        let result = self.call(object, function, arguments, true).await?;
+        Ok(result.value.unwrap_or_default())
+    }
+
+    async fn call(
+        &self,
+        object: &RemoteObjectId,
+        function: &str,
+        arguments: &[Value],
+        by_value: bool,
+    ) -> Result<RemoteObject> {
         let call = CallFunctionOnParams::builder()
-            .object_id(object_id.clone())
-            .function_declaration(format!(r#"function() {{
-                if (this.tagName !== 'INPUT' || !['date', 'time', 'datetime-local', 'month', 'week'].includes(this.type))
-                    return {{ handled: false }};
-                if (this.disabled || this.readOnly)
-                    return {{ handled: true, error: 'input is disabled or read-only' }};
-                const value = {value};
-                const view = this.ownerDocument.defaultView;
-                const setter = Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, 'value').set;
-                const probe = this.cloneNode(false);
-                setter.call(probe, value);
-                if (value !== '' && probe.value === '')
-                    return {{ handled: true, error: 'invalid native input value' }};
-                setter.call(this, value);
-                this.dispatchEvent(new view.Event('input', {{ bubbles: true }}));
-                this.dispatchEvent(new view.Event('change', {{ bubbles: true }}));
-                return this.value === probe.value
-                    ? {{ handled: true }}
-                    : {{ handled: true, error: 'native input value was reverted' }};
-            }}"#))
-            .return_by_value(true)
+            .object_id(object.clone())
+            .function_declaration(function)
+            .arguments(
+                arguments
+                    .iter()
+                    .map(|value| CallArgument::builder().value(value.clone()).build()),
+            )
+            .object_group(OBJECT_GROUP)
+            .return_by_value(by_value)
             .build()
-            .map_err(|error| anyhow!("failed to build native input call: {error}"))?;
-        let result = self.page.execute(call).await;
-        let _ = self.page.execute(ReleaseObjectParams::new(object_id)).await;
-        let result = result.context("failed to inspect native input")?;
-        if result.exception_details.is_some() {
-            return Err(anyhow!("native input evaluation failed"));
+            .map_err(|error| anyhow!("invalid script: {error}"))?;
+        let returned = self.page.execute(call).await?.result;
+        match &returned.exception_details {
+            Some(exception) => Err(anyhow!("{}", exception_text(exception))),
+            None => Ok(returned.result),
         }
-        let result = result
-            .result
-            .result
-            .value
-            .as_ref()
-            .context("native input returned no result")?;
-        if result["handled"] == true {
-            if let Some(error) = result["error"].as_str() {
-                return Err(anyhow!("{error}"));
-            }
-            return Ok(true);
-        }
-        Ok(false)
+    }
+}
+
+/// What an exception says, without its stack.
+pub(crate) fn exception_text(details: &ExceptionDetails) -> &str {
+    let text = details
+        .exception
+        .as_ref()
+        .and_then(|exception| exception.description.as_deref())
+        .unwrap_or(&details.text);
+    let line = text.lines().next().unwrap_or(text);
+    line.strip_prefix("Error: ").unwrap_or(line)
+}
+
+/// Whether a field holds what was typed, apart from what every field changes:
+/// line endings, and the non-breaking spaces and last line break of rich text.
+fn same_text(held: &str, typed: &str) -> bool {
+    let plain = |text: &str| {
+        text.replace("\r\n", "\n")
+            .replace('\u{a0}', " ")
+            .trim_end()
+            .to_owned()
+    };
+    plain(held) == plain(typed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_text;
+
+    #[test]
+    fn read_back_ignores_only_what_every_field_changes() {
+        assert!(same_text("a\nb", "a\r\nb"));
+        assert!(same_text("two\u{a0}words\n", "two words"));
+        assert!(same_text("", ""));
+        assert!(!same_text("Zur", "Zurich"));
+        assert!(!same_text("ab", "a\nb"));
+        assert!(!same_text("old", ""));
     }
 }

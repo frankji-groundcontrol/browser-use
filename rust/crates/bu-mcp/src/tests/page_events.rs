@@ -1,0 +1,240 @@
+//! Dialogs, failed loads, odd page text and a lost browser, seen through the MCP tools.
+
+use super::{call, data_url, text_content, BrowserUseMcpServer};
+use rmcp::model::{CallToolResult, ContentBlock};
+use serde_json::{json, Value};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{timeout, Duration},
+};
+
+/// A frozen page used to hold each call for chromiumoxide's 30 s request timeout.
+async fn quick(
+    server: &BrowserUseMcpServer,
+    name: &'static str,
+    arguments: Value,
+) -> anyhow::Result<CallToolResult> {
+    timeout(
+        Duration::from_secs(8),
+        server.call_browser_tool(call(name, arguments)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("{name} hung"))?
+    .map_err(Into::into)
+}
+
+fn all_text(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Serves `routes` (path, extra headers, status, body) for as long as the runtime lives.
+pub(super) async fn serve(routes: &'static [(&str, &str, &str, &str)]) -> anyhow::Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&request[..read]).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("/");
+                let (_, headers, status, body) = routes
+                    .iter()
+                    .find(|route| route.0 == path)
+                    .unwrap_or(&("", "", "404 Not Found", ""));
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\n{headers}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok(base)
+}
+
+#[tokio::test]
+async fn dialogs_are_accepted_and_reported() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    let html = "<title>Dialogs</title><button onclick=\"alert('Hello there'); \
+        document.title = 'ok:' + confirm('Sure?') + ':' + prompt('Name?', 'Ada'); \
+        setTimeout(() => alert('later'), 700)\">Go</button>";
+    quick(&server, "browser_navigate", json!({"url": data_url(html)})).await?;
+    let clicked = quick(&server, "browser_click", json!({"index": 0})).await?;
+    let text = all_text(&clicked);
+    assert_eq!(text_content(&clicked), "Clicked element 0");
+    for line in [
+        r#"[dialog alert] "Hello there" (accepted)"#,
+        r#"[dialog confirm] "Sure?" (accepted)"#,
+        r#"[dialog prompt] "Name?" (accepted)"#,
+    ] {
+        assert!(text.contains(line), "missing {line}: {text}");
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let state = quick(&server, "browser_get_state", json!({}))
+        .await?
+        .structured_content
+        .expect("structured state");
+    assert_eq!(state["title"], "ok:true:Ada");
+    assert_eq!(
+        state["notices"],
+        json!([r#"[dialog alert] "later" (accepted)"#])
+    );
+    let again = quick(&server, "browser_get_state", json!({})).await?;
+    assert_eq!(
+        again.structured_content.expect("state")["notices"],
+        Value::Null,
+        "each dialog is reported once"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn turning_dialog_acceptance_off_outlives_the_launch() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    server.actor().accept_dialogs(false).await?;
+    let html = "<title>Off</title><script>setTimeout(() => alert('held'), 300)</script>";
+    quick(&server, "browser_navigate", json!({"url": data_url(html)})).await?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.actor().take_notices().await?, Vec::<String>::new());
+    server.actor().accept_dialogs(true).await?;
+    let state = quick(&server, "browser_get_state", json!({})).await?;
+    assert_eq!(
+        state.structured_content.expect("state")["notices"],
+        json!([r#"[dialog alert] "held" (accepted)"#])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_beforeunload_prompt_does_not_hold_a_navigation() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    let html = "<title>Unsaved</title><button>Edit</button>\
+        <script>onbeforeunload = event => event.preventDefault()</script>";
+    quick(&server, "browser_navigate", json!({"url": data_url(html)})).await?;
+    // Chrome only asks on a page the user interacted with.
+    quick(&server, "browser_click", json!({"index": 0})).await?;
+    let left = quick(
+        &server,
+        "browser_navigate",
+        json!({"url": "data:text/html,<title>Next</title>"}),
+    )
+    .await?;
+    assert_ne!(left.is_error, Some(true), "{left:?}");
+    assert!(
+        all_text(&left).contains("[dialog beforeunload]"),
+        "{left:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dialog_in_a_popup_does_not_freeze_the_tools() -> anyhow::Result<()> {
+    let base = serve(&[
+        (
+            "/",
+            "",
+            "200 OK",
+            "<title>Opener</title><button onclick=\"window.open('/popup')\">Open</button>",
+        ),
+        (
+            "/popup",
+            "",
+            "200 OK",
+            "<title>Popup</title><script>alert('from popup')</script>",
+        ),
+    ])
+    .await?;
+    let server = BrowserUseMcpServer::new();
+    quick(&server, "browser_navigate", json!({ "url": base })).await?;
+    let clicked = quick(&server, "browser_click", json!({"index": 0})).await?;
+    let state = quick(&server, "browser_get_state", json!({})).await?;
+    let text = all_text(&clicked) + &all_text(&state);
+    assert!(text.contains("from popup"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_load_behind_a_click_names_the_network_error() -> anyhow::Result<()> {
+    let base = serve(&[
+        (
+            "/",
+            "",
+            "200 OK",
+            "<title>Links</title><a href=/private>Private</a>",
+        ),
+        (
+            "/private",
+            "WWW-Authenticate: Basic realm=x\r\n",
+            "401 Unauthorized",
+            "",
+        ),
+    ])
+    .await?;
+    let server = BrowserUseMcpServer::new();
+    quick(&server, "browser_navigate", json!({ "url": base })).await?;
+    quick(&server, "browser_click", json!({"index": 0})).await?;
+    let state = quick(&server, "browser_get_state", json!({}))
+        .await?
+        .structured_content
+        .expect("structured state");
+    assert_eq!(
+        state["load_error"], "the page did not load: net::ERR_INVALID_AUTH_CREDENTIALS",
+        "{state}"
+    );
+    quick(&server, "browser_navigate", json!({ "url": base })).await?;
+    let state = quick(&server, "browser_get_state", json!({})).await?;
+    assert_eq!(
+        state.structured_content.expect("state")["load_error"],
+        Value::Null
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_navigation_names_the_cause() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    let failed = quick(
+        &server,
+        "browser_navigate",
+        json!({"url": "http://127.0.0.1:1/"}),
+    )
+    .await?;
+    assert_eq!(failed.is_error, Some(true));
+    assert!(text_content(&failed).contains("net::ERR_"), "{failed:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn half_an_emoji_in_the_page_does_not_break_reading_it() -> anyhow::Result<()> {
+    let server = BrowserUseMcpServer::new();
+    let html = r"<title>Cut</title><button id=b>x</button>
+        <script>b.textContent = 'Tweet text \ud83d'; b.title = '\u{1f600} ok'</script>";
+    quick(&server, "browser_navigate", json!({"url": data_url(html)})).await?;
+    let state = quick(&server, "browser_get_state", json!({}))
+        .await?
+        .structured_content
+        .expect("structured state");
+    assert_eq!(
+        state["interactive_elements"][0]["text"], "\u{1f600} ok",
+        "a whole emoji is untouched: {state}"
+    );
+    let html = quick(&server, "browser_get_html", json!({"selector": "#b"})).await?;
+    assert!(
+        text_content(&html).contains("Tweet text \u{fffd}"),
+        "{html:?}"
+    );
+    Ok(())
+}

@@ -328,7 +328,7 @@ async fn execute_action(action: AgentAction, actor: &ActorHandle, llm: &LlmProvi
             Err(error) => Step::Error(format!("click failed: {error}")),
         },
         AgentAction::Type { index, text } => match actor.type_text(index, text).await {
-            Ok(()) => Step::Continue {
+            Ok(_) => Step::Continue {
                 rerender: false,
                 observation: None,
             },

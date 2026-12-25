@@ -6,7 +6,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use bu_actor::{ActorHandle, ClickOutcome, ScreenshotFormat};
+use bu_actor::{ActorHandle, ClickOutcome, ScreenshotFormat, TypeOutcome};
 use bu_dom::extract_clean_markdown;
 use bu_llm::{message, LlmClient};
 use rmcp::{
@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 const SESSION_ID: &str = "default";
 
 mod tools;
+mod upload;
 pub use tools::low_level_tools;
 
 /// Minimal rmcp server implementation for the browser-use MCP surface.
@@ -82,6 +83,16 @@ impl BrowserUseMcpServer {
             ));
         }
 
+        let mut result = self.dispatch(request).await?;
+        // browser_get_state carries these in its JSON.
+        let notices = self.actor.take_notices().await.unwrap_or_default();
+        if !notices.is_empty() {
+            result.content.push(ContentBlock::text(notices.join("\n")));
+        }
+        Ok(result)
+    }
+
+    async fn dispatch(&self, request: CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
         match request.name.as_ref() {
             "browser_navigate" => self.navigate(request.arguments).await,
             "browser_get_state" => self.get_state(request.arguments).await,
@@ -90,6 +101,7 @@ impl BrowserUseMcpServer {
             "browser_paste_at_coordinates" => self.paste_at_coordinates(request.arguments).await,
             "browser_press_key" => self.press_key(request.arguments).await,
             "browser_select_option" => self.select_option(request.arguments).await,
+            "browser_upload_file" => self.upload_file(request.arguments).await,
             "browser_get_html" => self.get_html(request.arguments).await,
             "browser_extract_content" => self.extract_content(request.arguments).await,
             "browser_screenshot" => self.screenshot(request.arguments).await,
@@ -162,14 +174,21 @@ impl BrowserUseMcpServer {
             .elements
             .into_iter()
             .map(|element| {
-                json!({
+                let mut entry = json!({
                     "index": element.index,
                     "tag": element.tag,
                     "text": element.text,
                     "href": element.href,
                     "value": element.value,
                     "checked": element.checked
-                })
+                });
+                if !element.states.is_empty() {
+                    entry["states"] = json!(element.states);
+                }
+                if element.hidden {
+                    entry["hidden"] = json!(true);
+                }
+                entry
             })
             .collect::<Vec<_>>();
         let tabs = snapshot
@@ -187,12 +206,18 @@ impl BrowserUseMcpServer {
             })
             .collect::<Vec<_>>();
 
-        let payload = json!({
+        let mut payload = json!({
             "url": snapshot.page.url,
             "title": snapshot.page.title,
             "interactive_elements": interactive_elements,
             "tabs": tabs
         });
+        if let Some(error) = snapshot.page.load_error {
+            payload["load_error"] = json!(format!("the page did not load: {error}"));
+        }
+        if !snapshot.notices.is_empty() {
+            payload["notices"] = json!(snapshot.notices);
+        }
 
         // Return the screenshot as an image content block (like Python), not
         // base64 nested in the JSON.
@@ -280,16 +305,17 @@ impl BrowserUseMcpServer {
         }
         if let (Some(x), Some(y)) = (coordinate_x, coordinate_y) {
             let clear = optional_bool(arguments.as_ref(), "clear").unwrap_or(true);
-            if let Err(error) = self
+            let sensitive = match self
                 .actor
                 .type_at_coordinates(x as f64, y as f64, text.clone(), clear)
                 .await
             {
-                return Ok(browser_tool_error("browser_type failed", error));
-            }
+                Ok(sensitive) => sensitive,
+                Err(error) => return Ok(browser_tool_error("browser_type failed", error)),
+            };
             return Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                 "Typed {} at coordinates ({x}, {y})",
-                masked_typed_text(&text)
+                typed_text(&text, sensitive)
             ))]));
         }
 
@@ -302,14 +328,16 @@ impl BrowserUseMcpServer {
         }
 
         let index = required_usize(arguments.as_ref(), "index", "browser_type")?;
-        if let Err(error) = self.actor.type_text(index, text.clone()).await {
-            return Ok(browser_tool_error("browser_type failed", error));
-        }
-
-        Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-            "Typed {} into element {index}",
-            masked_typed_text(&text)
-        ))]))
+        let message = match self.actor.type_text(index, text.clone()).await {
+            Ok(TypeOutcome::Selected(label)) => {
+                format!("Selected '{label}' in element {index}")
+            }
+            Ok(TypeOutcome::Typed { sensitive, shown }) => {
+                typed_message(index, &text, sensitive, shown.as_deref())
+            }
+            Err(error) => return Ok(browser_tool_error("browser_type failed", error)),
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
     }
 
     async fn paste_at_coordinates(
@@ -333,20 +361,23 @@ impl BrowserUseMcpServer {
         let text =
             required_str(arguments.as_ref(), "text", "browser_paste_at_coordinates")?.to_owned();
         let clear = optional_bool(arguments.as_ref(), "clear").unwrap_or(true);
-        if let Err(error) = self
+        let sensitive = match self
             .actor
             .paste_at_coordinates(x as f64, y as f64, text.clone(), clear)
             .await
         {
-            return Ok(browser_tool_error(
-                "browser_paste_at_coordinates failed",
-                error,
-            ));
-        }
+            Ok(sensitive) => sensitive,
+            Err(error) => {
+                return Ok(browser_tool_error(
+                    "browser_paste_at_coordinates failed",
+                    error,
+                ))
+            }
+        };
 
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "Pasted {} at coordinates ({x}, {y})",
-            masked_typed_text(&text)
+            typed_text(&text, sensitive)
         ))]))
     }
 
@@ -433,8 +464,7 @@ impl BrowserUseMcpServer {
         // A non-empty allowed_domains confines the agent to those domains for this
         // run (matching Python's `if allowed_domains:` override); empty/absent = no
         // override. Restore the base policy afterward.
-        let allowed_domains =
-            optional_string_list(arguments.as_ref(), "allowed_domains").filter(|d| !d.is_empty());
+        let allowed_domains = domain_patterns(arguments.as_ref())?;
 
         // Build the LLM BEFORE mutating the policy, so a config error can't
         // return past the restore and leak the scoped policy into the session.
@@ -451,7 +481,9 @@ impl BrowserUseMcpServer {
         let restore = match allowed_domains {
             Some(domains) => match self.actor.get_policy().await {
                 Ok(base) => {
+                    // An explicit list holds even where security is off by default.
                     let scoped = bu_actor::BrowserUrlPolicy {
+                        disable_security: false,
                         allowed_domains: domains,
                         ..base.clone()
                     };
@@ -534,7 +566,25 @@ impl BrowserUseMcpServer {
         &self,
         arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, ErrorData> {
-        let full_page = optional_bool(arguments.as_ref(), "full_page").unwrap_or(false);
+        // `full` is upstream's name for it.
+        let full_page = ["full_page", "full"]
+            .into_iter()
+            .any(|name| optional_bool(arguments.as_ref(), name) == Some(true));
+        let max_dim = match arguments.as_ref().and_then(|args| args.get("max_dim")) {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
+                Some(max_dim) if max_dim > 0 => Some(max_dim),
+                _ => {
+                    return Err(ErrorData::new(
+                        ErrorCode::INVALID_PARAMS,
+                        format!(
+                            "browser_screenshot max_dim must be a positive integer, got {value}"
+                        ),
+                        None,
+                    ))
+                }
+            },
+        };
         let format = match optional_str(arguments.as_ref(), "format") {
             None => ScreenshotFormat::default(),
             Some(raw) => match ScreenshotFormat::parse(raw) {
@@ -550,7 +600,7 @@ impl BrowserUseMcpServer {
                 }
             },
         };
-        let image = match self.actor.screenshot(full_page, format).await {
+        let image = match self.actor.screenshot(full_page, format, max_dim).await {
             Ok(image) => image,
             Err(error) => return Ok(browser_tool_error("browser_screenshot failed", error)),
         };
@@ -829,7 +879,7 @@ impl ServerHandler for BrowserUseMcpServer {
 }
 
 fn browser_tool_error(message: &'static str, error: anyhow::Error) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(format!("{message}: {error}"))])
+    CallToolResult::error(vec![ContentBlock::text(format!("{message}: {error:#}"))])
 }
 
 fn json_error(message: &'static str) -> impl FnOnce(serde_json::Error) -> ErrorData {
@@ -886,17 +936,38 @@ fn cap_markdown(markdown: &str, limit: usize) -> String {
     format!("{truncated}\n\n[content truncated at {limit} characters]")
 }
 
-fn optional_string_list(arguments: Option<&Map<String, Value>>, key: &str) -> Option<Vec<String>> {
-    arguments
-        .and_then(|args| args.get(key))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
+/// The agent's `allowed_domains`; `None` when absent, null or empty. Anything else that
+/// is not a list of patterns is an error: read as "no list", it would lift the limit.
+fn domain_patterns(
+    arguments: Option<&Map<String, Value>>,
+) -> Result<Option<Vec<String>>, ErrorData> {
+    let invalid = |problem: &str| {
+        ErrorData::new(
+            ErrorCode::INVALID_PARAMS,
+            format!("retry_with_browser_use_agent allowed_domains{problem}"),
+            None,
+        )
+    };
+    let items = match arguments.and_then(|args| args.get("allowed_domains")) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(items)) => items,
+        Some(_) => {
+            return Err(invalid(
+                " takes a list of domain patterns, e.g. ['example.com', '*.example.org']",
+            ))
+        }
+    };
+    let patterns = items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::trim)
+                .filter(|pattern| !pattern.is_empty())
                 .map(str::to_owned)
-                .collect()
         })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| invalid(": every pattern must be a non-empty string"))?;
+    Ok((!patterns.is_empty()).then_some(patterns))
 }
 
 fn optional_bool(arguments: Option<&Map<String, Value>>, key: &str) -> Option<bool> {
@@ -909,6 +980,30 @@ fn optional_i64(arguments: Option<&Map<String, Value>>, key: &str) -> Option<i64
     arguments
         .and_then(|args| args.get(key))
         .and_then(Value::as_i64)
+}
+
+/// Typed text as a reply may show it. A secret field hides whatever it was given.
+fn typed_text(text: &str, sensitive: bool) -> String {
+    if sensitive {
+        format!("<{} characters, hidden>", text.chars().count())
+    } else {
+        masked_typed_text(text)
+    }
+}
+
+/// `shown` is what the field holds instead of `text`.
+fn typed_message(index: usize, text: &str, sensitive: bool, shown: Option<&str>) -> String {
+    let mut message = format!("Typed {} into element {index}", typed_text(text, sensitive));
+    if let Some(shown) = shown {
+        let shown = if sensitive || sensitive_key_name(text).is_some() {
+            typed_text(shown, true)
+        } else {
+            let clipped = shown.chars().count() > 60;
+            Value::from(prefix_chars(shown, 60) + if clipped { "…" } else { "" }).to_string()
+        };
+        message.push_str(&format!(" (field now shows {shown})"));
+    }
+    message
 }
 
 fn masked_typed_text(text: &str) -> String {

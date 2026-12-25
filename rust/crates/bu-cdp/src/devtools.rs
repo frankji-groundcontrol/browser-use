@@ -3,8 +3,32 @@
 use anyhow::{anyhow, Context, Result};
 use url::Url;
 
-pub(crate) async fn devtools_websocket_url(endpoint: &str) -> Result<String> {
-    let mut endpoint = Url::parse(endpoint).context("invalid DevTools endpoint URL")?;
+/// Says which setting is wrong and how to fix it when nothing listens on `endpoint`.
+/// `None` for any other failure. Names only the host and port: the rest of the URL
+/// may hold a password or a token.
+pub(crate) fn refused(
+    endpoint: &str,
+    error: &(dyn std::error::Error + 'static),
+) -> Option<anyhow::Error> {
+    let is_refused = |error: &&(dyn std::error::Error + 'static)| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+    };
+    std::iter::successors(Some(error), |error| error.source()).find(is_refused)?;
+    let endpoint = Url::parse(endpoint).ok()?;
+    let (scheme, host) = (endpoint.scheme(), endpoint.host_str()?);
+    let port = endpoint.port_or_known_default()?;
+    Some(anyhow!(
+        "BROWSER_USE_CDP_URL={scheme}://{host}:{port} refused the connection: no browser listens \
+         on {host}:{port}. Start Chrome with --remote-debugging-port={port} --user-data-dir=<a dir \
+         of its own>, or unset BROWSER_USE_CDP_URL and browser-use starts its own browser. For an \
+         MCP server, change it in the server's env in the MCP config, then restart the server."
+    ))
+}
+
+pub(crate) async fn devtools_websocket_url(cdp_url: &str) -> Result<String> {
+    let mut endpoint = Url::parse(cdp_url).context("invalid DevTools endpoint URL")?;
     if matches!(endpoint.scheme(), "ws" | "wss") {
         return Ok(endpoint.to_string());
     }
@@ -36,8 +60,11 @@ pub(crate) async fn devtools_websocket_url(endpoint: &str) -> Result<String> {
         .get(endpoint)
         .send()
         .await
-        .map_err(reqwest::Error::without_url)
-        .context("failed to query DevTools endpoint")?
+        .map_err(|error| {
+            refused(cdp_url, &error).unwrap_or_else(|| {
+                anyhow!(error.without_url()).context("failed to query DevTools endpoint")
+            })
+        })?
         .error_for_status()
         .map_err(reqwest::Error::without_url)
         .context("DevTools endpoint rejected discovery request")?;
@@ -141,13 +168,22 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed.local_addr().unwrap();
         drop(closed);
-        let refused = devtools_websocket_url(&format!(
-            "http://{closed_addr}/json/version?token=secret-token"
-        ))
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(!refused.contains("secret-token"), "{refused}");
-        assert!(!refused.contains("/json/version"), "{refused}");
+        for scheme in ["http", "ws"] {
+            let refused = crate::BrowserSession::attach(&format!(
+                "{scheme}://user:secret-word@{closed_addr}/json/version?token=secret-token"
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+            for leaked in ["secret-word", "secret-token", "/json/version"] {
+                assert!(!refused.contains(leaked), "{leaked} in {refused}");
+            }
+            for named in [
+                &format!("BROWSER_USE_CDP_URL={scheme}://{closed_addr} refused"),
+                &format!("--remote-debugging-port={}", closed_addr.port()),
+            ] {
+                assert!(refused.contains(named.as_str()), "no {named} in {refused}");
+            }
+        }
     }
 }

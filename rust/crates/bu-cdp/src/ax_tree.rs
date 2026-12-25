@@ -1,0 +1,83 @@
+//! Accessibility roles, names and states, merged into the DOM nodes.
+
+use std::{borrow::Cow, collections::HashMap};
+
+use chromiumoxide::{cdp::browser_protocol::dom::BackendNodeId, Command, Method};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::dom::{short_text, EnhancedNode};
+
+/// Reads the tree as plain JSON. chromiumoxide 0.7's typed version fails as a whole
+/// on a property name newer than it (`uninteresting`, in Chrome 159), and every role
+/// was then missing.
+#[derive(Debug, Serialize)]
+pub(crate) struct GetFullAxTree {}
+
+impl Method for GetFullAxTree {
+    fn identifier(&self) -> Cow<'static, str> {
+        "Accessibility.getFullAXTree".into()
+    }
+}
+
+impl Command for GetFullAxTree {
+    type Response = Value;
+}
+
+pub(crate) fn merge_ax_tree(tree: &Value, nodes: &mut HashMap<i64, EnhancedNode>) {
+    for ax_node in tree["nodes"].as_array().into_iter().flatten() {
+        let Some(backend_node_id) = ax_node["backendDOMNodeId"].as_i64() else {
+            continue;
+        };
+        let enhanced = nodes.entry(backend_node_id).or_default();
+        enhanced.backend_node_id = Some(BackendNodeId::new(backend_node_id));
+        enhanced.ax_role = text(&ax_node["role"]["value"]);
+        if enhanced.text.is_empty() {
+            if let Some(name) = text(&ax_node["name"]["value"]) {
+                enhanced.text = short_text(name);
+            }
+        }
+        for property in ax_node["properties"].as_array().into_iter().flatten() {
+            if let Some(name) = property["name"].as_str() {
+                enhanced
+                    .ax_properties
+                    .insert(name.to_owned(), property["value"]["value"].clone());
+            }
+        }
+    }
+}
+
+fn text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) => Some(value.clone()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unknown_properties_do_not_cost_the_known_ones() {
+        let tree = json!({"nodes": [
+            {"nodeId": "1", "ignored": true},
+            {"nodeId": "2", "backendDOMNodeId": 7,
+             "role": {"type": "role", "value": "button"},
+             "name": {"type": "computedString", "value": "Details"},
+             "properties": [
+                {"name": "uninteresting", "value": {"type": "boolean", "value": true}},
+                {"name": "expanded", "value": {"type": "booleanOrUndefined", "value": false}}]},
+        ]});
+        let mut nodes = HashMap::new();
+        merge_ax_tree(&tree, &mut nodes);
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[&7];
+        assert_eq!(node.ax_role.as_deref(), Some("button"));
+        assert_eq!(node.text, "Details");
+        assert_eq!(node.ax_properties["expanded"], json!(false));
+    }
+}

@@ -1,8 +1,17 @@
-//! URL access-policy enforcement — a faithful port of Python's SecurityWatchdog
-//! (`browser_use/browser/watchdogs/security_watchdog.py`): `_is_url_allowed`,
-//! `_is_url_match`, and `_is_ip_address`.
+//! Where the browser may navigate. Follows upstream's `DomainRules`
+//! (`browser_use/domains.py`).
+//!
+//! | pattern | matches |
+//! |---|---|
+//! | `example.com` | that host and `www.` (one-dot names only), http and https, any port; as a prohibited domain also every subdomain |
+//! | `*.example.com` | `example.com` and every subdomain, http and https |
+//! | `localhost:3000` | that host on that port |
+//! | `https://example.com` | that scheme and host on the default port (prohibited: every port); a path is a path prefix |
+//! | `http*://*.example.com/*`, `http://localhost:*` | globs on scheme, host, port and path |
 
-use url::Url;
+use std::net::IpAddr;
+
+use url::{Host, Url};
 
 /// Domain/IP access policy applied to every navigation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,114 +47,210 @@ impl UrlPolicy {
                 && !self.block_ip_addresses)
     }
 
-    /// Mirrors `SecurityWatchdog._is_url_allowed`.
+    /// Whether the browser may open `url`.
     pub fn is_url_allowed(&self, url: &str) -> bool {
-        if self.disable_security {
-            return true;
-        }
-        // Always allow internal browser targets.
-        if matches!(
-            url,
-            "about:blank" | "chrome://new-tab-page/" | "chrome://new-tab-page" | "chrome://newtab/"
-        ) {
-            return true;
-        }
+        self.blocked(url).is_none()
+    }
 
-        let parsed = match Url::parse(url) {
-            Ok(parsed) => parsed,
-            Err(_) => return false,
+    /// Why the browser may not open `url`, in one line; `None` when it may.
+    pub fn blocked(&self, url: &str) -> Option<String> {
+        if self.is_unrestricted() || is_always_allowed(url) {
+            return None;
+        }
+        // Reads a URL as Chrome does: controls stripped, `\` as `/`, `..` resolved.
+        let parsed = Url::parse(url)
+            .ok()
+            .filter(|parsed| parsed.scheme() != "file");
+        let host = parsed
+            .as_ref()
+            .and_then(Url::host_str)
+            .map(canonical_host)
+            .filter(|host| !host.is_empty());
+        // Chrome opens file://<any host>/path from the local disk.
+        let (Some(parsed), Some(host)) = (parsed, host) else {
+            return Some(format!(
+                "blocked: {:?} is a file: URL or has no host, and the browser is limited to {}",
+                url.chars().take(100).collect::<String>(),
+                self.scope()
+            ));
         };
 
-        if url.contains('\\') {
-            return false;
+        if self.block_ip_addresses && host.parse::<IpAddr>().is_ok() {
+            return Some(format!(
+                "blocked: {host} is an IP address (block_ip_addresses=True)"
+            ));
         }
-        let scheme = parsed.scheme();
-        // data: and blob: URLs have no host.
-        if scheme == "data" || scheme == "blob" {
-            return true;
-        }
-
-        let host = match parsed.host_str() {
-            Some(host) if !host.is_empty() => host.to_ascii_lowercase(),
-            _ => return false,
+        let matches = |patterns: &[String], prohibited| {
+            patterns
+                .iter()
+                .any(|pattern| pattern_matches(pattern, &parsed, &host, prohibited))
         };
-
-        if self.block_ip_addresses && is_ip_address(&host) {
-            return false;
-        }
-
-        if self.allowed_domains.is_empty() && self.prohibited_domains.is_empty() {
-            return true;
-        }
-
         if !self.allowed_domains.is_empty() {
-            return self
-                .allowed_domains
-                .iter()
-                .any(|pattern| is_url_match(url, &host, scheme, pattern));
+            return (!matches(&self.allowed_domains, false)).then(|| {
+                format!(
+                    "blocked: {host} is not in allowed_domains ({})",
+                    list(&self.allowed_domains)
+                )
+            });
         }
+        matches(&self.prohibited_domains, true).then(|| {
+            format!(
+                "blocked: {host} is in prohibited_domains ({})",
+                list(&self.prohibited_domains)
+            )
+        })
+    }
 
-        if !self.prohibited_domains.is_empty() {
-            return !self
-                .prohibited_domains
-                .iter()
-                .any(|pattern| is_url_match(url, &host, scheme, pattern));
+    fn scope(&self) -> String {
+        if !self.allowed_domains.is_empty() {
+            format!("allowed_domains ({})", list(&self.allowed_domains))
+        } else if !self.prohibited_domains.is_empty() {
+            format!(
+                "sites outside prohibited_domains ({})",
+                list(&self.prohibited_domains)
+            )
+        } else {
+            "hosts that are not IP addresses".to_owned()
         }
-
-        true
     }
 }
 
-/// Mirrors `SecurityWatchdog._is_url_match`.
-fn is_url_match(url: &str, host: &str, scheme: &str, pattern: &str) -> bool {
-    if let Some((scheme_pattern, authority_path)) = pattern.split_once("://") {
-        if pattern.contains('\\') || !glob_match(&scheme_pattern.to_ascii_lowercase(), scheme) {
-            return false;
-        }
-        let Ok(expected) = Url::parse(&format!("{scheme}://{authority_path}")) else {
-            return false;
-        };
-        let Ok(actual) = Url::parse(url) else {
-            return false;
-        };
-        let Some(expected_host) = expected.host_str() else {
-            return false;
-        };
-        if !expected.username().is_empty()
-            || expected.password().is_some()
-            || !glob_match(expected_host, host)
-            || expected.port_or_known_default() != actual.port_or_known_default()
-            || expected.query().is_some_and(|q| Some(q) != actual.query())
-            || expected
-                .fragment()
-                .is_some_and(|f| Some(f) != actual.fragment())
-        {
-            return false;
-        }
-        if expected.path().contains('*') {
-            return glob_match(expected.path(), actual.path());
-        }
-        let path = expected.path().trim_end_matches('/');
-        return actual.path() == path || actual.path().starts_with(&format!("{path}/"));
-    }
-    let pattern = pattern.to_ascii_lowercase();
-    if let Some(domain) = pattern.strip_prefix("*.") {
-        return matches!(scheme, "http" | "https")
-            && (host == domain || host.ends_with(&format!(".{domain}")));
-    }
-    if pattern.contains('*') {
-        return glob_match(&pattern, host);
-    }
-    host == pattern || (is_root_domain(&pattern) && host == format!("www.{pattern}"))
+/// Blank and new-tab pages, and URLs that carry their own content.
+fn is_always_allowed(url: &str) -> bool {
+    let scheme = url.split(':').next().unwrap_or_default().trim();
+    matches!(
+        url,
+        "about:blank" | "chrome://new-tab-page/" | "chrome://new-tab-page" | "chrome://newtab/"
+    ) || url.starts_with("about:blank#")
+        || scheme.eq_ignore_ascii_case("data")
+        || scheme.eq_ignore_ascii_case("blob")
 }
 
-/// A simple root domain (exactly one dot, no wildcard/scheme) — mirrors
-/// `_is_root_domain`, which also allows the `www.` subdomain.
-fn is_root_domain(pattern: &str) -> bool {
-    if pattern.contains('*') || pattern.contains("://") {
+fn list(patterns: &[String]) -> String {
+    let shown = patterns[..patterns.len().min(10)].join(", ");
+    if patterns.len() > 10 {
+        format!("{shown}, ... ({} patterns)", patterns.len())
+    } else {
+        shown
+    }
+}
+
+/// A host as Chrome requests it: lowercase punycode, IPv4 in dotted decimal, no
+/// IPv6 brackets, no trailing dot.
+fn canonical_host(host: &str) -> String {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let parsed = if bare.contains(':') {
+        Host::parse(&format!("[{bare}]"))
+    } else {
+        Host::parse(bare)
+    };
+    match parsed {
+        Ok(Host::Ipv4(ip)) => ip.to_string(),
+        Ok(Host::Ipv6(ip)) => ip.to_string(),
+        Ok(Host::Domain(domain)) => domain.strip_suffix('.').unwrap_or(&domain).to_owned(),
+        Err(_) => bare.to_ascii_lowercase(),
+    }
+}
+
+/// `prohibited` widens a pattern so that a denylist does not fail open: a bare host
+/// covers its subdomains, and a scheme pattern without a port covers every port.
+fn pattern_matches(pattern: &str, url: &Url, host: &str, prohibited: bool) -> bool {
+    let pattern = pattern.trim();
+    let port_matches = |pattern: &str| {
+        let port = url.port_or_known_default();
+        glob_match(
+            pattern,
+            &port.map(|port| port.to_string()).unwrap_or_default(),
+        )
+    };
+    if let Some((scheme, rest)) = pattern.split_once("://") {
+        let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        let (host_pattern, port) = split_port(authority);
+        return !pattern.contains('\\')
+            && !authority.contains('@')
+            && glob_match(&scheme.to_ascii_lowercase(), url.scheme())
+            && host_matches(host_pattern, host)
+            && if port.is_empty() {
+                prohibited || url.port().is_none()
+            } else {
+                port_matches(port)
+            }
+            && tail_matches(tail, url);
+    }
+    if !matches!(url.scheme(), "http" | "https") {
         return false;
     }
-    pattern.matches('.').count() == 1
+    let (host_pattern, port) = split_port(pattern);
+    if !port.is_empty() && !port_matches(port) {
+        return false;
+    }
+    if let Some(domain) = host_pattern
+        .strip_prefix("*.")
+        .filter(|domain| !domain.contains('*'))
+    {
+        return is_or_is_under(host, &canonical_host(domain));
+    }
+    if host_matches(host_pattern, host) {
+        return true;
+    }
+    let domain = canonical_host(host_pattern);
+    if prohibited {
+        is_or_is_under(host, &domain)
+    } else {
+        // `www.` is implied for `a.b` only, not for `mail.a.b` or `a.co.uk`.
+        domain.matches('.').count() == 1 && host.strip_prefix("www.") == Some(domain.as_str())
+    }
+}
+
+fn is_or_is_under(host: &str, domain: &str) -> bool {
+    host.strip_suffix(domain)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// Splits `localhost:8080`. A bare IPv6 address (`::1`) has no port.
+fn split_port(authority: &str) -> (&str, &str) {
+    let bare_ipv6 = !authority.starts_with('[') && authority.matches(':').count() > 1;
+    if bare_ipv6 || authority.ends_with(']') {
+        return (authority, "");
+    }
+    authority.rsplit_once(':').unwrap_or((authority, ""))
+}
+
+fn host_matches(pattern: &str, host: &str) -> bool {
+    if !pattern.contains('*') {
+        return canonical_host(pattern) == host;
+    }
+    // Labels without a `*` still convert, so `*.bücher.de` meets its punycode host.
+    let glob: Vec<String> = pattern
+        .split('.')
+        .map(|label| {
+            if label.is_ascii() || label.contains('*') {
+                label.to_ascii_lowercase()
+            } else {
+                canonical_host(label)
+            }
+        })
+        .collect();
+    glob_match(&glob.join("."), host)
+}
+
+/// Path, query and fragment of a full-URL pattern.
+fn tail_matches(tail: &str, url: &Url) -> bool {
+    let Ok(expected) = Url::parse(&format!("http://pattern{tail}")) else {
+        return false;
+    };
+    if expected.query().is_some_and(|q| Some(q) != url.query())
+        || expected
+            .fragment()
+            .is_some_and(|f| Some(f) != url.fragment())
+    {
+        return false;
+    }
+    if expected.path().contains('*') {
+        return glob_match(expected.path(), url.path());
+    }
+    let path = expected.path().trim_end_matches('/');
+    url.path() == path || url.path().starts_with(&format!("{path}/"))
 }
 
 /// fnmatch-style glob supporting `*` (any run, including `/`) and `?` (one char).
@@ -177,96 +282,6 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// True iff `host` is an IPv4/IPv6 literal the browser would resolve, including
-/// non-standard IPv4 encodings (decimal, hex, octal, short-form) that
-/// `inet_aton` accepts. Mirrors `_is_ip_address`. Never panics.
-///
-/// Exotic Unicode forms (fullwidth digits, ideographic full stops) that Python
-/// handles via NFKC are already canonicalized upstream by the `url` crate's
-/// IDNA/UTS46 host processing before this is called (covered by a test), so they
-/// do not bypass detection.
-fn is_ip_address(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let decoded = percent_decode(bare);
-    let candidate = decoded.trim();
-
-    if candidate.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-    inet_aton_accepts(candidate)
-}
-
-/// Accepts the liberal IPv4 forms `inet_aton` does: 1–4 dotted parts, each
-/// decimal / 0x-hex / 0-octal, plus a single packed integer.
-fn inet_aton_accepts(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return false;
-    }
-    if parts.iter().any(|part| part.is_empty()) {
-        return false;
-    }
-    // Each part must parse as an integer in some radix and fit inet_aton's field
-    // widths (last/only part is wider). We only need a yes/no, so bound-check.
-    let max_for = |index: usize, len: usize| -> u64 {
-        if index + 1 == len {
-            // trailing field absorbs the remaining bytes
-            match len {
-                1 => u32::MAX as u64,
-                2 => 0x00ff_ffff,
-                3 => 0x0000_ffff,
-                _ => 0xff,
-            }
-        } else {
-            0xff
-        }
-    };
-    for (index, part) in parts.iter().enumerate() {
-        let value = match parse_radix(part) {
-            Some(value) => value,
-            None => return false,
-        };
-        if value > max_for(index, parts.len()) {
-            return false;
-        }
-    }
-    true
-}
-
-fn parse_radix(part: &str) -> Option<u64> {
-    let lower = part.to_ascii_lowercase();
-    if let Some(hex) = lower.strip_prefix("0x") {
-        if hex.is_empty() {
-            return None;
-        }
-        u64::from_str_radix(hex, 16).ok()
-    } else if lower.len() > 1 && lower.starts_with('0') {
-        u64::from_str_radix(&lower, 8).ok()
-    } else {
-        lower.parse::<u64>().ok()
-    }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(hi), Some(lo)) = (hi, lo) {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn csv_env(key: &str) -> Vec<String> {
     std::env::var(key)
         .ok()
@@ -290,6 +305,9 @@ fn truthy_env(key: &str) -> bool {
         })
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod domain_tests;
 
 #[cfg(test)]
 mod tests {
