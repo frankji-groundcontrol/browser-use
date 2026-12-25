@@ -22,6 +22,7 @@ use tokio::time::Instant;
 
 mod cdp;
 mod commands;
+mod dialogs;
 mod downloads;
 mod events;
 mod host;
@@ -58,7 +59,7 @@ pub enum Mode {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct CellOutcome {
     /// What the cell printed, then its traceback if it failed; at most 12,000 characters, then the
-    /// path of the full text. In [`Mode::Agent`] it also holds the notices.
+    /// path of the full text and why it failed. In [`Mode::Agent`] it also holds the notices.
     pub output: String,
     pub failed: bool,
     /// The call ended first and the code runs on ([`Mode::Mcp`] only).
@@ -92,6 +93,8 @@ pub(crate) enum Failure {
     Timeout(String),
     Dialog {
         dialog: Value,
+        /// The tab it is open in, when that is not the one the command was for.
+        tab: Option<String>,
         cause: Option<Value>,
     },
     Blocked(String),
@@ -106,9 +109,10 @@ impl Failure {
         let (kind, error) = match self {
             Self::Cdp(error) => ("cdp", error),
             Self::Timeout(text) => ("timeout", text.into()),
-            Self::Dialog { dialog, cause } => {
-                ("dialog", json!({ "dialog": dialog, "cause": cause }))
-            }
+            Self::Dialog { dialog, tab, cause } => (
+                "dialog",
+                json!({ "dialog": dialog, "tab": tab, "cause": cause }),
+            ),
             Self::Blocked(text) => ("blocked", text.into()),
             Self::Browser(text) => ("browser", text.into()),
             Self::Lost => (
@@ -212,20 +216,13 @@ impl Repl {
         worker.is_some_and(|worker| !worker.is_idle())
     }
 
-    /// Another tool drives the browser next: unless a cell still runs, dialogs are accepted for it.
-    pub fn yield_browser(&self) {
-        if !self.is_running() {
-            self.0.actor.hold_dialogs(false);
-        }
-    }
-
     /// The value last saved with `checkpoint(..., partial=True)`: `{"file", "value"}`.
     pub fn partial(&self) -> Option<Value> {
         let path = self.session().as_ref()?.state.path().join("partial.json");
         json::parse(&std::fs::read_to_string(path).ok()?)
     }
 
-    /// The directory [`Mode::Agent`] cells run in, made now if need be. `downloads/` in it gets the
+    /// The directory [`Mode::Agent`] cells run in, made now if need be. `downloads/` in it shows the
     /// files the browser saves. It outlives the REPL if a cell left something there.
     pub fn workspace(&self) -> Result<PathBuf> {
         let session = self.opened().map_err(|error| anyhow!(error))?;
@@ -421,7 +418,10 @@ impl Repl {
             .map_err(|error| format!("no directory for the Python worker: {error}"))?;
         let new = Session {
             worker: None,
-            host: Host::new(self.0.actor.clone(), state.downloads()),
+            host: Host::new(
+                self.0.actor.clone(),
+                (self.0.mode == Mode::Agent).then(|| (state.downloads(), state.created())),
+            ),
             state: Arc::new(state),
         };
         Ok(session.insert(new).clone())

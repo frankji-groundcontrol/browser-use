@@ -54,7 +54,7 @@ macro_rules! advance_state {
                     session_id: $s.session_id.clone().map(Into::into),
                     params,
                 })),
-                Some(Err(_)) => Some($s.on_initialization_failed()),
+                Some(Err(_)) => $s.on_initialization_failed($cx, $now),
             };
         } else {
             return None;
@@ -305,17 +305,27 @@ impl Target {
     }
 
     /// Called when a init command timed out
-    fn on_initialization_failed(&mut self) -> TargetEvent {
-        if let Some(initiator) = self.initiator.take() {
-            let _ = initiator.send(Err(CdpError::Timeout));
-        }
+    fn on_initialization_failed(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+    ) -> Option<TargetEvent> {
+        let Some(initiator) = self.initiator.take() else {
+            // vendored change: a page nobody here asked for is not ours to close. A dialog of its
+            // own holds its setup until somebody answers, so start over and keep waiting.
+            self.init_state = TargetInit::InitializingFrame(FrameManager::init_commands(
+                self.config.request_timeout,
+            ));
+            return self.poll(cx, now);
+        };
+        let _ = initiator.send(Err(CdpError::Timeout));
         self.init_state = TargetInit::Closing;
         let close_target = CloseTargetParams::new(self.info.target_id.clone());
-        TargetEvent::Request(Request {
+        Some(TargetEvent::Request(Request {
             method: close_target.identifier(),
             session_id: self.session_id.clone().map(Into::into),
             params: serde_json::to_value(close_target).unwrap(),
-        })
+        }))
     }
 
     /// Advance that target's state
@@ -361,7 +371,7 @@ impl Target {
                             session_id: self.session_id.clone().map(Into::into),
                             params,
                         })),
-                        Some(Err(_)) => Some(self.on_initialization_failed()),
+                        Some(Err(_)) => self.on_initialization_failed(cx, now),
                     };
                 } else {
                     return None;

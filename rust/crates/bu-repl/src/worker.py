@@ -42,6 +42,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 MAX_OUTPUT_CHARS = 12_000
+MAX_ERROR_CHARS = 2_000  # of a traceback, next to output that was cut
 CDP_TIMEOUT_S = 20.0
 SCREENSHOT_TIMEOUT_S = 60.0
 HIDDEN_CAPTURE_TRY_S = 10.0  # a hidden tab's first capture try; Linux headless never answers it
@@ -104,10 +105,11 @@ def _ask(op, **fields):
     if kind is None:
         return reply.get('result')
     if kind == 'dialog':
-        d = detail['dialog']
+        d, tab = detail['dialog'], detail.get('tab')
         text = (
-            f'A JavaScript {d.get("type") or "dialog"} is open ({str(d.get("message", ""))[:200]!r}): the page is frozen '
-            'until it is handled. Accept or dismiss it: cdp("Page.handleJavaScriptDialog", accept=True) (or '
+            f'A JavaScript {d.get("type") or "dialog"} is open{f" in tab {tab}" if tab else ""} '
+            f'({str(d.get("message", ""))[:200]!r}): the page is frozen until it is handled. Accept or dismiss it: '
+            f'{f"switch_tab({tab!r}), then " if tab else ""}cdp("Page.handleJavaScriptDialog", accept=True) (or '
             'accept=False; promptText="..." for a prompt).'
         )
         raise RuntimeError(f'{detail["cause"]}. {text}' if detail.get('cause') else text)
@@ -120,12 +122,16 @@ def _ask(op, **fields):
     }.get(kind, RuntimeError)(detail if isinstance(detail, str) else str(detail))
 
 
-def _cdp(method, session_id=None, timeout=CDP_TIMEOUT_S, **params):
-    return _ask('cdp', method=method, params=params, session_id=session_id, timeout=timeout)
+def _cdp(method, session_id=None, _timeout=CDP_TIMEOUT_S, **params):
+    return _ask('cdp', method=method, params=params, session_id=session_id, timeout=_timeout)
 
 
 def cdp(method, session_id=None, _response_timeout=None, **params):
     """Raw CDP. cdp('Page.navigate', url='...'), cdp('DOM.getDocument', depth=-1)."""
+    if not isinstance(session_id, (str, type(None))):
+        raise TypeError(
+            "cdp(): CDP parameters are keywords, as in cdp('DOM.getDocument', depth=-1); the second argument is a session id"
+        )
     params.pop('nativeVirtualKeyCode', None)  # macOS Chrome reads the Windows code as a Mac one and opens its help page
     if method == 'Page.captureScreenshot':
         result = _capture(session_id, _response_timeout or SCREENSHOT_TIMEOUT_S, params)
@@ -655,7 +661,8 @@ def upload_file(target, path):
 
 def http_get(url, headers=None, timeout=20.0):
     """Plain HTTP from this machine, without the browser's cookies or proxy. Returns str, or bytes when the body is not
-    UTF-8 text (zip, pdf, image). A status of 400 or above raises urllib.error.HTTPError."""
+    UTF-8 text (zip, pdf, image). A status of 400 or above raises urllib.error.HTTPError. For more than 100 MB, or a
+    site with a certificate from a private authority, use urllib."""
     sent = {'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'gzip', **(headers or {})}
     r = _ask('http_get', url=str(url), headers={k: str(v) for k, v in sent.items()}, timeout=timeout)
     data = base64.b64decode(r['body'])
@@ -713,6 +720,7 @@ class _Cell:
         self.started = time.monotonic()
         self.ended = self.value = None
         self.failed = self.reported = False
+        self.error = ''
         self.images = []
         self.shown = self.sent = 0
 
@@ -728,14 +736,16 @@ class _CellStream:
         return getattr(getattr(_local, 'buffer', None) or self.stream, name)
 
 
-def _clipped(text):
+def _clipped(text, error):
+    """Long output is cut, but never the reason why the cell failed."""
     if len(text) <= MAX_OUTPUT_CHARS:
         return text
     with tempfile.NamedTemporaryFile(
         'w', encoding='utf-8', errors='replace', newline='', prefix='browser_exec_', suffix='.txt', delete=False
     ) as f:
         f.write(text)
-    return _cut(text, f.name)
+    cut = _cut(text, f.name)
+    return f'{cut}\n{error[-MAX_ERROR_CHARS:]}' if error else cut
 
 
 def _cut(text, path):
@@ -846,7 +856,8 @@ def _run_cell(cell, op, code):
             cell.buffer.write(f'{text}\nError: {error}'.lstrip('\n') if error else text)
         else:
             _local.buffer = cell.buffer
-            cell.buffer.write(_run(cell, op, code))
+            cell.error = _run(cell, op, code)
+            cell.buffer.write(cell.error)
     except BaseException as e:  # - the runner itself: a full disk, say
         cell.failed = True
         cell.buffer.write(f'{type(e).__name__}: {e}')
@@ -873,7 +884,7 @@ def _collect(request, acknowledged):
         report.append(
             {
                 'n': cell.n,
-                'output': new if AGENT else _clipped(new),
+                'output': new if AGENT else _clipped(new, cell.error),
                 'ended': cell.reported,
                 'failed': cell.failed,
                 'seconds': (ended or time.monotonic()) - cell.started,
@@ -886,6 +897,8 @@ def _collect(request, acknowledged):
 
 def _start(message):
     global _newest
+    if sys.stdin.closed:  # by exit(); help() and input() want one
+        sys.stdin = open(os.devnull)
     cell = _newest = _cells[message['n']] = _Cell(message['n'])
     threading.Thread(target=_run_cell, args=(cell, message['op'], message['code']), daemon=True, name='browser-exec').start()
 

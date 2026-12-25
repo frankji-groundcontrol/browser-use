@@ -1,10 +1,12 @@
-# chromiumoxide 0.7.0 from crates.io with two changes, each marked "vendored change":
+# chromiumoxide 0.7.0 from crates.io with three changes, each marked "vendored change":
 # 1. src/surrogates.rs, called from src/conn.rs. Chrome sends half of a cut emoji as a lone \udXXX
 #    escape, which serde_json refuses. The reply was then dropped and its command waited 30 s.
 # 2. Dialogs of a page that is still being set up (a popup with an alert() of its own). The dialog
 #    freezes the page, so its setup never ends, and until then a page takes no listeners or commands.
 #    Handler::on_event tells browser listeners, and Browser::execute_on_session answers.
-# Remove this copy once a release handles both.
+# 3. A page whose setup takes over 30 s was closed, such as that popup while its dialog waits for an
+#    answer, or a frozen tab of the browser's owner. Target::on_initialization_failed starts over.
+# Remove this copy once a release handles all three.
 
 [package]
 edition = "2021"

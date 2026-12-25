@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 
 use crate::{policy::blocked, Failure};
 
+/// This process holds the body several times over on its way to the cell.
+const MAX_BODY: usize = 100_000_000;
+
 #[derive(Debug)]
 struct Refused(String);
 
@@ -52,7 +55,7 @@ pub(crate) async fn get(actor: &ActorHandle, request: &Value) -> Result<Value, F
         headers.insert(name, value);
     }
     let sent = async {
-        let response = reqwest::Client::builder()
+        let mut response = reqwest::Client::builder()
             .redirect(redirects)
             .connect_timeout(timeout)
             .read_timeout(timeout)
@@ -68,16 +71,22 @@ pub(crate) async fn get(actor: &ActorHandle, request: &Value) -> Result<Value, F
             .map(|(name, value)| json!([name.as_str(), String::from_utf8_lossy(value.as_bytes())]))
             .collect();
         let url = response.url().to_string();
-        let body = BASE64.encode(response.bytes().await?);
-        Ok::<_, reqwest::Error>(json!({
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > MAX_BODY {
+                return Ok(None);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, reqwest::Error>(Some(json!({
             "status": status.as_u16(),
             "reason": status.canonical_reason().unwrap_or(""),
             "url": url,
             "headers": headers,
-            "body": body,
-        }))
+            "body": BASE64.encode(body),
+        })))
     };
-    sent.await.map_err(|error| {
+    let answer = sent.await.map_err(|error| {
         // The innermost cause says it: "connection refused", not "error sending request".
         let mut cause: &(dyn std::error::Error + 'static) = &error;
         while let Some(source) = cause.source() {
@@ -88,5 +97,10 @@ pub(crate) async fn get(actor: &ActorHandle, request: &Value) -> Result<Value, F
             None if error.is_timeout() => Failure::Timeout("http_get timed out".into()),
             None => Failure::Url(cause.to_string()),
         }
+    })?;
+    answer.ok_or_else(|| {
+        Failure::Url(
+            "the body is more than 100 MB, too large for http_get. Save it to a file with urllib.request.urlretrieve(url, path)".into(),
+        )
     })
 }

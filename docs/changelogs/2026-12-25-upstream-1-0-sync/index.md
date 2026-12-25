@@ -22,6 +22,11 @@ gives `browser-use-rs` the same capabilities without removing any existing tool.
   shell, as was always documented.
 - **Dialogs no longer freeze the tools.** They are accepted and reported, unless Python
   cells are driving, which answer them themselves.
+- **Downloads have a place.** A browser started by the server saves files to a private
+  temporary directory, never to `~/Downloads`, and a reply names each file.
+- **An element index is only good for what it showed.** Within one document it hits the
+  element that `browser_get_state` listed or fails and asks for a new
+  `browser_get_state`; it is no longer looked up again in a page that has changed.
 - **`allowed_domains` of the wrong type is an error.** It used to be ignored, which
   meant no restriction.
 - **The Rust workspace is Unix-only**, because the Python worker uses process groups.

@@ -1,19 +1,26 @@
 //! Sending a cell's DevTools commands: where each one goes, what the URL policy refuses, and what an
 //! open dialog does to it.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use serde_json::{json, Value};
 
 use crate::{
     cdp::Cdp,
+    dialogs::ANSWER,
     host::{Host, OPTIONAL},
     policy::blocked,
+    tabs::is_blank,
     Failure,
 };
 
 /// While a dialog is open: how long a page call may take before the dialog is blamed.
 const DIALOG_PROBE: Duration = Duration::from_secs(2);
+/// How long a tab may show nothing after a navigation we sent, before a call on it is refused.
+const SETTLE: Duration = Duration::from_secs(2);
 
 impl Host {
     pub(crate) fn check(&self, url: &str) -> Result<(), Failure> {
@@ -22,15 +29,86 @@ impl Host {
 
     /// Refuses to act on a tab that shows a disallowed page, however it got there.
     pub(crate) async fn guard(&self, cdp: &Cdp, tab: &str) -> Result<(), Failure> {
-        let policy = self.actor.policy();
-        if policy.is_unrestricted() {
+        if self.actor.policy().is_unrestricted() {
             return Ok(());
         }
-        let info = self.target_info(cdp, tab).await?;
-        match blocked(&policy, info["url"].as_str().unwrap_or_default()) {
+        let session = self.session(cdp, tab).await?;
+        match self.blocked_page(cdp, tab, &session).await? {
             Some(why) => Err(Failure::Blocked(self.reset(cdp, tab, why).await)),
             None => Ok(()),
         }
+    }
+
+    /// The result, unless the command ended up on a disallowed page.
+    async fn unless_blocked(
+        &self,
+        cdp: &Cdp,
+        tab: &str,
+        result: Result<Value, Failure>,
+    ) -> Result<Value, Failure> {
+        let unanswered = matches!(&result, Err(Failure::Timeout(_) | Failure::Lost));
+        if unanswered || self.actor.policy().is_unrestricted() {
+            return result;
+        }
+        // Without one the tab is gone, which the next command is told.
+        let session = self
+            .state()
+            .tabs
+            .get(tab)
+            .and_then(|tab| tab.session.clone());
+        let Some(session) = session else {
+            return result;
+        };
+        match self.blocked_page(cdp, tab, &session).await {
+            Ok(Some(why)) => Err(Failure::Blocked(self.reset(cdp, tab, why).await)),
+            _ => result,
+        }
+    }
+
+    /// Why the policy forbids the page a tab shows. Waits for one that is on its way because of us.
+    async fn blocked_page(
+        &self,
+        cdp: &Cdp,
+        tab: &str,
+        session: &str,
+    ) -> Result<Option<String>, Failure> {
+        let began = Instant::now();
+        loop {
+            let url = self.shown_url(cdp, tab, session).await?;
+            let navigated = self.state().tabs.get(tab).is_some_and(|tab| tab.navigated);
+            // A tab nobody sent anywhere, such as a popup its opener writes into, can stay without.
+            if !url.is_empty() || !navigated {
+                return Ok(blocked(&self.actor.policy(), &url));
+            }
+            if began.elapsed() > SETTLE {
+                return Err(Failure::Timeout(format!(
+                    "tab {tab} is still on its way to a page, which the URL policy has to see first. Nothing was sent. Call again."
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The URL of the document that commands to the tab reach. Chrome answers `Page.navigate`
+    /// before the browser's own record of the tab changes: for some milliseconds that is still
+    /// empty, or names the page before. The page itself knows, unless a dialog froze it.
+    async fn shown_url(&self, cdp: &Cdp, tab: &str, session: &str) -> Result<String, Failure> {
+        if self.dialog_over(tab).is_none() {
+            let tree = cdp
+                .call(Some(session), "Page.getFrameTree", json!({}), OPTIONAL)
+                .await;
+            if let Ok(mut tree) = tree {
+                let mut frame = tree["frameTree"]["frame"].take();
+                // Chrome's error page stands for the URL that failed.
+                for key in ["unreachableUrl", "url"] {
+                    if let Value::String(url) = frame[key].take() {
+                        return Ok(url);
+                    }
+                }
+            }
+        }
+        let info = self.target_info(cdp, tab).await?;
+        Ok(info["url"].as_str().unwrap_or_default().to_owned())
     }
 
     /// Navigates a tab off a disallowed page and says so. A tab that is not ours is left alone.
@@ -44,8 +122,13 @@ impl Host {
             self.state().tabs.entry(tab.to_owned()).or_default();
             let session = self.session(cdp, tab).await?;
             let params = json!({ "url": "about:blank" });
-            cdp.call(Some(&session), "Page.navigate", params, OPTIONAL)
-                .await
+            let sent = cdp
+                .call(Some(&session), "Page.navigate", params, OPTIONAL)
+                .await?;
+            if let Some(tab) = self.state().tabs.get_mut(tab) {
+                tab.navigated = false;
+            }
+            Ok::<_, Failure>(sent)
         };
         match blank.await {
             Ok(_) => format!(
@@ -70,20 +153,7 @@ impl Host {
         }
         let cdp = self.link().await?;
         let session = request["session_id"].as_str();
-        // Before and after: another tool may read the page while the command changes it.
-        self.actor.mark_page_changed();
-        let result = self.send(&cdp, session, method, params, timeout).await;
-        self.actor.mark_page_changed();
-        if method == "Page.navigate" && result.is_ok() {
-            // The answer can come before the event that reports the new document.
-            let mut state = self.state();
-            let tab = match session {
-                Some(session) => state.sessions.get(session).cloned(),
-                None => state.current.clone(),
-            };
-            state.navigated.extend(tab);
-        }
-        result
+        self.send(&cdp, session, method, params, timeout).await
     }
 
     async fn send(
@@ -97,25 +167,30 @@ impl Host {
         if method.starts_with("Target.") {
             return self.target_command(cdp, method, params, timeout).await;
         }
-        // Leaving a disallowed page is allowed; its URL was checked above.
-        let guarded = method != "Page.navigate";
+        // Also on `Page`. Chrome would go back to the user's own folder when this connection closes.
+        if method.ends_with(".setDownloadBehavior") && self.own() {
+            return Err(Failure::Runtime(format!(
+                "{method} is not available: this server's browser saves every download to one directory, and each reply names the files that were saved."
+            )));
+        }
         if let Some(session) = session {
             let tab = {
                 let state = self.state();
                 let tab = state.sessions.get(session);
                 tab.filter(|tab| state.tabs.contains_key(*tab)).cloned()
             };
-            if let Some(tab) = tab.filter(|_| guarded) {
-                self.guard(cdp, &tab).await?;
-            }
-            return cdp
-                .call(Some(session), method, params.clone(), timeout)
-                .await;
+            return match tab {
+                Some(tab) => {
+                    self.on_tab(cdp, &tab, session, method, params, timeout)
+                        .await
+                }
+                None => {
+                    cdp.call(Some(session), method, params.clone(), timeout)
+                        .await
+                }
+            };
         }
         let tab = self.current(cdp).await?;
-        if guarded {
-            self.guard(cdp, &tab).await?;
-        }
         let session = self.session(cdp, &tab).await?;
         let result = self
             .on_tab(cdp, &tab, &session, method, params, timeout)
@@ -163,7 +238,10 @@ impl Host {
             "Target.createTarget" => {
                 let result = cdp.call(None, method, params.clone(), timeout).await?;
                 if let Some(tab) = result["targetId"].as_str() {
-                    self.state().tabs.entry(tab.to_owned()).or_default().ours = true;
+                    let mut state = self.state();
+                    let tab = state.tabs.entry(tab.to_owned()).or_default();
+                    tab.ours = true;
+                    tab.navigated = !is_blank(params["url"].as_str().unwrap_or_default());
                 }
                 Ok(result)
             }
@@ -171,8 +249,7 @@ impl Host {
         }
     }
 
-    /// One command on the current tab. An open dialog freezes the page, so a call it holds fails
-    /// within seconds and names the dialog. The call stays queued: answering completes it.
+    /// One command on a tab we hold, under the URL policy.
     async fn on_tab(
         &self,
         cdp: &Cdp,
@@ -182,23 +259,48 @@ impl Host {
         params: &Value,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        let input = method.starts_with("Input.");
-        let opens = input
-            || matches!(
-                method,
-                "Runtime.evaluate"
-                    | "Runtime.callFunctionOn"
-                    | "Runtime.awaitPromise"
-                    | "Page.navigate"
-                    | "Page.reload"
-            );
-        if !opens && method != "Page.captureScreenshot" {
-            return cdp
-                .call(Some(session), method, params.clone(), timeout)
-                .await;
+        let navigates = method == "Page.navigate";
+        // Leaving a disallowed page is allowed; the new URL was checked before.
+        if !navigates {
+            self.guard(cdp, tab).await?;
         }
+        let result = match method {
+            ANSWER => self.answer_dialog(cdp, tab, session, params, timeout).await,
+            _ => {
+                self.unless_frozen(cdp, tab, session, method, params, timeout)
+                    .await
+            }
+        };
+        if navigates {
+            // Also without an answer: a page that takes long still comes. One that turned out to be
+            // a download does not.
+            let stays = matches!(&result, Ok(done) if done["errorText"] == "net::ERR_ABORTED");
+            let blank = is_blank(params["url"].as_str().unwrap_or_default());
+            let mut state = self.state();
+            if let Some(tab) = state.tabs.get_mut(tab) {
+                tab.navigated = !blank && !stays;
+            }
+            // The answer can come before the event that reports the new document.
+            if result.is_ok() {
+                state.navigated.insert(tab.to_owned());
+            }
+        }
+        self.unless_blocked(cdp, tab, result).await
+    }
+
+    /// An open dialog freezes the page, so a call it holds fails within seconds and names the
+    /// dialog. The call stays queued: answering completes it.
+    async fn unless_frozen(
+        &self,
+        cdp: &Cdp,
+        tab: &str,
+        session: &str,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Value, Failure> {
         let mut dialogs = self.dialogs.subscribe();
-        let open = self.state().dialog(tab);
+        let open = self.dialog_over(tab);
         let timeout = if open.is_some() {
             timeout.min(DIALOG_PROBE)
         } else {
@@ -210,26 +312,21 @@ impl Host {
             tokio::select! {
                 biased;
                 result = &mut call => break result,
-                _ = dialogs.changed(), if opens && open.is_none() => {
-                    if let Some(dialog) = self.state().dialog(tab) {
-                        return Err(Failure::Dialog { dialog, cause: None });
-                    }
-                }
+                _ = dialogs.changed(), if open.is_none() => {}
+                // Nobody signals the dialog of a tab the REPL has not attached to.
+                () = tokio::time::sleep(DIALOG_PROBE), if open.is_none() => {}
+            }
+            if let Some(open) = self.dialog_over(tab) {
+                return Err(self.held_by(tab, open, None));
             }
         };
         match result {
-            Err(Failure::Timeout(text)) => match open.or_else(|| self.state().dialog(tab)) {
-                Some(dialog) => Err(Failure::Dialog {
-                    dialog,
-                    cause: None,
-                }),
+            Err(Failure::Timeout(text)) => match open.or_else(|| self.dialog_over(tab)) {
+                Some(open) => Err(self.held_by(tab, open, None)),
                 None => Err(Failure::Timeout(text)),
             },
             Err(Failure::Cdp(error)) => match open {
-                Some(dialog) => Err(Failure::Dialog {
-                    dialog,
-                    cause: Some(error),
-                }),
+                Some(open) => Err(self.held_by(tab, open, Some(error))),
                 None => Err(Failure::Cdp(error)),
             },
             other => other,
@@ -262,10 +359,19 @@ impl Host {
                 let held = state.tabs.get(tab).is_some_and(|tab| tab.ours);
                 held || state.current.as_deref() == Some(tab)
             };
-            if let Some(why) = blocked(&policy, info["url"].as_str().unwrap_or_default()) {
-                if mine {
-                    notes.push(format!("[{}]", self.reset(cdp, tab, why).await));
-                }
+            if !mine {
+                continue;
+            }
+            let mut url = info["url"].as_str().unwrap_or_default().to_owned();
+            if url.is_empty() {
+                self.state().tabs.entry(tab.to_owned()).or_default();
+                let Ok(session) = self.session(cdp, tab).await else {
+                    continue;
+                };
+                url = self.shown_url(cdp, tab, &session).await.unwrap_or(url);
+            }
+            if let Some(why) = blocked(&policy, &url) {
+                notes.push(format!("[{}]", self.reset(cdp, tab, why).await));
             }
         }
         notes

@@ -10,7 +10,8 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use bu_cdp::{
-    BrowserPage, BrowserSession, FileInput, PageState, SelectorMapElement, TabInfo, UrlPolicy,
+    BrowserPage, BrowserSession, Downloads, FileInput, PageState, SelectorMapElement, TabInfo,
+    UrlPolicy,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,7 +23,7 @@ pub use bu_cdp::SelectOptionOutcome;
 pub use bu_cdp::TypeOutcome;
 pub use bu_cdp::UploadOutcome;
 pub use bu_cdp::UrlPolicy as BrowserUrlPolicy;
-pub use repl::DebugTarget;
+pub use repl::{DebugTarget, Driving};
 
 const SESSION_ID: &str = "default";
 /// Default backstop timeout for any single browser command, so a wedged renderer
@@ -40,8 +41,8 @@ fn command_timeout_from_env() -> std::time::Duration {
 
 /// Told once after a relaunch, because the caller would otherwise only see a blank
 /// page or a missing element.
-const RELAUNCHED: &str = "browser connection lost: the browser ended; a new one was started at \
-    about:blank, without the earlier tabs or any login outside a saved profile";
+const RELAUNCHED: &str = "browser connection lost: the browser ended; a new one was started, \
+    without the earlier tabs or any login outside a saved profile";
 const REATTACHED: &str = "browser connection lost; connected again, and the tab in use may be a \
     different one";
 
@@ -581,8 +582,12 @@ struct BrowserActor {
     policy: UrlPolicy,
     command_timeout: std::time::Duration,
     shared: repl::Shared,
+    /// The browser ended and there is no other one yet.
+    ended: bool,
     /// What to say about a browser that was replaced, until it has been said.
     lost: Option<&'static str>,
+    /// Made with the first browser launched here.
+    downloads: Option<Downloads>,
 }
 
 impl BrowserActor {
@@ -599,7 +604,9 @@ impl BrowserActor {
             policy,
             command_timeout: command_timeout_from_env(),
             shared,
+            ended: false,
             lost: None,
+            downloads: None,
         }
     }
 
@@ -640,9 +647,6 @@ impl BrowserActor {
     }
 
     async fn dispatch(&mut self, command: Command) {
-        if self.shared.take_page_changed() {
-            self.selector_cache.clear();
-        }
         match command {
             #[cfg(feature = "live-chrome")]
             Command::SetCommandTimeout { timeout, reply } => {
@@ -671,7 +675,7 @@ impl BrowserActor {
             }
             #[cfg(any(test, feature = "live-chrome"))]
             Command::SelectorCacheLen { reply } => {
-                let _ = reply.send(Ok(self.selector_cache.index_to_backend_node_id.len()));
+                let _ = reply.send(Ok(self.selector_cache.len()));
             }
             Command::Navigate {
                 url,
@@ -702,7 +706,6 @@ impl BrowserActor {
             Command::ClickCoordinates { x, y, reply } => {
                 let result =
                     async { self.guard_active_url().await?.click_coordinates(x, y).await }.await;
-                self.selector_cache.clear();
                 let _ = reply.send(result);
             }
             Command::Type { index, text, reply } => {
@@ -722,7 +725,6 @@ impl BrowserActor {
                         .await
                 }
                 .await;
-                self.selector_cache.clear();
                 let _ = reply.send(result);
             }
             Command::PasteAtCoordinates {
@@ -739,12 +741,10 @@ impl BrowserActor {
                         .await
                 }
                 .await;
-                self.selector_cache.clear();
                 let _ = reply.send(result);
             }
             Command::PressKey { key, reply } => {
                 let result = async { self.guard_active_url().await?.press_key(&key).await }.await;
-                self.selector_cache.clear();
                 let _ = reply.send(result);
             }
             Command::SelectOption {
@@ -767,7 +767,6 @@ impl BrowserActor {
             Command::Scroll { direction, reply } => {
                 let result =
                     async { self.guard_active_url().await?.scroll(&direction).await }.await;
-                self.selector_cache.clear();
                 let _ = reply.send(result);
             }
             Command::GoBack { reply } => {
@@ -824,7 +823,6 @@ impl BrowserActor {
     async fn go_back(&mut self) -> Result<()> {
         let page = self.guard_active_url().await?;
         page.go_back().await?;
-        self.selector_cache.clear();
         // History may hold a disallowed URL; reset it if so.
         self.guard_page_url(&page).await?;
         Ok(())
@@ -856,7 +854,6 @@ impl BrowserActor {
                 return Err(error);
             }
         };
-        self.selector_cache.clear();
         // Enforcement point #2: catch redirects into a disallowed domain and
         // reset to about:blank (mirrors on_NavigationCompleteEvent).
         if !self.policy.is_unrestricted() {
@@ -865,7 +862,6 @@ impl BrowserActor {
                 if self.opened_tab(&page).await? {
                     let _ = page.navigate("about:blank").await;
                 }
-                self.selector_cache.clear();
                 bail!("navigation blocked by security policy: {why}");
             }
         }
@@ -899,7 +895,6 @@ impl BrowserActor {
         let Some(why) = self.policy.blocked(&state.url) else {
             return Ok(());
         };
-        self.selector_cache.clear();
         // Blanking a tab its user opened would lose what they had there.
         if !self.opened_tab(page).await? {
             bail!(
@@ -925,18 +920,22 @@ impl BrowserActor {
         if let Some(session) = &self.session {
             notices.extend(session.take_notices());
         }
+        if let Some(downloads) = &self.downloads {
+            notices.extend(downloads.take_notices());
+        }
         notices
     }
 
     async fn get_state(&mut self, include_screenshot: bool) -> Result<BrowserStateSnapshot> {
-        // Drop the mapping up front and repopulate it only on a verified capture.
-        // Clearing here rather than in an error branch means EVERY way this can
-        // fail -- CDP error, or the command being cancelled mid-flight on the
+        let page = self.guard_active_url().await?;
+        // Drop the document's mapping up front and repopulate it only on a verified
+        // capture. Clearing here rather than in an error branch means EVERY way this
+        // can fail -- CDP error, or the command being cancelled mid-flight on the
         // actor timeout, which never runs an error branch at all -- leaves no
         // stale index behind for a later click/type. Safe because the actor owns
         // the browser exclusively, so nothing observes the empty window.
-        self.selector_cache.clear();
-        let page = self.guard_active_url().await?;
+        let document = page.document_id().await?;
+        self.selector_cache.replace(&document, &[]);
         let state = page.state().await?;
         let elements = page.selector_map().await?;
         let tabs = self.tabs().await?;
@@ -949,7 +948,7 @@ impl BrowserActor {
         } else {
             None
         };
-        self.selector_cache.replace(&elements);
+        self.selector_cache.replace(&document, &elements);
 
         Ok(BrowserStateSnapshot {
             page: state,
@@ -962,8 +961,10 @@ impl BrowserActor {
 
     async fn click(&mut self, index: usize, new_tab: bool) -> Result<ClickOutcome> {
         let page = self.guard_active_url().await?;
-        let backend_node_id = self.backend_node_id_for_index(&page, index).await?;
-        let href = self.selector_cache.href_for_index(index);
+        let Seen {
+            backend_node_id,
+            href,
+        } = self.element(&page, index).await?;
         self.guard_page_url(&page).await?;
 
         if new_tab {
@@ -972,7 +973,6 @@ impl BrowserActor {
                 // Enforcement point #3: block disallowed new-tab targets.
                 self.ensure_url_allowed(&url)?;
                 self.navigate(&url, true).await?;
-                self.selector_cache.clear();
                 return Ok(ClickOutcome::OpenedNewTab(url));
             }
 
@@ -981,24 +981,18 @@ impl BrowserActor {
         }
 
         page.click_backend_node_id(backend_node_id).await?;
-        self.selector_cache.clear();
         Ok(ClickOutcome::Clicked)
     }
 
     async fn type_text(&mut self, index: usize, text: &str) -> Result<TypeOutcome> {
         let page = self.guard_active_url().await?;
-        let backend_node_id = self.backend_node_id_for_index(&page, index).await?;
+        let backend_node_id = self.element(&page, index).await?.backend_node_id;
         self.guard_page_url(&page).await?;
-        let result = async {
-            if let Some(done) = page.replace_field(backend_node_id, text).await? {
-                return Ok(done);
-            }
-            self.guard_page_url(&page).await?;
-            page.type_into_backend_node_id(backend_node_id, text).await
+        if let Some(done) = page.replace_field(backend_node_id, text).await? {
+            return Ok(done);
         }
-        .await;
-        self.selector_cache.clear();
-        result
+        self.guard_page_url(&page).await?;
+        page.type_into_backend_node_id(backend_node_id, text).await
     }
 
     async fn select_option(
@@ -1009,18 +1003,15 @@ impl BrowserActor {
         option_index: Option<usize>,
     ) -> Result<SelectOptionOutcome> {
         let page = self.guard_active_url().await?;
-        let backend_node_id = self.backend_node_id_for_index(&page, index).await?;
+        let backend_node_id = self.element(&page, index).await?.backend_node_id;
         self.guard_page_url(&page).await?;
-        let result = page
-            .select_option_backend_node_id(
-                backend_node_id,
-                value.as_deref(),
-                label.as_deref(),
-                option_index,
-            )
-            .await;
-        self.selector_cache.clear();
-        result
+        page.select_option_backend_node_id(
+            backend_node_id,
+            value.as_deref(),
+            label.as_deref(),
+            option_index,
+        )
+        .await
     }
 
     async fn upload_files(
@@ -1031,16 +1022,12 @@ impl BrowserActor {
     ) -> Result<UploadOutcome> {
         let page = self.guard_active_url().await?;
         let input = match (index, selector) {
-            (Some(index), _) => {
-                FileInput::Node(self.backend_node_id_for_index(&page, index).await?)
-            }
+            (Some(index), _) => FileInput::Node(self.element(&page, index).await?.backend_node_id),
             (None, Some(selector)) => FileInput::Selector(selector),
             (None, None) => bail!("an upload needs an index or a selector"),
         };
         self.guard_page_url(&page).await?;
-        let result = page.upload_files(input, paths).await;
-        self.selector_cache.clear();
-        result
+        page.upload_files(input, paths).await
     }
 
     async fn screenshot(
@@ -1120,7 +1107,6 @@ impl BrowserActor {
     async fn switch_tab(&mut self, tab: &str) -> Result<PageState> {
         let session = self.active_session().await?;
         let page = session.tab(tab).await?;
-        self.selector_cache.clear();
         // A refused tab does not become the active one.
         self.guard_page_url(&page).await?;
         page.activate()
@@ -1141,7 +1127,6 @@ impl BrowserActor {
             self.page = session.switch_tab("0").await.ok();
         }
 
-        self.selector_cache.clear();
         // Reset a disallowed active page before returning its URL.
         let current_url = match self.page.clone() {
             Some(page) => {
@@ -1178,15 +1163,20 @@ impl BrowserActor {
     }
 
     async fn close_all(&mut self) -> Result<bool> {
-        let Some(session) = self.session.take() else {
-            self.page = None;
-            self.selector_cache.clear();
-            return Ok(false);
-        };
         self.page = None;
-        self.selector_cache.clear();
-        session.close().await?;
-        Ok(true)
+        let closed = match self.session.take() {
+            Some(session) => session.close().await.map(|()| true),
+            None => Ok(false),
+        };
+        // An empty one was never named to anybody.
+        if self
+            .downloads
+            .as_ref()
+            .is_some_and(Downloads::remove_if_empty)
+        {
+            self.downloads = None;
+        }
+        closed
     }
 
     #[cfg(feature = "live-chrome")]
@@ -1194,20 +1184,27 @@ impl BrowserActor {
         self.guard_active_url().await?.evaluate_json(script).await
     }
 
-    async fn backend_node_id_for_index(&mut self, page: &BrowserPage, index: usize) -> Result<i64> {
-        if let Some(backend_node_id) = self.selector_cache.backend_node_id_for_index(index) {
-            return Ok(backend_node_id);
+    /// The element an index named in the last snapshot of this document, never another one that has
+    /// taken its place in the numbering. A document nobody has looked at is numbered now.
+    async fn element(&mut self, page: &BrowserPage, index: usize) -> Result<Seen> {
+        let document = page.document_id().await?;
+        if self.selector_cache.of(&document).is_none() {
+            // The index belonged to a page that went away with its browser.
+            if let Some(lost) = self.lost.take() {
+                bail!(lost);
+            }
+            let elements = page.selector_map().await?;
+            self.selector_cache.replace(&document, &elements);
         }
-        // The index belonged to a page that went away with its browser.
-        if let Some(lost) = self.lost.take() {
-            bail!(lost);
+        let known = self.selector_cache.of(&document);
+        let element = known.and_then(|known| known.get(&index)).cloned();
+        let element = element.with_context(|| {
+            format!("interactive element index {index} not found; call browser_get_state again")
+        })?;
+        if !page.holds_node(element.backend_node_id).await {
+            bail!("element {index} is no longer on the page; call browser_get_state again");
         }
-
-        let elements = page.selector_map().await?;
-        self.selector_cache.replace(&elements);
-        self.selector_cache
-            .backend_node_id_for_index(index)
-            .with_context(|| format!("interactive element index {index} not found"))
+        Ok(element)
     }
 
     async fn active_page(&mut self) -> Result<BrowserPage> {
@@ -1222,7 +1219,6 @@ impl BrowserActor {
             .expect("active_session initialized session");
         let page = session.primary_page().await?;
         self.page = Some(page.clone());
-        self.selector_cache.clear();
         Ok(page)
     }
 
@@ -1230,7 +1226,6 @@ impl BrowserActor {
         let session = self.active_session().await?;
         let page = session.new_page().await?;
         self.page = Some(page.clone());
-        self.selector_cache.clear();
         Ok(page)
     }
 
@@ -1243,21 +1238,31 @@ impl BrowserActor {
             return Ok(self.session.as_ref().expect("session checked above"));
         }
 
-        let had_browser = self.session.take().is_some();
-        if had_browser {
+        if self.session.take().is_some() {
             tracing::warn!("browser session is unhealthy; dropping it before relaunch");
-            self.lost = Some(RELAUNCHED);
+            self.ended = true;
         }
         self.page = None;
-        self.selector_cache.clear();
 
         if let Some(counter) = &self.launch_counter {
             counter.fetch_add(1, Ordering::SeqCst);
         }
         let session = BrowserSession::launch_from_env().await?;
-        self.shared.watch_dialogs(session.dialog_switch());
-        if had_browser && session.is_attached() {
-            self.lost = Some(REATTACHED);
+        let mut downloads = None;
+        if !session.is_attached() {
+            let own = match &mut self.downloads {
+                Some(own) => own,
+                none => none.insert(Downloads::create()?),
+            };
+            session.save_downloads(own).await?;
+            downloads = Some(own.clone());
+        }
+        self.shared.watch(&session, downloads);
+        if std::mem::take(&mut self.ended) {
+            self.lost = Some(match session.is_attached() {
+                true => REATTACHED,
+                false => RELAUNCHED,
+            });
         }
         Ok(self.session.insert(session))
     }
@@ -1269,41 +1274,49 @@ fn warn_if_denylist_is_ignored(policy: &UrlPolicy) {
     }
 }
 
+/// What the indexes meant in the last snapshot of each document, newest last. An index is never
+/// looked up in a later state of its document: it could hit an element the client did not mean.
 #[derive(Default)]
-struct SelectorCache {
-    index_to_backend_node_id: HashMap<usize, i64>,
-    by_backend_node_id: HashMap<i64, SelectorMapElement>,
+struct SelectorCache(Vec<(String, HashMap<usize, Seen>)>);
+
+/// Documents remembered: those of the tabs a client goes back and forth between.
+const MAX_DOCUMENTS: usize = 20;
+
+#[derive(Clone)]
+struct Seen {
+    backend_node_id: i64,
+    href: Option<String>,
 }
 
 impl SelectorCache {
-    fn replace(&mut self, elements: &[SelectorMapElement]) {
-        self.clear();
-        for element in elements {
-            let backend_node_id = element.backend_node_id_value();
-            self.index_to_backend_node_id
-                .insert(element.index, backend_node_id);
-            self.by_backend_node_id
-                .insert(backend_node_id, element.clone());
+    fn replace(&mut self, document: &str, elements: &[SelectorMapElement]) {
+        self.0.retain(|(known, _)| known != document);
+        if self.0.len() == MAX_DOCUMENTS {
+            self.0.remove(0);
         }
+        let seen = |element: &SelectorMapElement| Seen {
+            backend_node_id: element.backend_node_id_value(),
+            href: element.href.clone(),
+        };
+        let elements = elements
+            .iter()
+            .map(|element| (element.index, seen(element)));
+        self.0.push((document.to_owned(), elements.collect()));
     }
 
-    fn backend_node_id_for_index(&self, index: usize) -> Option<i64> {
-        self.index_to_backend_node_id
-            .get(&index)
-            .copied()
-            .filter(|backend_node_id| self.by_backend_node_id.contains_key(backend_node_id))
+    fn of(&self, document: &str) -> Option<&HashMap<usize, Seen>> {
+        let mut documents = self.0.iter();
+        documents.find_map(|(known, elements)| (known == document).then_some(elements))
     }
 
-    fn href_for_index(&self, index: usize) -> Option<String> {
-        let backend_node_id = self.backend_node_id_for_index(index)?;
-        self.by_backend_node_id
-            .get(&backend_node_id)
-            .and_then(|element| element.href.clone())
-    }
-
+    /// Forgets the elements but not that the documents were numbered.
     fn clear(&mut self) {
-        self.index_to_backend_node_id.clear();
-        self.by_backend_node_id.clear();
+        self.0.iter_mut().for_each(|(_, elements)| elements.clear());
+    }
+
+    #[cfg(any(test, feature = "live-chrome"))]
+    fn len(&self) -> usize {
+        self.0.iter().map(|(_, elements)| elements.len()).sum()
     }
 }
 

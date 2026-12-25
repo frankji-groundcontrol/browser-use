@@ -48,6 +48,19 @@ async fn press_key_sends_what_a_us_keyboard_sends() {
 }
 
 #[tokio::test]
+async fn cdp_parameters_are_keywords_of_any_name() {
+    let repl = Repl::new(ActorHandle::spawn(), Mode::Mcp);
+    let code = "import __main__ as worker\nsent = []\nworker._ask = lambda op, **fields: sent.append(fields)\n\
+        cdp('Runtime.evaluate', expression='1', timeout=1000, _response_timeout=3)\nprint(sent[0]['params'], sent[0]['timeout'])\n\
+        try: cdp('DOM.getDocument', {'depth': 1})\nexcept TypeError as e: print(e)\nprint(len(sent))";
+    assert_eq!(
+        run(&repl, code).await.output,
+        "{'expression': '1', 'timeout': 1000} 3\n\
+         cdp(): CDP parameters are keywords, as in cdp('DOM.getDocument', depth=-1); the second argument is a session id\n1\n"
+    );
+}
+
+#[tokio::test]
 async fn js_decodes_every_kind_of_answer() {
     let answers = r#"
 def answer(m, p):
@@ -131,6 +144,21 @@ async fn http_get_returns_text_bytes_and_errors() {
     let first = server.requests()[0].to_ascii_lowercase();
     assert!(first.contains("authorization: bearer x") && first.contains("user-agent: mozilla/5.0"));
     assert!(result.notices.is_empty(), "no browser was used");
+}
+
+#[tokio::test]
+async fn http_get_refuses_a_body_that_would_fill_the_memory() {
+    let server = Server::start(|_| Some(answer("200 OK", "X: y", vec![b'a'; 100_000_001]))).await;
+    let repl = Repl::new(ActorHandle::spawn(), Mode::Mcp);
+    let code = format!(
+        "try: print(len(http_get({:?})))\nexcept urllib.error.URLError as e: print(e)",
+        server.url("/")
+    );
+    let output = run(&repl, &code).await.output;
+    assert!(
+        output.contains("more than 100 MB") && output.contains("urllib"),
+        "{output}"
+    );
 }
 
 #[tokio::test]

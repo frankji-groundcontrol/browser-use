@@ -1,4 +1,4 @@
-# `chromiumoxide` 0.7.0 is vendored with two fixes
+# `chromiumoxide` 0.7.0 is vendored with fixes
 
 Status: open
 Found: 2026-12-25
@@ -12,13 +12,16 @@ marked "vendored change":
 2. A popup that opens a dialog while it loads freezes before the page is set up,
    and until then a page takes no commands. Browser-level listeners now hear of
    the dialog and can answer it on its session.
+3. A page whose setup took over 30 s was closed: that popup while its dialog waits
+   for a Python cell's answer. The setup now starts over.
 
-Both have to be made inside the crate. Releases 0.8.0, 0.9.0 and 0.9.1 exist; whether
-they contain either fix was not checked.
+They have to be made inside the crate. Releases 0.8.0, 0.9.0 and 0.9.1 exist; whether
+they contain any of them was not checked.
 
 ## Fix prompt
 
 Move the workspace to the newest `chromiumoxide`, delete `rust/vendor`, and run
-`half_an_emoji_in_the_page_does_not_break_reading_it` and
-`a_dialog_in_a_popup_does_not_freeze_the_tools` in `bu-mcp`. If either fails, offer
-that fix upstream and keep only its part of the copy.
+`half_an_emoji_in_the_page_does_not_break_reading_it`,
+`a_dialog_in_a_popup_does_not_freeze_the_tools` and
+`a_popups_own_dialog_waits_for_the_cells_answer` in `bu-mcp`. If one fails, offer that
+fix upstream and keep only its part of the copy.

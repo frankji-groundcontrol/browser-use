@@ -7,14 +7,14 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use bu_actor::{ActorHandle, BrowserKind};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
-use crate::{cdp::Cdp, http, Failure};
+use crate::{cdp::Cdp, downloads, http, Failure};
 
 /// The host's own commands, which no caller chose a timeout for.
 pub(crate) const STANDARD: Duration = Duration::from_secs(20);
@@ -56,9 +56,6 @@ pub(crate) struct State {
     pub closed: Vec<String>,
     pub navigated: HashSet<String>,
     pub events: VecDeque<Value>,
-    /// Downloads in progress: guid to suggested name.
-    pub downloads: HashMap<String, String>,
-    pub started: Vec<String>,
     pub notices: Vec<String>,
     pub announced: Option<&'static str>,
 }
@@ -69,13 +66,11 @@ pub(crate) struct Tab {
     pub dialog: Option<Value>,
     /// Opened by the REPL, or by a page in such a tab.
     pub ours: bool,
+    /// A cell sent it to a page that is not blank.
+    pub navigated: bool,
 }
 
 impl State {
-    pub fn dialog(&self, tab: &str) -> Option<Value> {
-        self.tabs.get(tab)?.dialog.clone()
-    }
-
     pub fn url_of(&self, tab: &str) -> &str {
         self.targets
             .get(tab)
@@ -111,7 +106,8 @@ impl State {
 
 pub(crate) struct Host {
     pub actor: ActorHandle,
-    pub downloads_dir: PathBuf,
+    /// Where the agent's workspace shows the downloads, and since when.
+    pub workspace_downloads: Option<(PathBuf, SystemTime)>,
     pub state: Mutex<State>,
     /// Bumped whenever a dialog opens.
     pub dialogs: watch::Sender<()>,
@@ -121,10 +117,13 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    pub fn new(actor: ActorHandle, downloads_dir: PathBuf) -> Arc<Self> {
+    pub fn new(
+        actor: ActorHandle,
+        workspace_downloads: Option<(PathBuf, SystemTime)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             actor,
-            downloads_dir,
+            workspace_downloads,
             state: Mutex::default(),
             dialogs: watch::Sender::new(()),
             connecting: AsyncMutex::default(),
@@ -166,11 +165,13 @@ impl Host {
             "cdp" => self.cdp(request).await,
             "http_get" => http::get(&self.actor, request).await,
             "drain_events" => Ok(self.state().events.drain(..).collect()),
-            "downloads" => self.list_downloads(),
+            "downloads" => Ok(self.list_downloads()),
             "dialog" => {
                 let cdp = self.link().await?;
                 let tab = self.current(&cdp).await?;
-                Ok(self.state().dialog(&tab).into())
+                self.guard(&cdp, &tab).await?;
+                self.session(&cdp, &tab).await?;
+                Ok(self.open_dialogs().remove(&tab).into())
             }
             "session" => {
                 let cdp = self.link().await?;
@@ -247,6 +248,14 @@ impl Host {
             state.cdp.clone().filter(|cdp| same && !cdp.is_closed())
         };
         let own = target.browser != BrowserKind::Attached;
+        if let (Some((link, _)), Some(saved)) = (&self.workspace_downloads, self.actor.downloads())
+        {
+            downloads::link(saved.dir(), link);
+        }
+        let told = known.is_none() && self.forget_browser(&target.websocket_url, target.browser);
+        if let (Some(lost), false) = (target.lost, told) {
+            self.state().notices.push(format!("[{lost}]"));
+        }
         let (cdp, new) = match known {
             Some(cdp) => (cdp, false),
             None => {
@@ -256,7 +265,6 @@ impl Host {
                         host.on_signal(signal);
                     }
                 };
-                self.forget_browser(&target.websocket_url, target.browser);
                 let cdp = Cdp::connect(&target.websocket_url, on_signal)
                     .await
                     .map_err(|error| Failure::Browser(format!("{NO_BROWSER}: {error}")))?;
@@ -275,19 +283,6 @@ impl Host {
                     STANDARD,
                 )
                 .await?;
-                if own {
-                    let params = json!({
-                        "behavior": "allowAndName",
-                        "downloadPath": self.downloads_dir,
-                        "eventsEnabled": true,
-                    });
-                    if let Err(error) = cdp
-                        .call(None, "Browser.setDownloadBehavior", params, OPTIONAL)
-                        .await
-                    {
-                        tracing::warn!(?error, "downloads go where Chrome puts them");
-                    }
-                }
                 (cdp, true)
             }
         };
@@ -315,7 +310,8 @@ impl Host {
         Ok(cdp)
     }
 
-    fn forget_browser(&self, url: &str, kind: BrowserKind) {
+    /// Whether it had something to tell the model.
+    fn forget_browser(&self, url: &str, kind: BrowserKind) -> bool {
         let mut state = self.state();
         let before = std::mem::take(&mut *state);
         state.announced = before.announced;
@@ -325,18 +321,19 @@ impl Host {
         if before.url == url {
             // The same browser: its tabs are still there, only our sessions on them are gone.
             for (id, tab) in before.tabs {
-                state.tabs.insert(
-                    id,
-                    Tab {
-                        ours: tab.ours,
-                        ..Tab::default()
-                    },
-                );
+                let tab = Tab {
+                    session: None,
+                    dialog: None,
+                    ..tab
+                };
+                state.tabs.insert(id, tab);
             }
             state.notices.push(
                 "[Reconnected to the same browser: check the page state before retrying.]".into(),
             );
-        } else if !before.url.is_empty() {
+        } else if before.url.is_empty() {
+            return false;
+        } else {
             let gone = match kind {
                 BrowserKind::Own => "its tabs, logins and page state are gone",
                 BrowserKind::Profile | BrowserKind::Attached => {
@@ -347,12 +344,13 @@ impl Host {
                 "[The earlier browser ended and a new one is in use: {gone}. Python variables are kept.]"
             ));
         }
+        true
     }
 
     // --- after a cell ---
 
     /// Brings the other tools up to date with what cells did. Returns what the model must
-    /// know: the tabs the policy reset, then a replaced browser and new downloads.
+    /// know: the tabs the policy reset, then a replaced browser, dialogs elsewhere and downloads.
     pub async fn settle(&self) -> (Vec<String>, Vec<String>) {
         let cdp = {
             let state = self.state();
@@ -374,16 +372,28 @@ impl Host {
                 tracing::warn!("the browser was too slow to check after a cell");
             }
         }
-        let mut state = self.state();
-        let mut notices = std::mem::take(&mut state.notices);
-        if !state.started.is_empty() {
-            notices.push(format!(
-                "[download started: {}; saved in {}]",
-                std::mem::take(&mut state.started).join(", "),
-                self.downloads_dir.display()
-            ));
+        let mut notices = std::mem::take(&mut self.state().notices);
+        notices.extend(self.dialog_notices());
+        if let Some(downloads) = self.actor.downloads() {
+            notices.extend(downloads.take_notices());
         }
         (resets, notices)
+    }
+
+    /// The files saved since the agent's workspace was made.
+    fn list_downloads(&self) -> Value {
+        let Some((dir, start)) = &self.workspace_downloads else {
+            return json!([]);
+        };
+        let saving = self.actor.downloads();
+        let mut files = downloads::since(dir, *start);
+        files.retain(|file| {
+            let name = file["name"].as_str().unwrap_or_default();
+            !saving
+                .as_ref()
+                .is_some_and(|saving| saving.is_running(name))
+        });
+        files.into()
     }
 
     /// The browser in use, for the first call that used it and again when that changes.

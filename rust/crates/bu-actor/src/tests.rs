@@ -234,6 +234,23 @@ async fn a_lost_browser_is_named_once() -> Result<()> {
     Ok(())
 }
 
+/// A browser that could not be replaced is not announced as replaced.
+#[tokio::test]
+#[cfg(feature = "live-chrome")]
+async fn a_lost_browser_is_not_called_replaced_before_it_is() -> Result<()> {
+    let mut actor = actor_with_a_dead_browser().await?;
+    std::env::set_var("BROWSER_USE_CDP_URL", "http://127.0.0.1:1");
+    let refused = actor.get_state(false).await;
+    std::env::remove_var("BROWSER_USE_CDP_URL");
+    let meanwhile = actor.take_notices();
+    let next = actor.get_state(false).await;
+    actor.close_all().await?;
+    assert!(refused.is_err());
+    assert_eq!(meanwhile, Vec::<String>::new());
+    assert_eq!(next?.notices, [RELAUNCHED]);
+    Ok(())
+}
+
 #[tokio::test]
 #[cfg(feature = "live-chrome")]
 async fn invalid_native_input_keeps_the_existing_value() -> Result<()> {

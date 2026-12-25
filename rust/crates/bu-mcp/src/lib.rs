@@ -103,9 +103,15 @@ impl BrowserUseMcpServer {
             ));
         }
 
-        if request.name != exec::TOOL {
-            self.exec.yield_browser();
-        }
+        let _driving = match request.name.as_ref() {
+            exec::TOOL => None,
+            // Its cells hold the dialogs themselves.
+            agent::TOOL => {
+                self.actor.hold_dialogs(false);
+                None
+            }
+            _ => Some(self.actor.drive()),
+        };
         let mut result = self.dispatch(request, progress, cancelled).await?;
         // browser_get_state carries these in its JSON. A cell that runs on can keep the actor
         // busy, and its reply must not wait for that.

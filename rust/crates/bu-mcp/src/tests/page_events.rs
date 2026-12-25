@@ -9,7 +9,7 @@ use tokio::{
 };
 
 /// A frozen page used to hold each call for chromiumoxide's 30 s request timeout.
-async fn quick(
+pub(super) async fn quick(
     server: &BrowserUseMcpServer,
     name: &'static str,
     arguments: Value,
@@ -23,7 +23,7 @@ async fn quick(
     .map_err(Into::into)
 }
 
-fn all_text(result: &CallToolResult) -> String {
+pub(super) fn all_text(result: &CallToolResult) -> String {
     result
         .content
         .iter()
