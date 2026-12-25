@@ -18,6 +18,7 @@ async fn home() -> anyhow::Result<(String, BrowserUseMcpServer)> {
         ("/signin", "", "200 OK", "<title>Sign in</title><button onclick='window.close()'>Allow</button>"),
         ("/other", "", "200 OK", "<title>Other</title>"),
         ("/empty", "", "204 No Content", ""),
+        ("/code", "", "200 OK", "<title>Code</title><input type=password oninput='value.length < 6 || window.close()' style='position:fixed;left:0;top:0;width:200px;height:50px'>"),
     ])
     .await?;
     let server = BrowserUseMcpServer::new();
@@ -219,6 +220,33 @@ async fn a_tab_that_closes_during_a_cell_is_told_to_the_next_tool() -> anyhow::R
         told.contains("tab-closed: your tab ") && told.contains(&popup),
         "{told}"
     );
+    server.actor().shutdown().await?;
+    Ok(())
+}
+
+/// As the last digit of a one-time code does.
+#[tokio::test]
+async fn text_that_makes_the_page_close_its_tab_has_arrived_and_is_off_the_clipboard(
+) -> anyhow::Result<()> {
+    let (base, server) = home().await?;
+    let copy = "cdp('Runtime.evaluate', userGesture=True, expression=\"addEventListener('copy', e => { e.preventDefault(); e.clipboardData.setData('text/plain', 'before') }, { once: true }); document.execCommand('copy')\")";
+    quick(&server, "browser_exec", json!({ "code": copy })).await?;
+    for name in ["browser_paste_at_coordinates", "browser_type"] {
+        let [popup, opener] = sign_in(&server).await?;
+        let code = json!({ "url": format!("{base}/code") });
+        quick(&server, "browser_navigate", code).await?;
+        let arguments = json!({"coordinate_x": 20, "coordinate_y": 20, "text": "s3cret"});
+        let typed = quick(&server, name, arguments).await?;
+        let line = format!("tab {popup}, which was the current one, has closed; tab {opener} is the current one now");
+        works(&typed, &line, name);
+        assert!(!all_text(&typed).contains("s3cret"), "{name}: {typed:?}");
+        let clipboard = quick(&server, "browser_read_clipboard", json!({})).await?;
+        assert!(
+            all_text(&clipboard).contains("before"),
+            "{name}: {clipboard:?}"
+        );
+        assert_eq!(tabs(&server).await?.len(), 2, "{name}");
+    }
     server.actor().shutdown().await?;
     Ok(())
 }

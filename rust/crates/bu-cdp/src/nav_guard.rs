@@ -252,6 +252,10 @@ impl NavGuard {
         !self.0.attached || self.scopes().iter().any(|scope| scope.is_tab(target_id))
     }
 
+    pub(crate) fn browser(&self) -> Option<Arc<SharedBrowser>> {
+        self.0.browser.upgrade()
+    }
+
     fn scopes(&self) -> MutexGuard<'_, Vec<Scope>> {
         lock(&self.0.scopes)
     }

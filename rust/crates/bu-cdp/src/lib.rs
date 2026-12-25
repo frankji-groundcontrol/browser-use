@@ -41,6 +41,7 @@ mod aim;
 mod app_links;
 mod ax_tree;
 mod capture;
+mod clipboard;
 mod closed_tab;
 mod discovery;
 mod dom;
@@ -1472,6 +1473,7 @@ impl BrowserPage {
     ) -> Result<bool> {
         self.click_coordinates(x, y).await?;
         self.require_typing_focus().await?;
+        let secret = self.password_is_focused().await;
         let previous = self.read_clipboard().await.ok();
         self.write_clipboard(text).await?;
         let pasted = async {
@@ -1479,11 +1481,10 @@ impl BrowserPage {
                 self.clear_focused_element_by_keyboard().await?;
             }
             self.run_editing_command("paste", "v").await?;
-            Ok(self.password_is_focused().await)
+            Ok(secret || self.password_is_focused().await)
         }
         .await;
-        let _ = self
-            .write_clipboard(previous.as_deref().unwrap_or_default())
+        self.restore_clipboard(previous.as_deref().unwrap_or_default())
             .await;
         pasted
     }
@@ -1494,6 +1495,13 @@ impl BrowserPage {
     pub async fn press_key(&self, key: &str) -> Result<()> {
         let events = plan_key_press(key)?;
         self.require_input().await?;
+        self.dispatch_key_events(events).await
+    }
+
+    async fn dispatch_key_events(
+        &self,
+        events: impl IntoIterator<Item = (KeyPhase, KeyEvent)>,
+    ) -> Result<()> {
         for (phase, event) in events {
             let sent = self.dispatch_key_event(phase, &event).await;
             match phase {
@@ -1514,10 +1522,8 @@ impl BrowserPage {
     /// supported way to request the command explicitly, and it also removes any
     /// dependence on which OS the browser is running.
     async fn run_editing_command(&self, command: &'static str, key: &str) -> Result<()> {
-        for (phase, event) in editing_command_events(command, key) {
-            self.dispatch_key_event(phase, &event).await?;
-        }
-        Ok(())
+        self.dispatch_key_events(editing_command_events(command, key))
+            .await
     }
 
     /// Clears the focused field through the keyboard.

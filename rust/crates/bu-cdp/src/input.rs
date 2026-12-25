@@ -15,7 +15,7 @@ use chromiumoxide::cdp::{
 };
 use serde_json::{json, Value};
 
-use super::BrowserPage;
+use super::{closed_tab::has_closed, BrowserPage};
 
 /// What typing into an indexed element did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,14 +191,18 @@ impl BrowserPage {
 
     /// Types into whatever has focus. Returns whether that is a password field.
     pub(crate) async fn insert_text_into_focused_element(&self, text: &str) -> Result<bool> {
+        let secret = self.password_is_focused().await;
         self.insert_text(text).await?;
-        self.eval(format!(
+        let notified = self.eval(format!(
             "(el => {{ if (!el) return false; ({NOTIFY}).call(el); return el.type === 'password' }})({FOCUSED})"
-        ))
-        .await
-        .context("failed to dispatch framework input events after typing")?
-        .into_value()
-        .context("failed to read the focused element")
+        ));
+        match notified.await {
+            Err(error) if has_closed(&error) => Ok(secret),
+            notified => notified
+                .context("failed to dispatch framework input events after typing")?
+                .into_value()
+                .context("failed to read the focused element"),
+        }
     }
 
     /// Fails when the focused control takes no typing: Chrome would give the text, and a clear
