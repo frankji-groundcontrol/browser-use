@@ -327,7 +327,7 @@ impl Handler {
                 PendingRequest::Navigate(id) => {
                     self.on_navigation_response(id, resp);
                 }
-                PendingRequest::ExternalCommand(tx) => {
+                PendingRequest::ExternalCommand(tx, _) => {
                     let _ = tx.send(Ok(resp)).ok();
                 }
                 PendingRequest::InternalCommand(target_id) => {
@@ -349,13 +349,13 @@ impl Handler {
         msg: CommandMessage,
         now: Instant,
     ) -> Result<()> {
+        let session = msg.session_id.clone();
         let call_id = self
             .conn
             .submit_command(msg.method.clone(), msg.session_id, msg.params)?;
-        self.pending_commands.insert(
-            call_id,
-            (PendingRequest::ExternalCommand(msg.sender), msg.method, now),
-        );
+        let request = PendingRequest::ExternalCommand(msg.sender, session);
+        self.pending_commands
+            .insert(call_id, (request, msg.method, now));
         Ok(())
     }
 
@@ -620,7 +620,24 @@ impl Handler {
 
     /// Fired when the target was destroyed in the browser
     fn on_target_destroyed(&mut self, event: EventTargetDestroyed) {
-        if let Some(target) = self.targets.remove(&event.target_id) {
+        if let Some(mut target) = self.targets.remove(&event.target_id) {
+            // vendored change: Chrome does not answer what is still under way
+            let closed = || CdpError::msg("the tab has closed");
+            target.frame_manager_mut().retain_navigations(|id| {
+                if let Some(NavigationRequest::Navigate(nav)) = self.navigations.remove(&id) {
+                    let _ = nav.tx.send(Err(closed()));
+                }
+                false
+            });
+            let calls = self.pending_commands.iter();
+            let calls = calls.filter(|(_, (request, ..))| matches!(request, PendingRequest::ExternalCommand(_, on) if on.is_some() && on.as_ref() == target.session_id()));
+            for call in calls.map(|(call, _)| *call).collect::<Vec<_>>() {
+                if let Some((PendingRequest::ExternalCommand(tx, _), ..)) =
+                    self.pending_commands.remove(&call)
+                {
+                    let _ = tx.send(Err(closed()));
+                }
+            }
             // TODO shutdown?
             if let Some(session) = target.session_id() {
                 self.sessions.remove(session);
@@ -661,7 +678,7 @@ impl Handler {
                             }
                         }
                     }
-                    PendingRequest::ExternalCommand(tx) => {
+                    PendingRequest::ExternalCommand(tx, _) => {
                         let _ = tx.send(Err(CdpError::Timeout));
                     }
                     PendingRequest::InternalCommand(_) => {}
@@ -888,7 +905,9 @@ enum PendingRequest {
     /// loading, which comes after the response.
     Navigate(NavigationId),
     /// A common request received via a channel (`Page`).
-    ExternalCommand(OneshotSender<Result<Response>>),
+    ///
+    /// vendored change: with the session it went to
+    ExternalCommand(OneshotSender<Result<Response>>, Option<SessionId>),
     /// Requests that are initiated directly from a `Target` (all the
     /// initialization commands).
     InternalCommand(TargetId),

@@ -1,10 +1,10 @@
-# `chromiumoxide` 0.7.0 is vendored with seven changes
+# `chromiumoxide` 0.7.0 is vendored with eight changes
 
 Status: open
 Found: 2026-12-25
 
 `rust/vendor/chromiumoxide` is the published 0.7.0 crate (its source matches the
-crates.io archive whose checksum was in `Cargo.lock`) plus about 350 lines, each
+crates.io archive whose checksum was in `Cargo.lock`) plus about 380 lines, each
 marked "vendored change":
 
 1. Half of a cut emoji arrives as a lone `\udXXX` escape, which `serde_json`
@@ -34,6 +34,9 @@ marked "vendored change":
    service worker but detached from it in the same breath, before Chrome had carried it out.
    It now does not attach to service workers, so they are never held. Other workers are not
    affected.
+8. Chrome does not answer a command that is under way when its tab closes, so
+   `browser_get_state` or `browser_scroll` took 20 to 30 s to fail when a sign-in window
+   closed during it. Such commands and navigations now fail at once.
 
 A nested answer such as that of `DOM.getDocument` still does not parse when the page is
 nested about 60 elements deep: `serde_json` reads 128 levels, an element takes two, and
@@ -54,6 +57,7 @@ Move the workspace to the newest `chromiumoxide`, delete `rust/vendor`, and run
 `half_an_emoji_in_the_page_does_not_break_reading_it`,
 `a_dialog_in_a_popup_does_not_freeze_the_tools`,
 `a_popups_own_dialog_waits_for_the_cells_answer` and the `navigation` tests in `bu-mcp`,
+`a_tab_that_closes_under_a_command_ends_it_at_once` in `bu-mcp`,
 the `app_link` tests in `bu-mcp`, `bu-cdp` and `bu-repl`, the `worker_tests` in `bu-cdp`, and
 `a_download_or_a_silent_server_is_no_page_and_spares_the_next_one`,
 `an_event_newer_than_the_client_is_no_error` and

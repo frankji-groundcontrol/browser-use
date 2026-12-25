@@ -15,6 +15,7 @@ use bu_cdp::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+mod current;
 mod repl;
 
 pub use bu_cdp::BrowserKind;
@@ -579,6 +580,8 @@ async fn screenshot_or_none(
 struct BrowserActor {
     session: Option<BrowserSession>,
     page: Option<BrowserPage>,
+    /// Was the current tab until it closed during a cell, if no other has taken its place yet.
+    closed: Option<BrowserPage>,
     selector_cache: SelectorCache,
     launch_counter: Option<Arc<AtomicUsize>>,
     policy: UrlPolicy,
@@ -604,6 +607,7 @@ impl BrowserActor {
         Self {
             session: None,
             page: None,
+            closed: None,
             selector_cache: SelectorCache::default(),
             launch_counter,
             policy,
@@ -707,6 +711,10 @@ impl BrowserActor {
             Command::TakeNotices { reply } => {
                 // A caller that gave up would take them along; the next one still wants them.
                 if !reply.is_closed() {
+                    // Or the caller has to make sense of a command that its end cut short.
+                    if self.page.is_some() {
+                        let _ = self.note_closed_tab().await;
+                    }
                     let _ = reply.send(Ok(self.take_notices()));
                 }
             }
@@ -719,7 +727,7 @@ impl BrowserActor {
             }
             Command::ClickCoordinates { x, y, reply } => {
                 let result =
-                    async { self.guard_active_url().await?.click_coordinates(x, y).await }.await;
+                    async { self.tab_for_input().await?.click_coordinates(x, y).await }.await;
                 let _ = reply.send(result);
             }
             Command::Type { index, text, reply } => {
@@ -733,7 +741,7 @@ impl BrowserActor {
                 reply,
             } => {
                 let result = async {
-                    self.guard_active_url()
+                    self.tab_for_input()
                         .await?
                         .type_at_coordinates(x, y, &text, clear)
                         .await
@@ -749,7 +757,7 @@ impl BrowserActor {
                 reply,
             } => {
                 let result = async {
-                    self.guard_active_url()
+                    self.tab_for_input()
                         .await?
                         .paste_at_coordinates(x, y, &text, clear)
                         .await
@@ -758,7 +766,7 @@ impl BrowserActor {
                 let _ = reply.send(result);
             }
             Command::PressKey { key, reply } => {
-                let result = async { self.guard_active_url().await?.press_key(&key).await }.await;
+                let result = async { self.tab_for_input().await?.press_key(&key).await }.await;
                 let _ = reply.send(result);
             }
             Command::SelectOption {
@@ -809,7 +817,7 @@ impl BrowserActor {
                 let _ = reply.send(self.get_html(selector.as_deref()).await);
             }
             Command::ListTabs { reply } => {
-                let _ = reply.send(self.tabs().await);
+                let _ = reply.send(self.list_tabs().await);
             }
             Command::SwitchTab { tab, reply } => {
                 let _ = reply.send(self.switch_tab(&tab).await);
@@ -835,7 +843,7 @@ impl BrowserActor {
 
     /// Navigates back and invalidates the selector cache (the document changed).
     async fn go_back(&mut self) -> Result<Option<String>> {
-        let page = self.guard_active_url().await?;
+        let page = self.tab_for_input().await?;
         if let Some(url) = page.previous_url().await? {
             self.ensure_url_allowed(&url)?;
         }
@@ -971,7 +979,7 @@ impl BrowserActor {
     }
 
     async fn click(&mut self, index: usize, new_tab: bool) -> Result<ClickOutcome> {
-        let page = self.guard_active_url().await?;
+        let page = self.tab_for_input().await?;
         let Seen {
             backend_node_id,
             href,
@@ -996,7 +1004,7 @@ impl BrowserActor {
     }
 
     async fn type_text(&mut self, index: usize, text: &str) -> Result<TypeOutcome> {
-        let page = self.guard_active_url().await?;
+        let page = self.tab_for_input().await?;
         let backend_node_id = self.element(&page, index).await?.backend_node_id;
         self.guard_page_url(&page).await?;
         if let Some(done) = page.replace_field(backend_node_id, text).await? {
@@ -1013,7 +1021,7 @@ impl BrowserActor {
         label: Option<String>,
         option_index: Option<usize>,
     ) -> Result<SelectOptionOutcome> {
-        let page = self.guard_active_url().await?;
+        let page = self.tab_for_input().await?;
         let backend_node_id = self.element(&page, index).await?.backend_node_id;
         self.guard_page_url(&page).await?;
         page.select_option_backend_node_id(
@@ -1031,7 +1039,7 @@ impl BrowserActor {
         selector: Option<&str>,
         paths: &[String],
     ) -> Result<UploadOutcome> {
-        let page = self.guard_active_url().await?;
+        let page = self.tab_for_input().await?;
         let input = match (index, selector) {
             (Some(index), _) => FileInput::Node(self.element(&page, index).await?.backend_node_id),
             (None, Some(selector)) => FileInput::Selector(selector),
@@ -1137,6 +1145,8 @@ impl BrowserActor {
         // (exact target-id match, not a suffix collision).
         if active_target.as_deref() == Some(closed_target.as_str()) {
             self.page = session.switch_tab("0").await.ok();
+        } else {
+            self.note_closed_tab().await?;
         }
 
         let Some(session) = &self.session else {
@@ -1157,7 +1167,7 @@ impl BrowserActor {
     }
 
     async fn list_sessions(&mut self) -> Result<Option<String>> {
-        if self.session.is_none() || self.page.is_none() {
+        if self.session.is_none() || (self.page.is_none() && self.closed.is_none()) {
             return Ok(None);
         }
         // Reset a disallowed active page before surfacing its URL.
@@ -1178,7 +1188,7 @@ impl BrowserActor {
     }
 
     async fn close_all(&mut self) -> Result<bool> {
-        self.page = None;
+        (self.page, self.closed) = (None, None);
         let closed = match self.session.take() {
             Some(session) => session.close().await.map(|()| true),
             None => Ok(false),
@@ -1231,21 +1241,6 @@ impl BrowserActor {
         Ok(page)
     }
 
-    async fn active_tab(&mut self) -> Result<BrowserPage> {
-        self.active_session().await?;
-        if let Some(page) = self.page.clone() {
-            return Ok(page);
-        }
-        // Adopt Chromium's existing initial page instead of opening a second tab.
-        let session = self
-            .session
-            .as_ref()
-            .expect("active_session initialized session");
-        let page = session.primary_page().await?;
-        self.page = Some(page.clone());
-        Ok(page)
-    }
-
     async fn new_active_page(&mut self) -> Result<BrowserPage> {
         let session = self.active_session().await?;
         let page = session.new_page().await?;
@@ -1266,7 +1261,7 @@ impl BrowserActor {
             tracing::warn!("browser session is unhealthy; dropping it before relaunch");
             self.ended = true;
         }
-        self.page = None;
+        (self.page, self.closed) = (None, None);
 
         if let Some(counter) = &self.launch_counter {
             counter.fetch_add(1, Ordering::SeqCst);

@@ -220,10 +220,11 @@ impl BrowserActor {
                 anyhow!("No browser to drive: this server's own Chromium could not start: {reason}. Install Google Chrome or Chromium on this machine (or run `uvx playwright install chromium`).")
             });
         }
-        let page = match adopt {
-            // Even while a dialog of its user holds it: a cell can answer that.
-            true => Some(self.active_tab().await?),
-            false => self.page.clone(),
+        // Even while a dialog of its user holds it: a cell can answer that. And even when it has
+        // closed: the REPL never goes on in another tab without a word.
+        let page = match self.page.clone() {
+            None if adopt => Some(self.active_tab().await?),
+            page => page,
         };
         let session = self.session.as_ref();
         let session = session.ok_or_else(|| anyhow!("the browser closed while it was starting"))?;
@@ -250,7 +251,7 @@ impl BrowserActor {
         }
         let active = self.page.as_ref().map(BrowserPage::target_id);
         if active.as_ref().is_some_and(|tab| closed.contains(tab)) {
-            self.page = None;
+            self.closed = self.page.take();
         }
         if let Some(target_id) = target_id.filter(|tab| Some(tab) != active.as_ref()) {
             self.page = Some(session.page_by_target(&target_id).await?);
