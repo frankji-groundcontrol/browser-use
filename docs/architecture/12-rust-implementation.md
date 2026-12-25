@@ -182,7 +182,9 @@ whole conversation goes out with every request.
   replaced, the thinking after them is left out.
 - **Judge.** One more request to the same model, at low effort, with the trace and
   the last 4 distinct screenshots. Its verdict stands beside the agent's own, which
-  is `unknown` when the agent gave none.
+  is `unknown` when the agent gave none. It holds back a finished answer for 45 s at
+  most, the look at the last page and all retries included; then the report says
+  `Judge: no verdict` and why. A judge that took over 10 s has its time in the report.
 - **Report.** `Task completed in N steps` (or `Task not completed ...`), `Success`,
   the result, the error and the visited pages as before, then status, usage, where
   files were left, and the judgement. Only status `error` sets `isError`.

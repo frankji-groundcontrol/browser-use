@@ -22,6 +22,8 @@ use crate::{
 const CELL_TIMEOUT: Duration = Duration::from_secs(120);
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(120);
 const LAST_PAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the judge, with its look at the last page, may hold back a finished answer.
+const JUDGE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Replies in a row that held nothing to run, after which only a delivery is asked for. Failed
 /// cells do not count: the model learns from them.
 const MAX_UNUSABLE_REPLIES: usize = 3;
@@ -118,6 +120,7 @@ pub async fn run_task(
         ),
     }
 
+    let ended = Instant::now();
     // A run that ended in an error had a model that does not answer usefully: it cannot judge either.
     let judged = options.judge && report.steps > 0 && report.status != RunStatus::Error;
     let sees = options.use_vision && !report.text_only;
@@ -128,12 +131,13 @@ pub async fn run_task(
     };
     run.repl.close().await;
     if judged {
-        let last_page = last_page.as_deref();
-        let judgement = judge(options, &run.transcript, last_page, llm, &mut report).await;
-        report.judgement = judgement;
-        if let Some(judgement) = &report.judgement {
-            tracing::info!("{}", printable(&judgement.to_text()));
+        let (last_page, by) = (last_page.as_deref(), ended + JUDGE_TIMEOUT);
+        match judge(options, &run.transcript, last_page, llm, by, &mut report).await {
+            Ok(judgement) => report.judgement = Some(judgement),
+            Err(why) => report.unjudged = Some(why),
         }
+        report.judge_seconds = ended.elapsed().as_secs_f64();
+        tracing::info!("{}", printable(&report.judge_text().unwrap_or_default()));
     }
     if has_files(&run.workspace) || report.text().contains("screenshots/") {
         report.files = scratch.0.take();
@@ -164,7 +168,10 @@ fn delivery_at(timeout: Duration) -> Duration {
 /// would switch the tab the user looks at.
 async fn last_page(repl: &Repl) -> Option<Vec<u8>> {
     let code = "js('document.visibilityState') == 'hidden' or screenshot()";
-    repl.exec(code, LAST_PAGE_TIMEOUT).await.images.pop()
+    // Around the call as well: it may start a new worker first, and settles with the browser after.
+    let shot = repl.exec(code, LAST_PAGE_TIMEOUT);
+    let shot = tokio::time::timeout(LAST_PAGE_TIMEOUT, shot).await;
+    shot.ok()?.images.pop()
 }
 
 /// Whether there is more in the workspace than the agent's own bookkeeping.

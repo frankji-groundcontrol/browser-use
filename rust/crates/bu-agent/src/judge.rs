@@ -1,10 +1,6 @@
 //! One more request after a run: did it do what the task asked for? It never fails the run.
 
-use std::{
-    borrow::Cow,
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
+use std::{borrow::Cow, sync::LazyLock, time::Instant};
 
 use anyhow::{Context, Result};
 use bu_llm::{
@@ -46,7 +42,6 @@ const MAX_PART_CHARS: usize = 5_000;
 const MAX_TASK_CHARS: usize = 20_000;
 const MAX_GOTCHAS: usize = 5;
 const MAX_SCREENSHOTS: usize = 4;
-const TIMEOUT: Duration = Duration::from_secs(180);
 /// The start of one of the prompt's own tags.
 static TAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)<(\s*/?\s*(?:task|judge_context|agent_trace|final_result)\b)")
@@ -69,26 +64,29 @@ pub struct Judgement {
     pub gotchas: Vec<String>,
 }
 
-/// Judges a run with its own model. The tokens are added to the report, also those of a judge whose
-/// answer was unusable.
+/// Judges a run with its own model, retries included, by `deadline`; or says why there is no verdict.
+/// The tokens are added to the report, also those of a judge whose answer was unusable.
 pub(crate) async fn judge(
     options: &RunOptions,
     transcript: &Transcript,
     last_page: Option<&[u8]>,
     llm: &LlmProvider,
+    deadline: Instant,
     report: &mut AgentRunReport,
-) -> Option<Judgement> {
-    match ask(options, transcript, last_page, llm, report).await {
-        Ok(judgement) => Some(judgement),
-        Err(error) => {
-            // Not the message: a provider can quote what it was sent.
-            let what = error
-                .downcast_ref::<LlmError>()
-                .map(|error| (error.kind, error.status));
-            tracing::warn!(error = ?what, "the judge failed; the run has no judgement");
-            None
+) -> Result<Judgement, String> {
+    let judged = ask(options, transcript, last_page, llm, deadline, report).await;
+    judged.map_err(|error| {
+        // Not the message: a provider can quote what it was sent.
+        let what = error
+            .downcast_ref::<LlmError>()
+            .map(|error| (error.kind, error.status));
+        tracing::warn!(error = ?what, "the judge failed; the run has no judgement");
+        match what {
+            Some((LlmErrorKind::Timeout, _)) => "the model did not answer in time".to_owned(),
+            Some((_, Some(status))) => format!("the model request failed with HTTP {status}"),
+            _ => "the model gave no usable answer".to_owned(),
         }
-    }
+    })
 }
 
 async fn ask(
@@ -96,10 +94,10 @@ async fn ask(
     transcript: &Transcript,
     last_page: Option<&[u8]>,
     llm: &LlmProvider,
+    deadline: Instant,
     report: &mut AgentRunReport,
 ) -> Result<Judgement> {
     let llm = llm.at_low_effort()?;
-    let deadline = Instant::now() + TIMEOUT;
     let text = prompt(options, transcript, report);
     let shots = screenshots(transcript.images(), last_page.map(ContentPart::image));
     let request = |shots: &[ContentPart]| {
@@ -240,7 +238,10 @@ fn screenshots<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::test_server::{Model, Reply};
     use serde_json::json;
 
     fn verdict() -> Value {
@@ -270,6 +271,33 @@ mod tests {
             r#"{"success": "maybe"}"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_gateway_gets_no_more_than_the_judges_time_with_all_retries() {
+        let busy = || Reply::Fails(503, "busy");
+        for (script, why) in [
+            (vec![Reply::Silence], "the model did not answer in time"),
+            (
+                (0..9).map(|_| busy()).collect(),
+                "the model request failed with HTTP 503",
+            ),
+        ] {
+            let model = Model::new(script);
+            let started = Instant::now();
+            let judged = judge(
+                &RunOptions::new("task"),
+                &Transcript::new("system".into(), "task"),
+                None,
+                &model.provider,
+                started + Duration::from_secs(2),
+                &mut AgentRunReport::default(),
+            )
+            .await;
+            assert_eq!(judged.unwrap_err(), why);
+            let held = started.elapsed();
+            assert!(held < Duration::from_secs(4), "{held:?}");
         }
     }
 
