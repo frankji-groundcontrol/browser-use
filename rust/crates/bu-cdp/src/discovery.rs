@@ -172,19 +172,28 @@ const LOCK_FILE: &str = ".bu-owner.lock";
 pub(crate) fn unique_user_data_dir() -> Result<(PathBuf, File)> {
     let root = env::temp_dir();
     sweep_abandoned_user_data_dirs(&root);
+    new_user_data_dir(&root)
+}
 
+fn new_user_data_dir(root: &Path) -> Result<(PathBuf, File)> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before Unix epoch")?
         .as_nanos();
-    let path = root.join(format!("{SCRATCH_PREFIX}{nanos}-{}", std::process::id()));
-    fs::create_dir_all(&path)
-        .with_context(|| format!("failed to create Chromium user data dir {}", path.display()))?;
+    let name = format!("{nanos}-{}", std::process::id());
+    // Under a name that no sweep looks for until the lock is held: another server that starts at the
+    // same moment would take the profile for an abandoned one.
+    let new = root.join(format!("browser-use-rs-new-{name}"));
+    fs::create_dir_all(&new)
+        .with_context(|| format!("failed to create Chromium user data dir {}", new.display()))?;
 
-    let lock = File::create(path.join(LOCK_FILE))
-        .with_context(|| format!("failed to create profile lock in {}", path.display()))?;
+    let lock = File::create(new.join(LOCK_FILE))
+        .with_context(|| format!("failed to create profile lock in {}", new.display()))?;
     lock.try_lock()
-        .with_context(|| format!("failed to lock profile dir {}", path.display()))?;
+        .with_context(|| format!("failed to lock profile dir {}", new.display()))?;
+    let path = root.join(format!("{SCRATCH_PREFIX}{name}"));
+    fs::rename(&new, &path)
+        .with_context(|| format!("failed to name profile dir {}", path.display()))?;
     Ok((path, lock))
 }
 
@@ -320,6 +329,41 @@ mod tests {
         fs::remove_dir_all(&root).expect("clean up");
         assert_eq!(ended, [true, false, false]);
         assert_eq!(left, [false, true]);
+    }
+
+    #[test]
+    fn a_profile_being_made_survives_the_sweep_of_another_server() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = env::temp_dir().join(format!("bu-new-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("create root");
+        let done = AtomicBool::new(false);
+        let made: Vec<_> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    sweep_abandoned_user_data_dirs(&root);
+                }
+            });
+            let made = (0..500).map(|_| {
+                let (path, _lock) =
+                    new_user_data_dir(&root).map_err(|error| format!("{error:#}"))?;
+                let kept = path.join(LOCK_FILE).exists();
+                let _ = fs::remove_dir_all(path);
+                Ok::<_, String>(kept)
+            });
+            let made = made.collect();
+            done.store(true, Ordering::Relaxed);
+            made
+        });
+        fs::remove_dir_all(&root).expect("clean up");
+        let lost: Vec<_> = made.iter().filter(|made| **made != Ok(true)).collect();
+        assert!(
+            lost.is_empty(),
+            "{} of {}: {:?}",
+            lost.len(),
+            made.len(),
+            lost[0]
+        );
     }
 
     #[test]
