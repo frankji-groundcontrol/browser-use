@@ -325,7 +325,7 @@ async fn stopped_owned_browser_is_killed_and_reaped_within_budget() -> anyhow::R
     let session = BrowserSession::launch_headless().await?;
     let pid = session
         .browser
-        .lock()
+        .write()
         .await
         .get_mut_child()
         .unwrap()
@@ -338,7 +338,7 @@ async fn stopped_owned_browser_is_killed_and_reaped_within_budget() -> anyhow::R
     assert!(stopped.success());
     tokio::time::timeout(std::time::Duration::from_secs(18), session.close()).await??;
     assert!(
-        session.browser.lock().await.try_wait()?.is_some(),
+        session.browser.write().await.try_wait()?.is_some(),
         "owned child was not reaped"
     );
     Ok(())

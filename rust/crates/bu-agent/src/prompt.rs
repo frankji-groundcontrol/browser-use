@@ -91,13 +91,13 @@ fn limits(policy: &BrowserUrlPolicy) -> Option<String> {
         return None;
     }
     let mut parts = Vec::new();
-    let mut rest = "A tab that opens one is reset to about:blank after each step";
+    let mut rest = "The browser blocks them";
     if !policy.allowed_domains.is_empty() {
         parts.push(format!(
             "The browser may only open these domains: {}.",
             listed(&policy.allowed_domains)
         ));
-        rest = "Other pages are reset to about:blank after each step";
+        rest = "Other navigation is blocked by the browser";
     } else if !policy.prohibited_domains.is_empty() {
         parts.push(format!(
             "The browser must not open these domains: {}.",
@@ -171,7 +171,7 @@ mod tests {
                     allowed_domains: list("example.com"),
                     ..Default::default()
                 },
-                "The browser may only open these domains: example.com. Other pages are reset to about:blank after each step; do not try to get around it.",
+                "The browser may only open these domains: example.com. Other navigation is blocked by the browser; do not try to get around it.",
             ),
             (
                 BrowserUrlPolicy {
@@ -179,14 +179,14 @@ mod tests {
                     block_ip_addresses: true,
                     ..Default::default()
                 },
-                "The browser must not open these domains: evil.com. IP-address URLs are blocked. A tab that opens one is reset to about:blank after each step; do not try to get around it.",
+                "The browser must not open these domains: evil.com. IP-address URLs are blocked. The browser blocks them; do not try to get around it.",
             ),
             (
                 BrowserUrlPolicy {
                     block_ip_addresses: true,
                     ..Default::default()
                 },
-                "IP-address URLs are blocked. A tab that opens one is reset to about:blank after each step; do not try to get around it.",
+                "IP-address URLs are blocked. The browser blocks them; do not try to get around it.",
             ),
         ] {
             assert_eq!(system(workspace, &policy), format!("{plain}\n\n{line}"));

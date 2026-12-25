@@ -372,6 +372,10 @@ impl Host {
                 tracing::warn!("the browser was too slow to check after a cell");
             }
         }
+        // What the browser refused to open meanwhile.
+        if let Some(guard) = self.actor.nav_guard() {
+            resets.extend(guard.take_notices());
+        }
         let mut notices = std::mem::take(&mut self.state().notices);
         notices.extend(self.dialog_notices());
         if let Some(downloads) = self.actor.downloads() {

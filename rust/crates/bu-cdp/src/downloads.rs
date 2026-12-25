@@ -152,7 +152,7 @@ impl BrowserSession {
     /// From now on the browser saves every download to `downloads`. For a browser launched here only:
     /// where someone else's saves files is up to them.
     pub async fn save_downloads(&self, downloads: &Downloads) -> Result<()> {
-        let browser = self.browser.lock().await;
+        let browser = self.browser.read().await;
         let mut begun = browser.event_listener::<EventDownloadWillBegin>().await?;
         let mut progress = browser.event_listener::<EventDownloadProgress>().await?;
         let params = SetDownloadBehaviorParams::builder()

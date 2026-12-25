@@ -35,7 +35,7 @@ use chromiumoxide::{
     page::Page,
 };
 use futures_util::StreamExt;
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::RwLock, task::JoinHandle};
 
 mod ax_tree;
 mod capture;
@@ -47,6 +47,7 @@ mod geometry;
 mod identity;
 mod input;
 mod keys;
+mod nav_guard;
 mod navigation;
 mod page_events;
 mod repl;
@@ -62,6 +63,7 @@ use page_events::PageEvents;
 
 pub use downloads::Downloads;
 pub use input::TypeOutcome;
+pub use nav_guard::NavGuard;
 pub use navigation::{refuse_app_url, require_full_url};
 pub use page_events::DialogSwitch;
 pub use repl::BrowserKind;
@@ -235,7 +237,7 @@ impl SelectorMapElement {
 /// A launched Chromium session.
 #[derive(Debug)]
 pub struct BrowserSession {
-    browser: Arc<Mutex<Browser>>,
+    browser: Arc<RwLock<Browser>>,
     handler_task: JoinHandle<()>,
     healthy: Arc<AtomicBool>,
     /// Set only for a throwaway profile WE created, which is ours to delete. A
@@ -253,6 +255,8 @@ pub struct BrowserSession {
     sensitive_nodes: SensitiveNodes,
     /// Dialogs and failed loads, and what to tell the caller about them.
     events: PageEvents,
+    /// Holds navigations to the URL policy.
+    guard: NavGuard,
     /// Target ids of the tabs opened through [`Self::new_page`].
     opened: std::sync::Mutex<HashSet<String>>,
 }
@@ -345,12 +349,9 @@ impl BrowserSession {
             }
         };
 
-        Ok(Self::from_parts(
-            browser,
-            handler,
-            scratch_user_data_dir,
-            false,
-        ))
+        let session = Self::from_parts(browser, handler, scratch_user_data_dir, false);
+        session.guard.start().await;
+        Ok(session)
     }
 
     /// Wires a connected browser to its background event pump. Shared by the
@@ -382,9 +383,10 @@ impl BrowserSession {
             handler_healthy.store(false, Ordering::SeqCst);
             tracing::warn!("chromiumoxide handler ended; browser is unavailable");
         });
-        let browser = Arc::new(Mutex::new(browser));
+        let browser = Arc::new(RwLock::new(browser));
         let events = PageEvents::new(!attached);
         tokio::spawn(events.clone().listen(Arc::downgrade(&browser)));
+        let guard = NavGuard::new(Arc::downgrade(&browser), attached, events.clone());
 
         Self {
             browser,
@@ -395,6 +397,7 @@ impl BrowserSession {
             focus_emulation: !attached,
             sensitive_nodes: SensitiveNodes::default(),
             events,
+            guard,
             opened: std::sync::Mutex::default(),
         }
     }
@@ -405,6 +408,7 @@ impl BrowserSession {
             attached: self.attached,
             sensitive_nodes: self.sensitive_nodes.clone(),
             events: self.events.clone(),
+            guard: self.guard.clone(),
         }
     }
 
@@ -459,13 +463,14 @@ impl BrowserSession {
                     })
                 })?;
         let mut session = Self::from_parts(browser, handler, None, true);
+        session.guard.start().await;
         // The handler attaches to the existing tabs by itself; wait until it has, or the
         // first command would find some of them missing. `Browser::fetch_targets` is no
         // substitute: it attaches a second time without `flatten`, and commands sent
         // through that session fail with "Session with given id not found".
         let targets = session
             .browser
-            .lock()
+            .read()
             .await
             .execute(GetTargetsParams::default())
             .await
@@ -473,14 +478,14 @@ impl BrowserSession {
         let tabs = targets.target_infos.iter();
         let tabs = tabs.filter(|target| target.r#type == "page").count();
         for _ in 0..40 {
-            let ready = session.browser.lock().await.pages().await;
+            let ready = session.browser.read().await.pages().await;
             if ready.map_or(true, |pages| pages.len() >= tabs) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         // A failed version read leaves emulation off: the safe side for someone's browser.
-        if let Ok(version) = session.browser.lock().await.version().await {
+        if let Ok(version) = session.browser.read().await.version().await {
             session.focus_emulation = wants_focus_emulation(true, &version.user_agent);
         }
         Ok(session)
@@ -503,7 +508,7 @@ impl BrowserSession {
         }
         let connected = matches!(
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                self.browser.lock().await.version().await
+                self.browser.read().await.version().await
             })
             .await,
             Ok(Ok(_))
@@ -518,13 +523,14 @@ impl BrowserSession {
     pub async fn new_page(&self) -> Result<BrowserPage> {
         let page = self
             .browser
-            .lock()
+            .read()
             .await
             .new_page("about:blank")
             .await
             .context("failed to create Chromium page")?;
         self.opened_guard().insert(page.target_id().inner().clone());
         self.events.add_page(page.target_id().inner());
+        self.guard.add_tab(page.target_id().inner()).await;
 
         Ok(self.driven(page).await)
     }
@@ -543,7 +549,7 @@ impl BrowserSession {
         }
         let openers: HashMap<String, String> = self
             .browser
-            .lock()
+            .read()
             .await
             .pages()
             .await
@@ -613,7 +619,7 @@ impl BrowserSession {
     pub async fn first_page(&self) -> Result<Option<BrowserPage>> {
         let mut pages = self
             .browser
-            .lock()
+            .read()
             .await
             .pages()
             .await
@@ -641,7 +647,7 @@ impl BrowserSession {
     pub async fn tabs(&self, active_page: Option<&BrowserPage>) -> Result<Vec<TabInfo>> {
         let mut pages = self
             .browser
-            .lock()
+            .read()
             .await
             .pages()
             .await
@@ -720,7 +726,7 @@ impl BrowserSession {
             tracing::debug!("attached browser left running; close is a no-op");
             return Ok(());
         }
-        let mut browser = self.browser.lock().await;
+        let mut browser = self.browser.write().await;
         // Chromium can acknowledge Browser.close without exiting (or stop
         // answering CDP entirely). Bound both graceful stages, then kill and
         // reap the process we own so shutdown cannot wedge the actor forever.
@@ -741,7 +747,7 @@ impl BrowserSession {
     async fn resolve_tab(&self, tab_ref: &str) -> Result<Page> {
         let mut pages = self
             .browser
-            .lock()
+            .read()
             .await
             .pages()
             .await
@@ -773,6 +779,7 @@ pub struct BrowserPage {
     attached: bool,
     sensitive_nodes: SensitiveNodes,
     events: PageEvents,
+    guard: NavGuard,
 }
 
 impl BrowserPage {

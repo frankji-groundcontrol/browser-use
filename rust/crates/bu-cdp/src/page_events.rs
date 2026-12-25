@@ -25,7 +25,9 @@ const MAX_DIALOG_CHARS: usize = 300;
 /// A page can raise dialogs on a timer for hours before anyone reads about them.
 const MAX_NOTICES: usize = 20;
 
-type SharedBrowser = tokio::sync::Mutex<Browser>;
+/// Read by everything but closing it: a call that waits for one page must not hold up the answer that
+/// another page waits for.
+pub(crate) type SharedBrowser = tokio::sync::RwLock<Browser>;
 
 /// Shared by a session, its page handles, and its background task.
 #[derive(Debug, Clone)]
@@ -108,7 +110,7 @@ impl PageEvents {
     }
 
     /// Takes back one [`Self::note`].
-    fn unnote(&self, line: &str) {
+    pub(crate) fn unnote(&self, line: &str) {
         let lines = &mut lock(&self.0.notices).lines;
         if let Some(at) = lines.iter().rposition(|(noted, _)| noted == line) {
             lines[at].1 -= 1;
@@ -147,7 +149,7 @@ impl PageEvents {
     pub(crate) async fn listen(self, browser: Weak<SharedBrowser>) {
         let streams = async {
             let owner = browser.upgrade()?;
-            let owner = owner.lock().await;
+            let owner = owner.read().await;
             let created = owner.event_listener::<EventTargetCreated>().await;
             let messages = owner.event_listener::<EventReceivedMessageFromTarget>();
             Some((created.ok()?, messages.await.ok()?))
@@ -244,7 +246,7 @@ async fn answer(
         prompt_text,
     };
     let sent = async {
-        let browser = browser.lock().await;
+        let browser = browser.read().await;
         browser.execute_on_session(session_id, answer).await
     };
     matches!(

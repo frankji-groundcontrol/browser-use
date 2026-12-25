@@ -661,7 +661,10 @@ impl BrowserActor {
             Command::SetPolicy { policy, reply } => {
                 self.shared.publish(&policy);
                 warn_if_denylist_is_ignored(&policy);
-                let previous = std::mem::replace(&mut self.policy, policy);
+                let previous = std::mem::replace(&mut self.policy, policy.clone());
+                if let Some(session) = &self.session {
+                    session.set_policy(policy).await;
+                }
                 let _ = reply.send(Ok(previous));
             }
             Command::GetPolicy { reply } => {
@@ -830,8 +833,11 @@ impl BrowserActor {
     /// Navigates back and invalidates the selector cache (the document changed).
     async fn go_back(&mut self) -> Result<()> {
         let page = self.guard_active_url().await?;
+        if let Some(url) = page.previous_url().await? {
+            self.ensure_url_allowed(&url)?;
+        }
         page.go_back().await?;
-        // History may hold a disallowed URL; reset it if so.
+        // The page may redirect as it comes back; reset it if so.
         self.guard_page_url(&page).await?;
         Ok(())
     }
@@ -863,8 +869,8 @@ impl BrowserActor {
                 return Err(error);
             }
         };
-        // Enforcement point #2: catch redirects into a disallowed domain and
-        // reset to about:blank (mirrors on_NavigationCompleteEvent).
+        // Enforcement point #2: a page that came without a request, or in a tab
+        // that the session does not guard.
         if !self.policy.is_unrestricted() {
             let landed = page.state().await?;
             if let Some(why) = self.policy.blocked(&landed.url) {
@@ -1270,6 +1276,7 @@ impl BrowserActor {
             counter.fetch_add(1, Ordering::SeqCst);
         }
         let session = BrowserSession::launch_from_env().await?;
+        session.set_policy(self.policy.clone()).await;
         let mut downloads = None;
         if !session.is_attached() {
             let own = match &mut self.downloads {

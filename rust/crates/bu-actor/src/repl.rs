@@ -8,7 +8,7 @@ use std::{
 use anyhow::{anyhow, Result};
 use bu_cdp::{
     BrowserKind, BrowserLaunchOptions, BrowserPage, BrowserSession, DialogSwitch, Downloads,
-    UrlPolicy,
+    NavGuard, UrlPolicy,
 };
 use serde_json::Value;
 
@@ -29,6 +29,7 @@ struct InUse {
     /// Tools at work that need them accepted, whatever a cell wants.
     tools: usize,
     dialogs: Option<DialogSwitch>,
+    guard: Option<NavGuard>,
     /// Where it saves files, if it was launched here.
     downloads: Option<Downloads>,
 }
@@ -50,6 +51,7 @@ impl Shared {
     pub fn watch(&self, session: &BrowserSession, downloads: Option<Downloads>) {
         let mut browser = self.browser();
         browser.dialogs = Some(session.dialog_switch());
+        browser.guard = Some(session.nav_guard());
         browser.downloads = downloads;
         browser.apply();
     }
@@ -152,11 +154,20 @@ impl ActorHandle {
         }
     }
 
-    /// The REPL opened this tab, so its dialogs are ours, also in someone else's browser.
-    pub fn opened_tab(&self, target_id: &str) {
+    /// The REPL opened this tab, so its dialogs are ours and the URL policy holds in it, also in
+    /// someone else's browser. Before the REPL sends it anywhere.
+    pub async fn opened_tab(&self, target_id: &str) {
         if let Some(dialogs) = &self.shared.browser().dialogs {
             dialogs.add_tab(target_id);
         }
+        if let Some(guard) = self.nav_guard() {
+            guard.add_tab(target_id).await;
+        }
+    }
+
+    /// What refuses pages the policy forbids, once there is a browser.
+    pub fn nav_guard(&self) -> Option<NavGuard> {
+        self.shared.browser().guard.clone()
     }
 
     /// Where the browser saves files. `None` in one that somebody else started.

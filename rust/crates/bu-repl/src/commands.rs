@@ -82,7 +82,12 @@ impl Host {
         let began = Instant::now();
         loop {
             let url = self.shown_url(cdp, tab, session).await?;
-            let navigated = self.state().tabs.get(tab).is_some_and(|tab| tab.navigated);
+            // Nothing comes when it was refused.
+            let refused = self
+                .actor
+                .nav_guard()
+                .is_some_and(|guard| guard.refused(tab));
+            let navigated = !refused && self.state().tabs.get(tab).is_some_and(|tab| tab.navigated);
             // A tab nobody sent anywhere, such as a popup its opener writes into, can stay without.
             if !url.is_empty() || !navigated {
                 return Ok(blocked(&self.actor.policy(), &url));
@@ -243,13 +248,33 @@ impl Host {
                 Ok(result)
             }
             "Target.createTarget" => {
-                let result = cdp.call(None, method, params.clone(), timeout).await?;
-                if let Some(tab) = result["targetId"].as_str() {
-                    self.actor.opened_tab(tab);
+                let url = params["url"].as_str().unwrap_or_default();
+                // In somebody else's browser a tab is guarded only once it is there, so its page
+                // comes after that: it can redirect.
+                let guard_first =
+                    !self.own() && !is_blank(url) && !self.actor.policy().is_unrestricted();
+                let mut create = params.clone();
+                if guard_first {
+                    create["url"] = "about:blank".into();
+                }
+                let result = cdp.call(None, method, create, timeout).await?;
+                let Some(tab) = result["targetId"].as_str() else {
+                    return Ok(result);
+                };
+                self.actor.opened_tab(tab).await;
+                {
                     let mut state = self.state();
                     let tab = state.tabs.entry(tab.to_owned()).or_default();
                     tab.ours = true;
-                    tab.navigated = !is_blank(params["url"].as_str().unwrap_or_default());
+                    tab.navigated = !is_blank(url);
+                }
+                if guard_first {
+                    let session = self.session(cdp, tab).await?;
+                    let to = json!({ "url": url });
+                    let opened = self.on_tab(cdp, tab, &session, "Page.navigate", &to, timeout);
+                    if let Err(refused @ Failure::Blocked(_)) = opened.await {
+                        return Err(refused);
+                    }
                 }
                 Ok(result)
             }
@@ -289,8 +314,14 @@ impl Host {
                 tab.navigated = !blank && !stays;
             }
             // The answer can come before the event that reports the new document.
-            if result.is_ok() {
+            if result.is_ok() && !stays {
                 state.navigated.insert(tab.to_owned());
+            }
+            drop(state);
+            if let (Ok(done), Some(guard)) = (&result, self.actor.nav_guard().filter(|_| stays)) {
+                if let Some(refusal) = guard.take(tab, done["loaderId"].as_str()) {
+                    return Err(Failure::Blocked(refusal));
+                }
             }
         }
         self.unless_blocked(cdp, tab, result).await

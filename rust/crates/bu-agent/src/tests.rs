@@ -814,7 +814,7 @@ async fn the_model_is_told_its_workspace_and_the_domain_rules() {
         .as_str()
         .unwrap();
     assert!(system.ends_with(
-        "The browser may only open these domains: example.com. Other pages are reset to about:blank after each step; do not try to get around it."
+        "The browser may only open these domains: example.com. Other navigation is blocked by the browser; do not try to get around it."
     ));
     let workspace = results(&requests[1])[0].trim();
     assert!(system.contains(&format!(

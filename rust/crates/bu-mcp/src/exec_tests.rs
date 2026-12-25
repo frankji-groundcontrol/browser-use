@@ -79,7 +79,10 @@ async fn instructions_teach_the_tools_that_exist() {
     };
     server.actor.set_policy(policy).await.unwrap();
     let text = server.get_info().instructions.unwrap();
-    assert!(text.contains("may only open example.com") && text.contains("can load briefly"));
+    assert!(
+        text.contains("may only open example.com")
+            && text.contains("is blocked, and the tab keeps")
+    );
 
     server.exec.enabled = false;
     let text = server.get_info().instructions.unwrap();
