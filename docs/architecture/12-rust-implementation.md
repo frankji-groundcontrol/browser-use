@@ -259,8 +259,9 @@ cargo test --manifest-path rust/Cargo.toml --features live-chrome -- --test-thre
 
 Deployment (install + per-agent registration + env, incl. the required `/v1` base
 URL) is in [usage/tools/mcp-multi-agent-setup.md](../usage/tools/mcp-multi-agent-setup.md).
-CI lives at [`rust/ci/rust.yml`](../../rust/ci/rust.yml) (the push token lacks
-`workflow` scope to place it under `.github/workflows/`).
+CI ([`rust.yml`](../../.github/workflows/rust.yml)) runs all of this on Linux and macOS,
+and one session in a visible window; see
+[deploying](../practices/deploy-browser-use-rs.md#build--install).
 
 ## Prior art
 
