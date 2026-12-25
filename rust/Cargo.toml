@@ -13,6 +13,7 @@ members = [
     "crates/bu-config",
     "crates/bu-core",
 ]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2021"
@@ -32,3 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 url = "2"
+
+[patch.crates-io]
+# Two fixes on top of 0.7.0; see the note at the top of its Cargo.toml.
+chromiumoxide = { path = "vendor/chromiumoxide" }

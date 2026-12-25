@@ -585,9 +585,11 @@ name = "bu-cdp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "chromiumoxide",
  "futures-util",
  "reqwest",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -722,8 +724,6 @@ dependencies = [
 [[package]]
 name = "chromiumoxide"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8380ce7721cc895fe8a184c49d615fe755b0c9a3d7986355cee847439fff907f"
 dependencies = [
  "async-tungstenite",
  "base64",
