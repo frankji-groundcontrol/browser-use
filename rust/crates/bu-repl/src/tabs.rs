@@ -40,8 +40,11 @@ impl Host {
         self.open(cdp).await
     }
 
+    /// Whether the browser is one of ours. Not while it is unknown: a sweep can still be at work when
+    /// `browser_close_all` forgets the browser, and it must not touch the tabs of a person.
     pub(crate) fn own(&self) -> bool {
-        self.state().kind != Some(BrowserKind::Attached)
+        let kind = self.state().kind;
+        kind.is_some_and(|kind| kind != BrowserKind::Attached)
     }
 
     /// A blank tab of our own, made current. Visible only in our own browser: there a hidden tab
@@ -68,6 +71,7 @@ impl Host {
             Some(None) => {}
             None => return Err(self.take_gone()),
         }
+        let patience = self.patience(tab);
         let params = json!({ "targetId": tab, "flatten": true });
         let attached = cdp
             .call(None, "Target.attachToTarget", params, STANDARD)
@@ -109,12 +113,19 @@ impl Host {
         futures_util::future::join_all(enable.into_iter().flatten().map(|(method, params)| {
             let session = &session;
             async move {
-                if let Err(error) = cdp.call(Some(session), method, params, OPTIONAL).await {
+                let done = cdp.call(Some(session), method, params, patience).await;
+                if let (Err(error), false) = (done, patience.is_zero()) {
                     tracing::warn!(?error, method, "tab setup step failed");
                 }
             }
         }))
         .await;
+        // One that opened before `Page.enable` is news to this session. After the steps above, so
+        // that none falls in between.
+        let earlier = self.actor.open_dialogs().remove(tab);
+        if let Some(held) = self.state().tabs.get_mut(tab) {
+            held.dialog = held.dialog.take().or(earlier);
+        }
         Ok(session)
     }
 
@@ -133,22 +144,26 @@ impl Host {
         tab: &str,
         activate: bool,
     ) -> Result<String, Failure> {
-        let (old, attached) = {
+        let (left, old, attached) = {
             let state = self.state();
             let session = |id: &str| state.tabs.get(id).and_then(|tab| tab.session.clone());
-            let old = state.current.as_deref().filter(|current| *current != tab);
-            (old.and_then(session), session(tab).is_some())
+            let left = state.current.clone().filter(|current| current != tab);
+            let old = left.as_deref().and_then(session);
+            (left.unwrap_or_default(), old, session(tab).is_some())
         };
         let session = self.session(cdp, tab).await?;
-        let network = |method, session: Option<String>| async move {
-            if let Some(session) = session {
-                let _ = cdp.call(Some(&session), method, json!({}), OPTIONAL).await;
+        let network = |method, tab: &str, session: Option<String>| {
+            let patience = self.patience(tab);
+            async move {
+                if let Some(session) = session {
+                    let _ = cdp.call(Some(&session), method, json!({}), patience).await;
+                }
             }
         };
         let again = (attached && old.is_some()).then(|| session.clone());
         tokio::join!(
-            network("Network.disable", old),
-            network("Network.enable", again)
+            network("Network.disable", &left, old),
+            network("Network.enable", tab, again)
         );
         {
             let mut state = self.state();
@@ -174,7 +189,9 @@ impl Host {
             let mut state = self.state();
             state.gone = None;
             let current = state.current.clone();
-            current.filter(|tab| url != "about:blank" && is_blank(state.url_of(tab)))
+            // Chrome reports a new URL some milliseconds after it answered the navigation.
+            let sent = |tab: &String| state.tabs.get(tab).is_some_and(|tab| tab.navigated);
+            current.filter(|tab| url != "about:blank" && is_blank(state.url_of(tab)) && !sent(tab))
         };
         let tab = match reuse {
             Some(tab) => {

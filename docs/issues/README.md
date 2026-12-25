@@ -1,6 +1,6 @@
 # Issue records
 
-- [2026-12-25 — Vendored `chromiumoxide`](2026-12-25-vendored-chromiumoxide.md) — 0.7.0 carries three fixes in `rust/vendor` until a release has them.
+- [2026-12-25 — Vendored `chromiumoxide`](2026-12-25-vendored-chromiumoxide.md) — 0.7.0 carries four fixes in `rust/vendor` until a release has them.
 
 - [2026-12-25 — Headless shell chosen over full Chromium](2026-12-25-headless-shell-chosen-over-full-chromium.md)
   — text sorting picks the wrong browser, so clipboard reads are empty on MBP-local; fixed on a work branch, not installed.

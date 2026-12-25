@@ -260,7 +260,7 @@ async fn a_users_dialog_waits_for_the_user_in_a_tab_we_have_used() -> Result<()>
     let mut actor = BrowserActor::new(None);
     actor.policy = UrlPolicy::default();
     let session = BrowserSession::attach(&owner.websocket_url().await).await?;
-    actor.shared.watch_dialogs(session.dialog_switch());
+    actor.shared.watch(&session, None);
     actor.session = Some(session);
     let shared = actor.shared.clone();
     let task = tokio::spawn(actor.run(rx, shutdown_rx));

@@ -103,9 +103,15 @@ impl BrowserUseMcpServer {
             ));
         }
 
-        if request.name != exec::TOOL {
-            self.exec.yield_browser();
-        }
+        let _driving = match request.name.as_ref() {
+            exec::TOOL => None,
+            // Its cells hold the dialogs themselves.
+            agent::TOOL => {
+                self.actor.hold_dialogs(false);
+                None
+            }
+            _ => Some(self.actor.drive()),
+        };
         let mut result = self.dispatch(request, progress, cancelled).await?;
         // Nobody reads this one: what happened stays for the next reply.
         if result == cancelled_result() {

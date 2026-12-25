@@ -63,7 +63,7 @@ async fn cells_and_browser_tools_drive_one_tab() -> Result<()> {
     assert_eq!(state.page.title, "T");
     let button = state.elements[0].index;
 
-    // The page changes under an index the caller still holds: it is looked up again.
+    // The element behind an index the caller still holds is gone: no other one takes its place.
     let changed = run(
         &repl,
         "js(\"document.body.innerHTML = '<button onclick=\\\"document.title=1\\\">new</button>'\")",
@@ -73,6 +73,9 @@ async fn cells_and_browser_tools_drive_one_tab() -> Result<()> {
         changed.notices.is_empty(),
         "the note is shown once: {changed:?}"
     );
+    let gone = actor.click(button, false).await.unwrap_err().to_string();
+    assert!(gone.contains("call browser_get_state again"), "{gone}");
+    let button = actor.get_state(false).await?.elements[0].index;
     actor.click(button, false).await?;
     assert_eq!(ok(&repl, "print(js('document.title'))").await, "1\n");
 
@@ -94,6 +97,20 @@ async fn cells_and_browser_tools_drive_one_tab() -> Result<()> {
     assert_eq!(launches.load(Ordering::SeqCst), 1);
 
     repl.close().await;
+    actor.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pages_opened_in_a_row_each_get_a_tab() -> Result<()> {
+    let server = Server::start(|path| Some(html(format!("<title>{path}</title>")))).await;
+    let actor = ActorHandle::spawn();
+    let repl = Repl::new(actor.clone(), Mode::Agent);
+    let code = format!(
+        "base = {:?}\ntabs = [new_tab(base + p) for p in ('/a', '/b')]\n_ = goto_url(base + '/c')\ntabs.append(new_tab(base + '/d')); wait_for_load(); wait(0.3)\n(len(set(tabs)), sorted(t['title'] for t in list_tabs()))",
+        server.url("")
+    );
+    assert_eq!(ok(&repl, &code).await, "(3, ['/a', '/c', '/d'])\n");
     actor.shutdown().await?;
     Ok(())
 }
@@ -429,6 +446,18 @@ async fn screenshots_stay_within_what_a_model_accepts() -> Result<()> {
     Ok(())
 }
 
+/// The path in the one `[download saved: ...]` line of a reply.
+fn saved(text: &str) -> std::path::PathBuf {
+    let mut paths = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("[download saved: ")?.strip_suffix(']'));
+    let path = paths
+        .next()
+        .unwrap_or_else(|| panic!("no file named: {text}"));
+    assert_eq!(paths.next(), None, "{text}");
+    path.into()
+}
+
 #[tokio::test]
 async fn downloads_are_named_announced_and_never_overwritten() -> Result<()> {
     let server = Server::start(|path| {
@@ -439,31 +468,52 @@ async fn downloads_are_named_announced_and_never_overwritten() -> Result<()> {
     })
     .await;
     let actor = ActorHandle::spawn();
-    let repl = Repl::new(actor.clone(), Mode::Agent);
-    ok(
-        &repl,
-        &format!("_ = new_tab({:?}); wait_for_load()", server.url("/")),
+    let get = format!(
+        "_ = new_tab({:?}); wait_for_load(); js('a.click()'); wait(1)",
+        server.url("/")
+    );
+    let cells = Repl::new(actor.clone(), Mode::Mcp);
+    let first = saved(&run(&cells, &get).await.notices.join("\n"));
+    assert!(first.ends_with("invoice.txt"), "{first:?}");
+    assert_eq!(std::fs::read_to_string(&first)?, "total");
+
+    // An agent run has a connection of its own, and the files it gets are in its workspace too.
+    let agent = Repl::new(actor.clone(), Mode::Agent);
+    let second = saved(&ok(&agent, &get).await);
+    assert_eq!(second, first.with_file_name("invoice (1).txt"));
+    let listed = ok(
+        &agent,
+        "[(d['name'], d['size'], open('downloads/' + d['name']).read()) for d in downloads()]",
     )
     .await;
-    let mut started = ok(&repl, "js('a.click()'); wait(1)").await;
-    assert!(
-        started.contains("[download started: invoice.txt; saved in "),
-        "{started}"
+    assert_eq!(
+        listed, "[('invoice (1).txt', 5, 'total')]\n",
+        "announced once, and without the files from before"
     );
-    started = ok(
-        &repl,
-        "js('a.click()'); wait(1)\n[(d['name'], d['size']) for d in downloads()]",
+    let refused = run(
+        &agent,
+        "cdp('Browser.setDownloadBehavior', behavior='default')",
     )
     .await;
-    assert!(
-        started.starts_with(
-            "[('invoice (1).txt', 5), ('invoice.txt', 5)]\n[download started: invoice.txt"
-        ),
-        "{started}"
+    assert!(refused.failed, "{refused:?}");
+    let workspace = agent.workspace()?;
+    agent.close().await;
+    assert!(workspace.join("downloads/invoice (1).txt").is_file());
+
+    // Its end must not send later files to the user's own folder.
+    let third = saved(
+        &run(&cells, "js('a.click()'); wait(1)")
+            .await
+            .notices
+            .join("\n"),
     );
-    let read = ok(&repl, "[open(d['path']).read() for d in downloads()]").await;
-    assert_eq!(read, "['total', 'total']\n", "announced once");
+    assert_eq!(third, first.with_file_name("invoice (2).txt"));
+    assert!(third.is_file());
+
+    cells.close().await;
     actor.shutdown().await?;
+    std::fs::remove_dir_all(workspace)?;
+    std::fs::remove_dir_all(first.parent().unwrap())?;
     Ok(())
 }
 
@@ -499,30 +549,41 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     assert!(blocked.requests().is_empty());
 
     // A page can still take itself there: refused to later commands, then reset.
-    let swept = run(&repl, "js('location.href = ' + json.dumps(bad)); wait(1)").await;
+    let swept = run(
+        &repl,
+        "js('setTimeout(() => { location.href = ' + json.dumps(bad) + ' }, 300)'); wait(1)",
+    )
+    .await;
     assert!(
         swept.notices[0].starts_with(&format!("[{refusal}. Tab ")),
         "{swept:?}"
     );
     assert!(swept.notices[0].ends_with("browser-use navigated that tab to about:blank]"));
     assert_eq!(actor.page_state().await?.url, "about:blank");
-    let hop = run(
-        &repl,
-        &format!(
-            "goto_url({:?}); wait(1); print(js('document.title'))",
-            open.other_site("/hop")
+    // A redirect is refused as it lands, whatever the tab showed before and whatever the cell does next.
+    let (hop, start) = (open.other_site("/hop"), open.other_site("/"));
+    for code in [
+        format!("goto_url({hop:?}); print(js('document.title'))"),
+        format!("goto_url({hop:?})"),
+        format!(
+            "goto_url({start:?}); wait_for_load(); goto_url({hop:?}); print(js('document.title'))"
         ),
-    )
-    .await;
-    assert!(
-        hop.failed
-            && hop
-                .output
-                .contains(&format!("PermissionError: {refusal}. Tab ")),
-        "{}",
-        hop.output
-    );
-    assert!(!hop.output.contains("secret"), "{}", hop.output);
+        format!("goto_url({start:?}); wait_for_load(); goto_url({hop:?})"),
+        format!("new_tab({hop:?}); print(js('document.title'))"),
+        format!("switch_tab(cdp('Target.createTarget', url={hop:?})['targetId']); print(js('document.title'))"),
+    ] {
+        for _ in 0..3 {
+            let hop = run(&repl, &code).await;
+            assert!(!hop.output.contains("secret"), "{code}: {}", hop.output);
+            let said = format!("{} {}", hop.output, hop.notices.join(" "));
+            assert!(
+                said.contains(&format!("{refusal}. Tab "))
+                    && said.contains("browser-use navigated that tab to about:blank"),
+                "{code}: {said}"
+            );
+            assert_eq!(actor.page_state().await?.url, "about:blank", "{code}");
+        }
+    }
 
     // The policy in force now, not the one the cell started with.
     actor.set_policy(BrowserUrlPolicy::default()).await?;
@@ -693,7 +754,7 @@ async fn an_attached_browser_keeps_its_own_tabs_and_survives_a_dropped_connectio
 
     // Its dialogs are ours as well, also between two calls.
     ok(&repl, "js(\"setTimeout(() => alert('ours'), 100)\")").await;
-    repl.yield_browser();
+    actor.hold_dialogs(false);
     let mut notices = Vec::new();
     for _ in 0..50 {
         notices.extend(actor.take_notices().await?);
@@ -720,6 +781,38 @@ async fn an_attached_browser_keeps_its_own_tabs_and_survives_a_dropped_connectio
 
     actor.shutdown().await?;
     assert_eq!(person.page_state().await?.title, "bank", "still running");
+    person.shutdown().await?;
+    Ok(())
+}
+
+/// The person's own dialog, open since before the first cell: only a cell may answer it.
+#[tokio::test]
+async fn a_cell_answers_a_dialog_in_a_tab_of_somebody_elses_browser() -> Result<()> {
+    let person = ActorHandle::spawn();
+    person.hold_dialogs(true);
+    let page = "data:text/html,<title>-</title><script>setTimeout(()=>{document.title='kept:'+confirm('Discard?')},3000)</script>";
+    person.navigate(page.into(), false).await?;
+    std::env::set_var(
+        "BROWSER_USE_CDP_URL",
+        person.debug_target(true).await?.websocket_url,
+    );
+    let actor = ActorHandle::spawn();
+    actor.debug_target(false).await?;
+    std::env::remove_var("BROWSER_USE_CDP_URL");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let began = Instant::now();
+    let asked = ok(&repl, "print(page_info())").await;
+    assert!(asked.contains("'message': 'Discard?'"), "{asked}");
+    let answered = ok(
+        &repl,
+        "_ = cdp('Page.handleJavaScriptDialog', accept=False); print(js('document.title'))",
+    )
+    .await;
+    assert_eq!(answered, "kept:false\n");
+    assert!(began.elapsed() < Duration::from_secs(8));
+    actor.shutdown().await?;
     person.shutdown().await?;
     Ok(())
 }
@@ -754,6 +847,17 @@ async fn sessions_reattach_and_only_the_current_tab_reports_network() -> Result<
         crashed.output
     );
     assert_eq!(ok(&repl, "_ = goto_url('data:text/html,<title>alive</title>'); wait_for_load(); print(js('document.title'))").await, "alive\n");
+
+    // Another tool has brought the crashed tab back already: nothing is left to say about it.
+    ok(
+        &repl,
+        "try: cdp('Page.crash', _response_timeout=1)\nexcept Exception: pass\nwait(0.5)",
+    )
+    .await;
+    actor
+        .navigate("data:text/html,<title>back</title>".into(), false)
+        .await?;
+    assert_eq!(ok(&repl, "print(js('document.title'))").await, "back\n");
     actor.shutdown().await?;
     Ok(())
 }

@@ -41,8 +41,10 @@ mod ax_tree;
 mod capture;
 mod discovery;
 mod dom;
+mod downloads;
 mod element_info;
 mod geometry;
+mod identity;
 mod input;
 mod keys;
 mod navigation;
@@ -58,6 +60,7 @@ use geometry::Rect;
 use keys::{editing_command_events, plan_key_press, KeyEvent, KeyPhase};
 use page_events::PageEvents;
 
+pub use downloads::Downloads;
 pub use input::TypeOutcome;
 pub use navigation::require_full_url;
 pub use page_events::DialogSwitch;
@@ -415,11 +418,24 @@ impl BrowserSession {
     /// traced into its engine.
     async fn driven(&self, page: Page) -> BrowserPage {
         if self.focus_emulation {
-            if let Err(err) = page
-                .execute(SetFocusEmulationEnabledParams::new(true))
-                .await
+            let emulated = page.clone();
+            let emulate = async move {
+                if let Err(err) = emulated
+                    .execute(SetFocusEmulationEnabledParams::new(true))
+                    .await
+                {
+                    tracing::warn!(%err, "focus emulation unavailable; typing into an unfocused page may be dropped");
+                }
+            };
+            // A page frozen by a dialog takes it once somebody has answered.
+            if self
+                .dialog_switch()
+                .open()
+                .contains_key(page.target_id().inner())
             {
-                tracing::warn!(%err, "focus emulation unavailable; typing into an unfocused page may be dropped");
+                tokio::spawn(emulate);
+            } else {
+                emulate.await;
             }
         }
         self.wrap(page)
@@ -585,7 +601,10 @@ impl BrowserSession {
 
     /// Dialogs are accepted as they open unless this is turned off.
     pub fn dialog_switch(&self) -> DialogSwitch {
-        DialogSwitch(self.events.clone())
+        DialogSwitch {
+            events: self.events.clone(),
+            browser: Arc::downgrade(&self.browser),
+        }
     }
 
     /// Returns metadata for all open pages.

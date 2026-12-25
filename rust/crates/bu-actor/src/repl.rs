@@ -1,12 +1,16 @@
 //! Sharing the browser and its active tab with the Python REPL, which has its own connection.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, PoisonError, RwLock,
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
 };
 
 use anyhow::{anyhow, Result};
-use bu_cdp::{BrowserKind, BrowserLaunchOptions, BrowserPage, DialogSwitch, UrlPolicy};
+use bu_cdp::{
+    BrowserKind, BrowserLaunchOptions, BrowserPage, BrowserSession, DialogSwitch, Downloads,
+    UrlPolicy,
+};
+use serde_json::Value;
 
 use crate::{ActorHandle, BrowserActor, Command};
 
@@ -14,15 +18,27 @@ use crate::{ActorHandle, BrowserActor, Command};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Shared {
     policy: Arc<RwLock<UrlPolicy>>,
-    page_changed: Arc<AtomicBool>,
-    dialogs: Arc<Mutex<Dialogs>>,
+    browser: Arc<Mutex<InUse>>,
 }
 
+/// The browser in use, and who answers its dialogs.
 #[derive(Debug, Default)]
-struct Dialogs {
+struct InUse {
+    /// A cell wants to answer them.
     held: bool,
-    /// Of the browser in use.
-    switch: Option<DialogSwitch>,
+    /// Tools at work that need them accepted, whatever a cell wants.
+    tools: usize,
+    dialogs: Option<DialogSwitch>,
+    /// Where it saves files, if it was launched here.
+    downloads: Option<Downloads>,
+}
+
+impl InUse {
+    fn apply(&self) {
+        if let Some(dialogs) = &self.dialogs {
+            dialogs.accept(!self.held || self.tools > 0);
+        }
+    }
 }
 
 impl Shared {
@@ -30,15 +46,28 @@ impl Shared {
         *self.policy.write().unwrap_or_else(PoisonError::into_inner) = policy.clone();
     }
 
-    pub fn take_page_changed(&self) -> bool {
-        self.page_changed.swap(false, Ordering::SeqCst)
+    /// Applies the choice in force to a browser that was just launched, and later ones to it.
+    pub fn watch(&self, session: &BrowserSession, downloads: Option<Downloads>) {
+        let mut browser = self.browser();
+        browser.dialogs = Some(session.dialog_switch());
+        browser.downloads = downloads;
+        browser.apply();
     }
 
-    /// Applies the choice in force to a browser that was just launched, and later ones to it.
-    pub fn watch_dialogs(&self, switch: DialogSwitch) {
-        let mut dialogs = self.dialogs.lock().unwrap_or_else(PoisonError::into_inner);
-        switch.accept(!dialogs.held);
-        dialogs.switch = Some(switch);
+    fn browser(&self) -> MutexGuard<'_, InUse> {
+        self.browser.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A tool at work on the browser. Dialogs are accepted until it is dropped.
+#[derive(Debug)]
+pub struct Driving(Shared);
+
+impl Drop for Driving {
+    fn drop(&mut self) {
+        let mut browser = self.0.browser();
+        browser.tools -= 1;
+        browser.apply();
     }
 }
 
@@ -52,6 +81,8 @@ pub struct DebugTarget {
     pub browser: BrowserKind,
     /// Whether to emulate focus in the tabs driven.
     pub focus_emulation: bool,
+    /// What to say about a browser that this one replaced, if that has not been said yet.
+    pub lost: Option<&'static str>,
 }
 
 impl ActorHandle {
@@ -89,27 +120,48 @@ impl ActorHandle {
     /// as they open; letting go accepts one still open. Does not queue: a dialog can be what the
     /// running command is waiting for.
     pub fn hold_dialogs(&self, held: bool) {
-        let dialogs = &self.shared.dialogs;
-        let mut dialogs = dialogs.lock().unwrap_or_else(PoisonError::into_inner);
-        dialogs.held = held;
-        if let Some(switch) = &dialogs.switch {
-            switch.accept(!held);
+        let mut browser = self.shared.browser();
+        browser.held = held;
+        browser.apply();
+    }
+
+    /// Takes the dialogs from whoever holds them, for a tool that is about to drive the browser. Who
+    /// asks to hold them meanwhile gets them when it is done.
+    pub fn drive(&self) -> Driving {
+        let mut browser = self.shared.browser();
+        browser.held = false;
+        browser.tools += 1;
+        browser.apply();
+        Driving(self.shared.clone())
+    }
+
+    /// The JavaScript dialogs open now, by target id: what `Page.javascriptDialogOpening` said.
+    pub fn open_dialogs(&self) -> HashMap<String, Value> {
+        let browser = self.shared.browser();
+        let dialogs = browser.dialogs.as_ref();
+        dialogs.map(DialogSwitch::open).unwrap_or_default()
+    }
+
+    /// Answers the dialog of a tab, for a client that attached to the tab too late to do it. False
+    /// when there is none. Does not queue.
+    pub async fn answer_dialog(&self, target: &str, accept: bool, text: Option<String>) -> bool {
+        let dialogs = self.shared.browser().dialogs.clone();
+        match dialogs {
+            Some(dialogs) => dialogs.answer(target, accept, text).await,
+            None => false,
         }
     }
 
     /// The REPL opened this tab, so its dialogs are ours, also in someone else's browser.
     pub fn opened_tab(&self, target_id: &str) {
-        let dialogs = &self.shared.dialogs;
-        let dialogs = dialogs.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(switch) = &dialogs.switch {
-            switch.add_tab(target_id);
+        if let Some(dialogs) = &self.shared.browser().dialogs {
+            dialogs.add_tab(target_id);
         }
     }
 
-    /// Tells the actor that somebody else acted on the page, so an element index from an earlier
-    /// snapshot is looked up again instead of hitting an old node.
-    pub fn mark_page_changed(&self) {
-        self.shared.page_changed.store(true, Ordering::SeqCst);
+    /// Where the browser saves files. `None` in one that somebody else started.
+    pub fn downloads(&self) -> Option<Downloads> {
+        self.shared.browser().downloads.clone()
     }
 }
 
@@ -137,6 +189,7 @@ impl BrowserActor {
             target_id: page.as_ref().map(BrowserPage::target_id),
             browser: session.kind(),
             focus_emulation: session.emulates_focus(),
+            lost: self.lost.take(),
         })
     }
 
@@ -155,11 +208,9 @@ impl BrowserActor {
         let active = self.page.as_ref().map(BrowserPage::target_id);
         if active.as_ref().is_some_and(|tab| closed.contains(tab)) {
             self.page = None;
-            self.selector_cache.clear();
         }
         if let Some(target_id) = target_id.filter(|tab| Some(tab) != active.as_ref()) {
             self.page = Some(session.page_by_target(&target_id).await?);
-            self.selector_cache.clear();
         }
         if let Some(page) = &self.page {
             if navigated.contains(&page.target_id()) {

@@ -43,6 +43,8 @@ struct Shared {
     /// Open dialogs that are not ours, by target id.
     theirs: Mutex<HashMap<String, String>>,
     accept_dialogs: watch::Sender<bool>,
+    /// Every open dialog, by target id, with the session that heard of it and so can answer it.
+    dialogs: Mutex<HashMap<String, (SessionId, Value)>>,
 }
 
 /// Lines for the next tool result, oldest first, each with how often it came in a row.
@@ -64,6 +66,7 @@ impl PageEvents {
             driven: Mutex::default(),
             theirs: Mutex::default(),
             accept_dialogs: watch::Sender::new(true),
+            dialogs: Mutex::default(),
         }))
     }
 
@@ -180,7 +183,8 @@ impl PageEvents {
                     self.note(line.clone());
                     let (events, browser) = (self.clone(), browser.clone());
                     tokio::spawn(async move {
-                        if !accept(browser, session_id, &dialog).await {
+                        let text = dialog["defaultPrompt"].as_str().unwrap_or_default();
+                        if !answer(browser, session_id, true, Some(text.to_owned())).await {
                             // Someone else answered it first.
                             events.unnote(&line);
                         }
@@ -198,6 +202,10 @@ impl PageEvents {
         let mut message: Value = serde_json::from_str(&event.message).unwrap_or_default();
         let target_id = message["targetId"].as_str().unwrap_or_default().to_owned();
         let params = message["params"].take();
+        if message["method"] == "Page.javascriptDialogOpening" {
+            let known = (event.session_id.clone(), params.clone());
+            lock(&self.0.dialogs).insert(target_id.clone(), known);
+        }
         match message["method"].as_str() {
             Some("Page.javascriptDialogOpening") if self.is_ours(&target_id) => {
                 open.insert(event.session_id.clone(), params);
@@ -209,6 +217,7 @@ impl PageEvents {
             Some("Page.javascriptDialogClosed") => {
                 open.remove(&event.session_id);
                 lock(&self.0.theirs).remove(&target_id);
+                lock(&self.0.dialogs).remove(&target_id);
             }
             Some("Network.loadingFailed")
                 if params["type"] == "Document" && params["canceled"] != true =>
@@ -221,18 +230,18 @@ impl PageEvents {
     }
 }
 
-async fn accept(browser: Weak<SharedBrowser>, session_id: SessionId, dialog: &Value) -> bool {
+async fn answer(
+    browser: Weak<SharedBrowser>,
+    session_id: SessionId,
+    accept: bool,
+    prompt_text: Option<String>,
+) -> bool {
     let Some(browser) = browser.upgrade() else {
         return false;
     };
     let answer = HandleJavaScriptDialogParams {
-        accept: true,
-        prompt_text: Some(
-            dialog["defaultPrompt"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        ),
+        accept,
+        prompt_text,
     };
     let sent = async {
         let browser = browser.lock().await;
@@ -260,19 +269,42 @@ fn dialog_line(dialog: &Value) -> String {
     format!("[dialog {kind}] {text} (accepted)")
 }
 
-/// Whether a session answers JavaScript dialogs itself. Usable while its page is frozen.
+/// A session's JavaScript dialogs, and whether it answers them itself. Usable while a page is frozen.
 #[derive(Debug, Clone)]
-pub struct DialogSwitch(pub(crate) PageEvents);
+pub struct DialogSwitch {
+    pub(crate) events: PageEvents,
+    pub(crate) browser: Weak<SharedBrowser>,
+}
 
 impl DialogSwitch {
     /// Off leaves dialogs open for someone else to answer; on accepts one still open.
     pub fn accept(&self, on: bool) {
-        self.0.accept_dialogs(on);
+        self.events.accept_dialogs(on);
+    }
+
+    /// The dialogs open now, by the target id of their page: what `Page.javascriptDialogOpening`
+    /// said of each.
+    pub fn open(&self) -> HashMap<String, Value> {
+        let dialogs = lock(&self.events.0.dialogs);
+        dialogs
+            .iter()
+            .map(|(id, (_, dialog))| (id.clone(), dialog.clone()))
+            .collect()
+    }
+
+    /// Answers the dialog of a page for a client that attached after it opened, which cannot.
+    /// False when there is none.
+    pub async fn answer(&self, target_id: &str, accept: bool, prompt_text: Option<String>) -> bool {
+        let dialog = lock(&self.events.0.dialogs).remove(target_id);
+        match dialog {
+            Some((session, _)) => answer(self.browser.clone(), session, accept, prompt_text).await,
+            None => false,
+        }
     }
 
     /// Counts a tab that another client of ours opened as ours.
     pub fn add_tab(&self, target_id: &str) {
-        self.0.add_page(target_id);
+        self.events.add_page(target_id);
     }
 }
 

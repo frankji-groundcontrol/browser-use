@@ -4,10 +4,8 @@ use serde_json::{json, Value};
 
 use crate::{
     cdp::Signal,
-    downloads,
     host::{Host, State, Tab},
     tabs::is_blank,
-    Failure,
 };
 
 const MAX_EVENTS: usize = 500;
@@ -33,7 +31,7 @@ impl Host {
         let tab = session
             .as_ref()
             .and_then(|s| state.sessions.get(s).cloned());
-        let mut keep = session.is_some();
+        let keep = session.is_some();
         match method.as_str() {
             "Target.targetCreated" | "Target.targetInfoChanged" => {
                 let info = params["targetInfo"].clone();
@@ -77,8 +75,9 @@ impl Host {
                     if tab.session.as_ref() == Some(&session) {
                         // Attached again on the next command.
                         *tab = Tab {
-                            ours: tab.ours,
-                            ..Tab::default()
+                            session: None,
+                            dialog: None,
+                            ..*tab
                         };
                     }
                 }
@@ -95,29 +94,11 @@ impl Host {
                 }
             }
             "Page.frameNavigated" if params["frame"]["parentId"].is_null() => {
-                state.navigated.extend(tab);
-            }
-            "Browser.downloadWillBegin" => {
-                keep = true;
-                let (guid, name) = (id(&params["guid"]), id(&params["suggestedFilename"]));
-                state.started.push(name.clone());
-                state.downloads.insert(guid, name);
-            }
-            "Browser.downloadProgress" => {
-                keep = true;
-                let guid = id(&params["guid"]);
-                match params["state"].as_str() {
-                    Some("completed") => {
-                        if let Some(name) = state.downloads.remove(&guid) {
-                            if let Err(error) = downloads::finish(&self.downloads_dir, &guid, &name)
-                            {
-                                tracing::warn!(%error, "a download keeps its temporary name");
-                            }
-                        }
-                    }
-                    Some("canceled") => drop(state.downloads.remove(&guid)),
-                    _ => {}
+                if tab.is_some() && tab == state.current {
+                    // It crashed, and another tool has brought it back since.
+                    state.gone = None;
                 }
+                state.navigated.extend(tab);
             }
             _ => {}
         }
@@ -138,24 +119,5 @@ impl Host {
         if new && self.check(&url).is_ok() {
             state.visited.push(url);
         }
-    }
-
-    pub(crate) fn list_downloads(&self) -> Result<Value, Failure> {
-        let unfinished: Vec<String> = self.state().downloads.keys().cloned().collect();
-        let mut files: Vec<_> = std::fs::read_dir(&self.downloads_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|file| {
-                let name = file.file_name().to_string_lossy().into_owned();
-                let done = !name.ends_with(".crdownload") && !unfinished.contains(&name);
-                Some((name, file.metadata().ok()?.len(), file.path())).filter(|_| done)
-            })
-            .collect();
-        files.sort();
-        Ok(files
-            .into_iter()
-            .map(|(name, size, path)| json!({ "name": name, "size": size, "path": path }))
-            .collect())
     }
 }

@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHal
 
 use crate::BrowserUseMcpServer;
 
-fn server(budget: Duration) -> BrowserUseMcpServer {
+pub(crate) fn server(budget: Duration) -> BrowserUseMcpServer {
     let mut server = BrowserUseMcpServer::new();
     server.exec.budget = budget;
     server
@@ -188,6 +188,18 @@ async fn cells_and_agent_runs_exclude_each_other() {
     );
     drop(free);
     assert_eq!(run(&server, "print('ran')").await.0[0], "ran\n");
+}
+
+/// The interpreter lock is held, so the worker cannot even say what runs.
+#[tokio::test]
+async fn a_worker_too_busy_to_answer_is_not_called_idle() {
+    let server = server(Duration::from_millis(300));
+    let code = "import re; re.match('(a+)+$', 'a' * 60 + 'b')";
+    run(&server, code).await;
+    let (blocks, _) = run(&server, "").await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(blocks[0].starts_with("Still running after"), "{blocks:?}");
+    server.exec.stop().await;
 }
 
 /// A client speaking JSON-RPC lines to the real server loop.

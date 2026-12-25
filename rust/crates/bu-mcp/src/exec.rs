@@ -97,7 +97,7 @@ impl Exec {
                 "" => "(no output)".to_owned(),
                 output => output.to_owned(),
             });
-        } else if outcome.earlier.is_empty() {
+        } else if outcome.earlier.is_empty() && !outcome.still_running {
             blocks.push(
                 "Nothing is running: every earlier browser_exec has ended and returned all of its output.".into(),
             );
@@ -140,10 +140,6 @@ impl Exec {
         free.filter(|_| !self.repl.is_running()).ok_or_else(|| {
             error("Not run: browser_exec code is still running in this browser. Call browser_exec with code \"\" to wait for it, or browser_close_all to stop it, then call again.".into())
         })
-    }
-
-    pub fn yield_browser(&self) {
-        self.repl.yield_browser();
     }
 
     pub async fn stop(&self) {

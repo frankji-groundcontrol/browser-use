@@ -22,6 +22,8 @@ use tokio::time::{timeout, Duration};
 
 #[cfg(feature = "live-chrome")]
 mod capture;
+#[cfg(feature = "live-chrome")]
+mod cells;
 #[path = "extract_tests.rs"]
 mod extract_tests;
 #[cfg(feature = "live-chrome")]

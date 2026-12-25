@@ -1,4 +1,4 @@
-# `chromiumoxide` 0.7.0 is vendored with three fixes
+# `chromiumoxide` 0.7.0 is vendored with four fixes
 
 Status: open
 Found: 2026-12-25
@@ -15,6 +15,8 @@ marked "vendored change":
 3. A navigation that no document follows (a refused URL, a download, a move within the
    page) never resolved, and held back the next one in its tab for 30 s. So did one
    whose caller had given up. Both are now dropped at once.
+4. A page whose setup took over 30 s was closed: that popup while its dialog waits
+   for a Python cell's answer. The setup now starts over.
 
 All have to be made inside the crate. Releases 0.8.0, 0.9.0 and 0.9.1 exist; whether
 they contain any of the fixes was not checked.
@@ -23,6 +25,7 @@ they contain any of the fixes was not checked.
 
 Move the workspace to the newest `chromiumoxide`, delete `rust/vendor`, and run
 `half_an_emoji_in_the_page_does_not_break_reading_it`,
-`a_dialog_in_a_popup_does_not_freeze_the_tools` and the `navigation` tests in `bu-mcp`,
+`a_dialog_in_a_popup_does_not_freeze_the_tools`,
+`a_popups_own_dialog_waits_for_the_cells_answer` and the `navigation` tests in `bu-mcp`,
 and `a_download_or_a_silent_server_is_no_page_and_spares_the_next_one` in `bu-cdp`. If
 one fails, offer that fix upstream and keep only its part of the copy.

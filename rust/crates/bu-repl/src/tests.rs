@@ -196,6 +196,50 @@ async fn long_output_is_cut_and_kept_on_disk() {
     let mode = std::fs::metadata(path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     std::fs::remove_file(path).unwrap();
+
+    let code = "for i in range(4000): print('row', i)\nraise ValueError('the real problem')";
+    let failed = run(&repl, code).await;
+    let (head, rest) = failed
+        .output
+        .split_once("\n[Truncated. Full captured output: ")
+        .expect("the cut is announced");
+    assert_eq!(head.chars().count(), 12_000);
+    let (path, error) = rest.split_once("]\n").expect("the error follows the path");
+    assert!(
+        failed.failed
+            && error.starts_with("Traceback ")
+            && error.ends_with("ValueError: the real problem\n"),
+        "{error}"
+    );
+    std::fs::remove_file(path).unwrap();
+    let huge = run(&repl, "raise ValueError('x' * 50_000 + 'end')")
+        .await
+        .output;
+    let (_, rest) = huge.split_once("captured output: ").unwrap();
+    let (path, error) = rest.split_once("]\n").unwrap();
+    assert!(error.len() < 5_000 && error.ends_with("end\n"), "{error}");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn exit_leaves_the_next_cells_a_standard_input() {
+    let repl = repl(Mode::Mcp);
+    assert!(run(&repl, "exit()").await.output.contains("SystemExit"));
+    let help = run(&repl, "help(new_tab)").await;
+    assert!(
+        !help.failed && help.output.contains("Open a tab"),
+        "{}",
+        help.output
+    );
+    let input = run(&repl, "input()").await.output;
+    assert!(input.contains("EOFError"), "{input}");
+}
+
+/// `browser_close_all` forgets the browser under a sweep that is on its way: no tab may count as
+/// ours then, or it blanks the tabs of the person whose browser it was.
+#[tokio::test]
+async fn no_tab_is_ours_while_the_browser_is_unknown() {
+    assert!(!crate::host::Host::new(ActorHandle::spawn(), None).own());
 }
 
 #[tokio::test]

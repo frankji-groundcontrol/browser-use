@@ -18,8 +18,8 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-core` | The `browser-use-rs` binary (`--mcp` entry). | [07](07-mcp-integration.md) |
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
-| `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `page_events.rs` (dialogs, failed loads), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`dialogs.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `page_events.rs` (dialogs, failed loads), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -38,9 +38,11 @@ The Rust design instead funnels **every** browser operation through one
 within-process race where rmcp spawns a task per request — no two commands ever
 touch Chromium concurrently. Two robustness properties fall out:
 
-- **Stable-`backendNodeId` click cache** — the selector map is keyed by CDP
-  backend node id, so a click resolves the same element even if the DOM reorders
-  between `get_state` and `click` (no TOCTOU wrong-click).
+- **Stable element indexes** — the actor remembers which `backendNodeId` each index
+  of a snapshot meant, per document (loader id). Within that document an index hits
+  the same element or fails with "call browser_get_state again", whatever the page,
+  a cell or an earlier click changed in between (no TOCTOU wrong-click). A document
+  without a snapshot is numbered on demand.
 - **Per-command 90 s timeout** — a wedged renderer (e.g. an `onclick` that spins
   forever) is dropped and the actor survives; a later command still responds.
   Overridable via `BROWSER_USE_COMMAND_TIMEOUT_MS`.
@@ -58,7 +60,6 @@ worker leaves the browser alone, and variables survive a browser relaunch.
 
 - **One tab.** Before a cell's first browser command the REPL takes the actor's
   active tab; after `new_tab`, `switch_tab` or `close_tab` the actor follows it.
-  Any cell command invalidates the actor's element indexes.
 - **50 s replies.** A cell runs on its own thread. If its call ends first it keeps
   running, and later calls return the rest. Only `browser_close_all` or the end
   of the server stops it, with everything it started.
@@ -68,9 +69,11 @@ worker leaves the browser alone, and variables survive a browser relaunch.
 - **Environment.** The child gets an allowlist: no keys, no `BROWSER_USE_CDP_URL`.
   This keeps secrets out of printed output; it is not a sandbox.
 - **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
-  are checked first. A page that navigates itself (script, redirect, link) can
-  load briefly: the next command is refused and the tab is reset to `about:blank`
-  after the cell. A tab in an attached browser that we did not open is refused but
+  are checked first. Around every other command the tab's own frame tree is, because
+  the browser's record of the URL lags behind a navigation: the result of a command
+  that ended up on a disallowed page is withheld. A page that navigates itself
+  (script, redirect, link) can still load briefly until its tab is reset to
+  `about:blank`. A tab in an attached browser that we did not open is refused but
   never reset. Python's own network access is not restricted.
 
 ## JavaScript dialogs
@@ -82,8 +85,12 @@ drives the browser owns its dialogs:
   (a prompt with its default text), and the next result reports what it said.
 - Once a cell runs, dialogs stay open. The cell is told within seconds and answers
   with `cdp("Page.handleJavaScriptDialog", accept=...)`, in that cell or a later one.
-- Calling another browser tool, or stopping the worker, hands them back and accepts
-  one that is still open.
+  Chrome lets only a client answer that was attached when the dialog opened, so for a
+  popup's own dialog, or one from before the cell, the actor's connection does it. A
+  dialog in a tab that is not current is named, with its tab, in the reply.
+- Calling another browser tool, even while a cell still runs, or stopping the worker
+  hands them back and accepts one that is still open. A cell that starts while the
+  tool is at work gets them when it is done.
 
 In an attached browser the tabs we opened, and their popups, stay ours. In a tab the
 user opened a dialog is ours only while a `browser_*` command acts on that tab, its
@@ -108,10 +115,19 @@ earlier snapshot of the same page (`dom.rs`, `is_secret_field`). `browser_get_st
 shows neither their value nor any text derived from it: the shadow text of the field,
 the label around it, the option a `<select>` shows, or a computed name that quotes it.
 
+## Downloads
+
+A browser launched here saves every file to one private directory of the server, set at
+launch on the actor's connection: Chrome would go back to the user's `~/Downloads` when
+the connection that set it closes, so cells may not set another. The next reply of any
+tool, or the cell's own, says `[download saved: <path>]`, or that one is still running.
+An agent's workspace shows the directory as `downloads/`. An attached browser keeps its
+own settings and its downloads are not reported.
+
 ## Vendored `chromiumoxide`
 
 [`rust/vendor/chromiumoxide`](../../rust/vendor/chromiumoxide) is the published
-0.7.0 with three fixes inside the crate; its `Cargo.toml` explains them. See the
+0.7.0 with four fixes inside the crate; its `Cargo.toml` explains them. See the
 [follow-up](../issues/2026-12-25-vendored-chromiumoxide.md).
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))

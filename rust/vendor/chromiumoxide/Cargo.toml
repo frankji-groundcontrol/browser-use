@@ -8,7 +8,9 @@
 #    caller that gave up). Each held back the next navigation of its tab for 30 s.
 #    Handler::on_navigation_response answers at once, and FrameManager::retain_navigations forgets
 #    them.
-# Remove this copy once a release handles all three.
+# 4. A page whose setup takes over 30 s was closed, such as that popup while its dialog waits for an
+#    answer, or a frozen tab of the browser's owner. Target::on_initialization_failed starts over.
+# Remove this copy once a release handles all four.
 
 [package]
 edition = "2021"
