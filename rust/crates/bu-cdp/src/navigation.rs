@@ -6,7 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use chromiumoxide::{
     cdp::browser_protocol::page::{
         EventFrameNavigated, EventNavigatedWithinDocument, GetNavigationHistoryParams,
-        StopLoadingParams,
+        GetNavigationHistoryReturns, StopLoadingParams,
     },
     Command, Method,
 };
@@ -134,6 +134,12 @@ impl BrowserPage {
         let answer = answer
             .with_context(|| format!("failed to navigate to {url}"))?
             .result;
+        if answer["errorText"] == "net::ERR_ABORTED" {
+            let tab = self.page.target_id().inner();
+            if let Some(refusal) = self.guard.take(tab, answer["loaderId"].as_str()) {
+                bail!("navigation blocked by security policy: {refusal}");
+            }
+        }
         match answer["errorText"].as_str() {
             Some("net::ERR_ABORTED") if answer["isDownload"] == true => bail!(
                 "{url} is a file, not a page: its download has started, and the tab still shows \
@@ -191,13 +197,22 @@ impl BrowserPage {
         Ok(())
     }
 
+    /// The page that going back leads to, if there is one.
+    pub async fn previous_url(&self) -> Result<Option<String>> {
+        let history = self.history().await?;
+        let previous = usize::try_from(history.current_index - 1).ok();
+        let previous = previous.and_then(|at| history.entries.get(at));
+        Ok(previous.map(|entry| entry.url.clone()))
+    }
+
     async fn history_index(&self) -> Result<i64> {
-        let history = self
-            .page
-            .execute(GetNavigationHistoryParams::default())
-            .await
-            .context("failed to read the tab's history")?;
-        Ok(history.current_index)
+        Ok(self.history().await?.current_index)
+    }
+
+    async fn history(&self) -> Result<GetNavigationHistoryReturns> {
+        let history = self.page.execute(GetNavigationHistoryParams::default());
+        let history = history.await.context("failed to read the tab's history")?;
+        Ok(history.result)
     }
 }
 

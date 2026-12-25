@@ -1,9 +1,11 @@
 //! What a second DevTools client on the same browser (the Python REPL) needs from a session.
 
-use anyhow::Result;
-use chromiumoxide::cdp::browser_protocol::target::TargetId;
+use std::sync::{Arc, Weak};
 
-use crate::{BrowserPage, BrowserSession};
+use anyhow::{Context, Result};
+use chromiumoxide::{cdp::browser_protocol::target::TargetId, page::Page};
+
+use crate::{page_events::SharedBrowser, BrowserPage, BrowserSession};
 
 /// Whose browser a session drives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +21,7 @@ pub enum BrowserKind {
 impl BrowserSession {
     /// The browser-level WebSocket. It can carry a token: never log or show it.
     pub async fn websocket_url(&self) -> String {
-        self.browser.lock().await.websocket_address().clone()
+        self.browser.read().await.websocket_address().clone()
     }
 
     /// Whose browser this is.
@@ -38,19 +40,9 @@ impl BrowserSession {
 
     /// The page with exactly this target id, waiting for one another client just opened.
     pub async fn page_by_target(&self, target_id: &str) -> Result<BrowserPage> {
-        for _ in 0..80 {
-            let page = self
-                .browser
-                .lock()
-                .await
-                .get_page(TargetId::from(target_id.to_owned()))
-                .await;
-            if let Ok(page) = page {
-                return Ok(self.driven(page).await);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        anyhow::bail!("tab {target_id} did not become available")
+        let page = page_of(&Arc::downgrade(&self.browser), target_id).await;
+        let page = page.with_context(|| format!("tab {target_id} did not become available"))?;
+        Ok(self.driven(page).await)
     }
 
     /// Drops the memory of sensitive fields of a tab that shows a new document, as
@@ -61,6 +53,19 @@ impl BrowserSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(target_id);
     }
+}
+
+/// Waits up to 2 s for a tab that another client just opened.
+pub(crate) async fn page_of(browser: &Weak<SharedBrowser>, target_id: &str) -> Option<Page> {
+    for _ in 0..80 {
+        let id = TargetId::from(target_id.to_owned());
+        let page = browser.upgrade()?.read().await.get_page(id).await;
+        if let Ok(page) = page {
+            return Some(page);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    None
 }
 
 impl BrowserPage {

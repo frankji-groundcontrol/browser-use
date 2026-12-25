@@ -192,8 +192,8 @@ pub(crate) fn instructions(exec: &Exec, policy: &BrowserUrlPolicy) -> String {
             rules.push("must not open IP addresses".into());
         }
         text.push_str(&format!(
-            "The browser {}. A page that takes itself elsewhere can load briefly before its tab is reset to about:blank; \
-             do not try to get around it.\n",
+            "The browser {}. A navigation that breaks this is blocked, and the tab keeps its page; do not try to get around \
+             it.\n",
             rules.join(" and ")
         ));
     }

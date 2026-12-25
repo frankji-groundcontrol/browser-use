@@ -19,7 +19,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`dialogs.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -69,10 +69,10 @@ worker leaves the browser alone, and variables survive a browser relaunch.
 - **Environment.** The child gets an allowlist: no keys, no `BROWSER_USE_CDP_URL`.
   This keeps secrets out of printed output; it is not a sandbox.
 - **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
-  are checked first. Around every other command the tab's own frame tree is, because
-  the browser's record of the URL lags behind a navigation: the result of a command
-  that ended up on a disallowed page is withheld. A page that navigates itself
-  (script, redirect, link) can still load briefly until its tab is reset to
+  are checked first, and the [navigation guard](#security-url-access-policy) refuses
+  what a page does by itself. Around every other command the tab's own frame tree is
+  checked, because the browser's record of the URL lags behind a navigation: the result
+  of a command that ended up on a disallowed page is withheld, and the tab is reset to
   `about:blank`. A tab in an attached browser that we did not open is refused but
   never reset. Python's own network access is not restricted.
 
@@ -233,8 +233,27 @@ of the file lists every form. The policy is sourced from `BROWSER_USE_ALLOWED_DO
 that run (restored after; agent runs serialized behind a mutex so concurrent runs
 can't corrupt the base policy).
 
-Enforcement covers **every** navigation and content path, not just the primary
-`navigate`: pre-check before navigating, post-redirect reset, new-tab targets,
+While the policy restricts anything, `bu-cdp/nav_guard.rs` has Chrome hold each request
+for a document (`Fetch.enable`) until the same rules have judged its URL. A forbidden
+page never gets a request, whether a link, a script, a form, a redirect, a popup, a cell
+or a tool asked for it, and neither does a download from a forbidden site. The tab keeps
+the page it had, and the reply says once `[blocked: <host> is not in allowed_domains
+(...). The browser did not load <url>]`; a `goto_url` or `browser_navigate` that ends
+this way fails with that text instead. Frames and subresources are not filtered. It costs
+one to two milliseconds per page.
+
+- **Whose tabs.** In a browser launched here all of them. In an attached one only those we
+  opened, so the user's own navigation is never held. A popup of our tab is guarded once
+  it is known, which is after its first request has left. After a lost connection to an
+  attached browser, tabs opened before it are no longer guarded.
+- **No deadlock.** A held page waits for its answer, so the answer waits for nothing: each
+  is a task of its own, and the browser handle is a read-write lock that only closing
+  takes for writing.
+- **What it cannot see.** A page that is prefetched, prerendered, restored from the
+  back/forward cache or served by its site's own service worker commits without a request.
+
+The checks after the fact catch those, on **every** navigation and content path:
+pre-check before navigating, post-redirect reset, new-tab targets,
 `guard_active_url` at every observation op (`get_state`/`get_html`/`screenshot`/
 `switch_tab`/`close_tab`/`list_sessions`/`page_state`/`go_back`) resetting a
 disallowed active page to `about:blank`, and `tabs()` filtering disallowed

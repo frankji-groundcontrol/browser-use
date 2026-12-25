@@ -59,7 +59,7 @@ async fn disable_security_environment_allows_cross_origin_requests() -> anyhow::
         .await?;
     let command_line = session
         .browser
-        .lock()
+        .read()
         .await
         .execute(
             chromiumoxide::cdp::browser_protocol::browser::GetBrowserCommandLineParams::default(),
@@ -95,7 +95,7 @@ async fn security_opt_in_never_changes_an_attached_browser() -> anyhow::Result<(
     );
     assert_eq!(page.evaluate_json(&expression).await?, false);
 
-    let websocket_url = owner.browser.lock().await.websocket_address().clone();
+    let websocket_url = owner.browser.read().await.websocket_address().clone();
     let attached = BrowserSession::launch_with_options(crate::BrowserLaunchOptions {
         disable_security: true,
         cdp_url: Some(websocket_url),
@@ -168,7 +168,7 @@ impl Drop for CdpProxy {
 
 async fn connection_check_detects_disconnect(clean_close: bool) -> anyhow::Result<()> {
     let owner = BrowserSession::launch_headless().await?;
-    let websocket_url = owner.browser.lock().await.websocket_address().clone();
+    let websocket_url = owner.browser.read().await.websocket_address().clone();
     let mut proxy = CdpProxy::start(&websocket_url).await?;
     let attached = BrowserSession::attach(&proxy.url).await?;
     assert!(attached.is_healthy());
@@ -210,7 +210,7 @@ async fn a_capture_does_not_switch_the_tab_a_user_is_looking_at() -> anyhow::Res
         .background(true)
         .build()
         .map_err(anyhow::Error::msg)?;
-    let background = owner.browser.lock().await.new_page(background).await?;
+    let background = owner.browser.read().await.new_page(background).await?;
     let target_id = background.target_id().inner().clone();
 
     let mut attached = BrowserSession::attach(&owner.websocket_url().await).await?;
@@ -244,7 +244,7 @@ async fn a_hidden_tab_is_shown_to_scroll_a_container_in_it() -> anyhow::Result<(
         .background(true)
         .build()
         .map_err(anyhow::Error::msg)?;
-    let background = owner.browser.lock().await.new_page(background).await?;
+    let background = owner.browser.read().await.new_page(background).await?;
     let mut attached = BrowserSession::attach(&owner.websocket_url().await).await?;
     // As in someone's own Chrome; see the capture test above.
     attached.focus_emulation = false;
@@ -430,7 +430,7 @@ async fn the_sandbox_is_dropped_only_when_chromium_cannot_start_with_it() -> any
             let command =
                 chromiumoxide::cdp::browser_protocol::browser::GetBrowserCommandLineParams::default(
                 );
-            let line = browser.lock().await.execute(command).await?;
+            let line = browser.read().await.execute(command).await?;
             anyhow::Ok(line.result.arguments)
         }
     };

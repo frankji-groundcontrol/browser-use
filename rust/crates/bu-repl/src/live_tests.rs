@@ -573,10 +573,16 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     );
     assert!(blocked.requests().is_empty());
 
-    // A page can still take itself there: refused to later commands, then reset.
+    // The browser asks nobody for a page from its back/forward cache: refused to later commands,
+    // then reset.
+    let start = open.other_site("/");
+    actor.set_policy(BrowserUrlPolicy::default()).await?;
+    let visit = format!("goto_url(bad); wait_for_load(); goto_url({start:?}); wait_for_load()");
+    ok(&repl, &visit).await;
+    actor.set_policy(allow("localhost")).await?;
     let swept = run(
         &repl,
-        "js('setTimeout(() => { location.href = ' + json.dumps(bad) + ' }, 300)'); wait(1)",
+        "js('setTimeout(() => history.back(), 300)'); wait(1)",
     )
     .await;
     assert!(
@@ -585,8 +591,9 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     );
     assert!(swept.notices[0].ends_with("browser-use navigated that tab to about:blank]"));
     assert_eq!(actor.page_state().await?.url, "about:blank");
-    // A redirect is refused as it lands, whatever the tab showed before and whatever the cell does next.
-    let (hop, start) = (open.other_site("/hop"), open.other_site("/"));
+    // A redirect never gets there, whatever the tab showed before and whatever the cell does next.
+    let hop = open.other_site("/hop");
+    let visits = blocked.requests().len();
     for code in [
         format!("goto_url({hop:?}); print(js('document.title'))"),
         format!("goto_url({hop:?})"),
@@ -599,16 +606,14 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     ] {
         for _ in 0..3 {
             let hop = run(&repl, &code).await;
-            assert!(!hop.output.contains("secret"), "{code}: {}", hop.output);
+            let shown = hop.output.lines().any(|line| line == "secret");
+            assert!(!shown, "{code}: {}", hop.output);
             let said = format!("{} {}", hop.output, hop.notices.join(" "));
-            assert!(
-                said.contains(&format!("{refusal}. Tab "))
-                    && said.contains("browser-use navigated that tab to about:blank"),
-                "{code}: {said}"
-            );
-            assert_eq!(actor.page_state().await?.url, "about:blank", "{code}");
+            let refused = format!("{refusal}. The browser did not load {target}");
+            assert_eq!(said.matches(&refused).count(), 1, "{code}: {said}");
         }
     }
+    assert_eq!(blocked.requests().len(), visits);
 
     // The policy in force now, not the one the cell started with.
     actor.set_policy(BrowserUrlPolicy::default()).await?;

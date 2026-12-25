@@ -56,7 +56,7 @@ impl Host {
             .await?;
         let tab = created["targetId"].as_str().unwrap_or_default().to_owned();
         self.state().tabs.entry(tab.clone()).or_default().ours = true;
-        self.actor.opened_tab(&tab);
+        self.actor.opened_tab(&tab).await;
         self.switch(cdp, &tab, self.own()).await?;
         self.tell_actor().await;
         Ok(tab)
