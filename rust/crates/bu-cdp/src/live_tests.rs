@@ -224,7 +224,9 @@ async fn attaching_uses_an_existing_browser_and_never_closes_it() -> anyhow::Res
     // Stands in for "my real Chrome, already logged in": a browser this code did
     // not launch. Attaching must drive it, and close() must leave it running --
     // killing the user's browser would take their session down with it.
-    let executable = default_executable(DetectionOptions::default())
+    // The same one the server would launch: an installed Chrome can need 10 s for its first start.
+    let executable = crate::find_playwright_chromium()
+        .map_or_else(|| default_executable(DetectionOptions::default()), Ok)
         .map_err(|error| anyhow::anyhow!("no Chromium available: {error}"))?;
     let port = {
         let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
