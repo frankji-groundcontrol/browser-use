@@ -147,7 +147,7 @@ impl Cdp {
         }
         match tokio::time::timeout(timeout, response).await {
             Ok(Ok(Ok(result))) => Ok(result),
-            Ok(Ok(Err(error))) => Err(Failure::Cdp(error)),
+            Ok(Ok(Err(error))) => Err(too_deep(method, &error).unwrap_or(Failure::Cdp(error))),
             Ok(Err(_)) => Err(Failure::Lost),
             Err(_) => Err(Failure::Timeout(format!(
                 "{method} timed out after {}s waiting for the browser",
@@ -155,6 +155,25 @@ impl Cdp {
             ))),
         }
     }
+}
+
+/// What to do when an answer nests deeper than [`parse`] reads (128 levels) or Chrome writes (300).
+fn too_deep(method: &str, error: &Value) -> Option<Failure> {
+    let why = error["message"].as_str()?;
+    let limits = ["recursion limit exceeded", "stack limit exceeded"];
+    if !limits.iter().any(|limit| why.contains(limit)) {
+        return None;
+    }
+    let instead = if method.starts_with("DOM.") {
+        "Read the page with js(...) or ask for a smaller depth. For every node, call cdp('DOM.enable'), then \
+         cdp('DOM.getFlattenedDocument', depth=-1, pierce=True): a flat list, each node with its parentId \
+         (a shadow root or a frame's document is inside its host)."
+    } else {
+        "Ask for less, or have the page return JSON.stringify(...) and json.loads() it."
+    };
+    Some(Failure::Runtime(format!(
+        "{method}: the answer is nested too deep to read. {instead}"
+    )))
 }
 
 impl Drop for Cdp {

@@ -476,6 +476,8 @@ fn printed_before_the_end(state: &StateDir, n: u64) -> String {
 #[cfg(all(test, feature = "live-chrome"))]
 mod app_link_tests;
 #[cfg(all(test, feature = "live-chrome"))]
+mod deep_tests;
+#[cfg(all(test, feature = "live-chrome"))]
 mod guard_tests;
 #[cfg(test)]
 mod helper_tests;
