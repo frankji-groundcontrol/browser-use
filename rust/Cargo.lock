@@ -642,7 +642,24 @@ dependencies = [
  "bu-agent",
  "bu-dom",
  "bu-llm",
+ "bu-repl",
  "rmcp",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "bu-repl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-tungstenite",
+ "base64",
+ "bu-actor",
+ "futures-util",
+ "libc",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",

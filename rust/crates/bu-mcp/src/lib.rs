@@ -22,7 +22,9 @@ use serde_json::{json, Map, Value};
 
 const SESSION_ID: &str = "default";
 
+mod exec;
 mod tools;
+use exec::Exec;
 pub use tools::low_level_tools;
 
 /// Minimal rmcp server implementation for the browser-use MCP surface.
@@ -33,14 +35,12 @@ pub struct BrowserUseMcpServer {
     // browser concurrently or interleave their scoped allowed_domains policy
     // save/restore (which would corrupt the base policy).
     agent_lock: Arc<tokio::sync::Mutex<()>>,
+    exec: Exec,
 }
 
 impl Default for BrowserUseMcpServer {
     fn default() -> Self {
-        Self {
-            actor: ActorHandle::spawn(),
-            agent_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
+        Self::with_actor(ActorHandle::spawn())
     }
 }
 
@@ -50,15 +50,20 @@ impl BrowserUseMcpServer {
         Self::default()
     }
 
+    fn with_actor(actor: ActorHandle) -> Self {
+        Self {
+            exec: Exec::new(actor.clone()),
+            actor,
+            agent_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
     /// Creates a server whose actor reports Chromium launches to `launch_counter`.
     #[cfg(feature = "live-chrome")]
     pub fn with_browser_launch_counter(
         launch_counter: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Self {
-        Self {
-            actor: ActorHandle::spawn_with_launch_counter(launch_counter),
-            agent_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
+        Self::with_actor(ActorHandle::spawn_with_launch_counter(launch_counter))
     }
 
     /// Returns the underlying actor handle for live browser integration tests.
@@ -67,9 +72,19 @@ impl BrowserUseMcpServer {
         self.actor.clone()
     }
 
+    #[cfg(test)]
     async fn call_browser_tool(
         &self,
         request: CallToolRequestParams,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.call_until(request, future::pending()).await
+    }
+
+    /// Runs one tool. `cancelled` ends the two that can run for minutes; the others finish.
+    async fn call_until(
+        &self,
+        request: CallToolRequestParams,
+        cancelled: impl Future<Output = ()> + Send,
     ) -> Result<CallToolResult, ErrorData> {
         if !low_level_tools()
             .iter()
@@ -100,7 +115,11 @@ impl BrowserUseMcpServer {
             "browser_list_tabs" => self.list_tabs().await,
             "browser_switch_tab" => self.switch_tab(request.arguments).await,
             "browser_close_tab" => self.close_tab(request.arguments).await,
-            "retry_with_browser_use_agent" => self.retry_agent(request.arguments).await,
+            "retry_with_browser_use_agent" => self.retry_agent(request.arguments, cancelled).await,
+            exec::TOOL => tokio::select! {
+                result = self.exec.call(request.arguments.as_ref()) => Ok(result),
+                () = cancelled => Ok(cancelled_result()),
+            },
             "browser_list_sessions" => self.list_sessions().await,
             "browser_close_session" => self.close_session(request.arguments).await,
             "browser_close_all" => self.close_all().await,
@@ -417,10 +436,19 @@ impl BrowserUseMcpServer {
     async fn retry_agent(
         &self,
         arguments: Option<Map<String, Value>>,
+        cancelled: impl Future<Output = ()> + Send,
     ) -> Result<CallToolResult, ErrorData> {
+        tokio::pin!(cancelled);
         // Serialize agent runs: only one drives the shared browser at a time, and
         // the scoped-policy save/restore below is reentrancy-safe under overlap.
-        let _agent_guard = self.agent_lock.lock().await;
+        let _agent_guard = tokio::select! {
+            guard = self.agent_lock.lock() => guard,
+            () = &mut cancelled => return Ok(cancelled_result()),
+        };
+        let _browser = match self.exec.reserve() {
+            Ok(browser) => browser,
+            Err(refused) => return Ok(refused),
+        };
 
         let task =
             required_str(arguments.as_ref(), "task", "retry_with_browser_use_agent")?.to_owned();
@@ -469,12 +497,18 @@ impl BrowserUseMcpServer {
 
         // No `?` between set_policy(scoped) and the restore below; run_task
         // returns a report rather than propagating errors, so restore always runs.
-        let report =
-            bu_agent::run_task(task, max_steps, self.actor.clone(), &provider, use_vision).await;
+        // A cancelled client stops only the run itself, for the same reason.
+        let report = tokio::select! {
+            report = bu_agent::run_task(task, max_steps, self.actor.clone(), &provider, use_vision) => Some(report),
+            () = &mut cancelled => None,
+        };
 
         if let Some(base) = restore {
             let _ = self.actor.set_policy(base).await;
         }
+        let Some(report) = report else {
+            return Ok(cancelled_result());
+        };
         Ok(CallToolResult::success(vec![ContentBlock::text(
             report.to_python_report(),
         )]))
@@ -782,6 +816,7 @@ impl BrowserUseMcpServer {
     }
 
     async fn close_all(&self) -> Result<CallToolResult, ErrorData> {
+        self.exec.stop().await;
         let had_session = match self.actor.close_all().await {
             Ok(had_session) => had_session,
             Err(error) => return Ok(browser_tool_error("browser_close_all failed", error)),
@@ -797,9 +832,12 @@ impl BrowserUseMcpServer {
 
 impl ServerHandler for BrowserUseMcpServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("browser-use", env!("CARGO_PKG_VERSION")),
-        )
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "browser-use",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(exec::instructions(&self.exec, &self.actor.policy()))
     }
 
     fn list_tools(
@@ -807,7 +845,9 @@ impl ServerHandler for BrowserUseMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        future::ready(Ok(ListToolsResult::with_all_items(low_level_tools())))
+        let mut tools = low_level_tools();
+        tools.retain(|tool| self.exec.lists(tool));
+        future::ready(Ok(ListToolsResult::with_all_items(tools)))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -822,14 +862,20 @@ impl ServerHandler for BrowserUseMcpServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResult, ErrorData>> + Send + '_ {
-        async move { self.call_browser_tool(request).await }
+        // rmcp keeps running a handler whose client cancelled; it only sets this token.
+        async move { self.call_until(request, context.ct.cancelled_owned()).await }
     }
 }
 
 fn browser_tool_error(message: &'static str, error: anyhow::Error) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!("{message}: {error}"))])
+}
+
+/// Nobody reads it: the client that cancelled has stopped waiting.
+fn cancelled_result() -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text("Cancelled by the client.")])
 }
 
 fn json_error(message: &'static str) -> impl FnOnce(serde_json::Error) -> ErrorData {
@@ -987,14 +1033,17 @@ fn required_usize(
 pub async fn run_stdio_server() -> anyhow::Result<()> {
     let server = BrowserUseMcpServer::new();
     let actor = server.actor.clone();
+    let exec = server.exec.clone();
 
     // Signal path: hosts often kill MCP with SIGTERM without draining stdio.
     // Close Chromium before the process disappears so kill_on_drop is not the
     // only (and unreliable under SIGKILL) cleanup.
     {
         let shutdown_actor = actor.clone();
+        let exec = exec.clone();
         tokio::spawn(async move {
             wait_for_shutdown_signal().await;
+            exec.stop().await;
             if let Err(error) = shutdown_actor.shutdown().await {
                 tracing::warn!(%error, "failed to close browser on signal");
             }
@@ -1009,6 +1058,7 @@ pub async fn run_stdio_server() -> anyhow::Result<()> {
         anyhow::Ok(())
     }
     .await;
+    exec.stop().await;
     if let Err(error) = actor.shutdown().await {
         tracing::warn!(%error, "failed to close browser after MCP stdio end");
     }

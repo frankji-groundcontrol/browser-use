@@ -350,6 +350,7 @@ pub fn low_level_tools() -> Vec<Tool> {
             "Close all active browser sessions and clean up resources",
             json!({"type": "object", "properties": {}}),
         ),
+        crate::exec::tool(),
     ]
 }
 
@@ -366,7 +367,7 @@ fn read_only_tool(name: &'static str, description: &'static str, input_schema: V
     tool(name, description, input_schema).annotate(ToolAnnotations::new().read_only(true))
 }
 
-fn schema_object(value: Value) -> Arc<Map<String, Value>> {
+pub(crate) fn schema_object(value: Value) -> Arc<Map<String, Value>> {
     let Value::Object(object) = value else {
         unreachable!("tool schemas are object literals")
     };

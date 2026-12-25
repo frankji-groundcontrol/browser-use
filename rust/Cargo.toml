@@ -10,6 +10,7 @@ members = [
     "crates/bu-agent",
     "crates/bu-mcp",
     "crates/bu-actor",
+    "crates/bu-repl",
     "crates/bu-config",
     "crates/bu-core",
 ]

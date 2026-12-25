@@ -12,9 +12,13 @@ use anyhow::{anyhow, Context, Result};
 use bu_cdp::{BrowserPage, BrowserSession, PageState, SelectorMapElement, TabInfo, UrlPolicy};
 use tokio::sync::{mpsc, oneshot};
 
+mod repl;
+
+pub use bu_cdp::BrowserKind;
 pub use bu_cdp::ScreenshotFormat;
 pub use bu_cdp::SelectOptionOutcome;
 pub use bu_cdp::UrlPolicy as BrowserUrlPolicy;
+pub use repl::DebugTarget;
 
 const SESSION_ID: &str = "default";
 /// Default backstop timeout for any single browser command, so a wedged renderer
@@ -50,6 +54,7 @@ pub struct BrowserStateSnapshot {
 pub struct ActorHandle {
     tx: mpsc::Sender<Command>,
     shutdown_tx: mpsc::UnboundedSender<Reply<bool>>,
+    shared: repl::Shared,
 }
 
 /// Result of an index-based click.
@@ -77,10 +82,14 @@ impl ActorHandle {
     fn spawn_with_observer(launch_counter: Option<Arc<AtomicUsize>>) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            BrowserActor::new(launch_counter).run(rx, shutdown_rx).await;
-        });
-        Self { tx, shutdown_tx }
+        let actor = BrowserActor::new(launch_counter);
+        let shared = actor.shared.clone();
+        tokio::spawn(actor.run(rx, shutdown_rx));
+        Self {
+            tx,
+            shutdown_tx,
+            shared,
+        }
     }
 
     /// Spawns an actor with an explicit per-command timeout (deterministic tests).
@@ -88,12 +97,15 @@ impl ActorHandle {
     pub fn spawn_with_command_timeout(timeout: std::time::Duration) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_tx, shutdown_rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut actor = BrowserActor::new(None);
-            actor.command_timeout = timeout;
-            actor.run(rx, shutdown_rx).await;
-        });
-        Self { tx, shutdown_tx }
+        let mut actor = BrowserActor::new(None);
+        actor.command_timeout = timeout;
+        let shared = actor.shared.clone();
+        tokio::spawn(actor.run(rx, shutdown_rx));
+        Self {
+            tx,
+            shutdown_tx,
+            shared,
+        }
     }
 
     /// Changes the timeout after browser startup in live tests, avoiding a slow
@@ -356,6 +368,16 @@ enum Command {
     GetPolicy {
         reply: Reply<UrlPolicy>,
     },
+    DebugTarget {
+        adopt: bool,
+        reply: Reply<DebugTarget>,
+    },
+    AdoptTarget {
+        target_id: Option<String>,
+        closed: Vec<String>,
+        navigated: Vec<String>,
+        reply: Reply<()>,
+    },
     Navigate {
         url: String,
         new_tab: bool,
@@ -501,17 +523,22 @@ struct BrowserActor {
     launch_counter: Option<Arc<AtomicUsize>>,
     policy: UrlPolicy,
     command_timeout: std::time::Duration,
+    shared: repl::Shared,
 }
 
 impl BrowserActor {
     fn new(launch_counter: Option<Arc<AtomicUsize>>) -> Self {
+        let policy = UrlPolicy::from_env();
+        let shared = repl::Shared::default();
+        shared.publish(&policy);
         Self {
             session: None,
             page: None,
             selector_cache: SelectorCache::default(),
             launch_counter,
-            policy: UrlPolicy::from_env(),
+            policy,
             command_timeout: command_timeout_from_env(),
+            shared,
         }
     }
 
@@ -552,6 +579,9 @@ impl BrowserActor {
     }
 
     async fn dispatch(&mut self, command: Command) {
+        if self.shared.take_page_changed() {
+            self.selector_cache.clear();
+        }
         match command {
             #[cfg(feature = "live-chrome")]
             Command::SetCommandTimeout { timeout, reply } => {
@@ -559,11 +589,23 @@ impl BrowserActor {
                 let _ = reply.send(Ok(()));
             }
             Command::SetPolicy { policy, reply } => {
+                self.shared.publish(&policy);
                 let previous = std::mem::replace(&mut self.policy, policy);
                 let _ = reply.send(Ok(previous));
             }
             Command::GetPolicy { reply } => {
                 let _ = reply.send(Ok(self.policy.clone()));
+            }
+            Command::DebugTarget { adopt, reply } => {
+                let _ = reply.send(self.debug_target(adopt).await);
+            }
+            Command::AdoptTarget {
+                target_id,
+                closed,
+                navigated,
+                reply,
+            } => {
+                let _ = reply.send(self.adopt_target(target_id, &closed, &navigated).await);
             }
             #[cfg(any(test, feature = "live-chrome"))]
             Command::SelectorCacheLen { reply } => {

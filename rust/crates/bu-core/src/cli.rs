@@ -14,7 +14,7 @@ browser-use-rs — drive a real browser with an LLM
 
 USAGE:
     browser-use-rs <TASK>            run the autonomous agent on TASK
-    browser-use-rs --mcp             run as an MCP server over stdio
+    browser-use-rs --mcp             run as an MCP server over stdio (also: --cli-mcp)
     browser-use-rs --help|--version
 
 OPTIONS:
@@ -67,9 +67,10 @@ pub struct RunOptions {
 /// Parses arguments **excluding** the program name.
 ///
 /// `--mcp` is checked first and wins outright: it is how every agent launches
-/// this binary, so no later parsing decision may affect it.
+/// this binary, so no later parsing decision may affect it. `--cli-mcp` is the
+/// spelling in upstream's registry entry.
 pub fn parse(args: &[String]) -> Result<Command> {
-    if args.iter().any(|arg| arg == "--mcp") {
+    if args.iter().any(|arg| arg == "--mcp" || arg == "--cli-mcp") {
         return Ok(Command::Mcp);
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -178,6 +179,8 @@ mod tests {
             Command::Mcp
         );
         assert_eq!(parse(&args(&["a task", "--mcp"])).unwrap(), Command::Mcp);
+        assert_eq!(parse(&args(&["--cli-mcp"])).unwrap(), Command::Mcp);
+        assert_eq!(parse(&args(&["-n", "--cli-mcp"])).unwrap(), Command::Mcp);
     }
 
     #[test]

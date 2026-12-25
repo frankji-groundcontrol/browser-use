@@ -21,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
 
 #[test]
-fn tools_list_returns_21_low_level_tools() {
+fn tools_list_returns_22_low_level_tools() {
     let tools = low_level_tools();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
 
@@ -29,8 +29,8 @@ fn tools_list_returns_21_low_level_tools() {
     // its schema with coordinate mode (index is no longer required).
     // browser_set_viewport, browser_read_clipboard, browser_select_option,
     // browser_paste_at_coordinates, and browser_press_key are this fork's
-    // deliberate additions.
-    assert_eq!(tools.len(), 21);
+    // deliberate additions. browser_exec is upstream 1.0's.
+    assert_eq!(tools.len(), 22);
     assert_eq!(
         names,
         [
@@ -55,6 +55,7 @@ fn tools_list_returns_21_low_level_tools() {
             "browser_list_sessions",
             "browser_close_session",
             "browser_close_all",
+            "browser_exec",
         ]
     );
     let extract = tools
@@ -180,12 +181,22 @@ fn read_only_tools_carry_read_only_hint_annotations() {
         );
     }
 
-    // Every tool must appear in exactly one of the two lists above, so a new tool
+    // Arbitrary code as the user: clients must not take it for one more browser action.
+    let exec = tools
+        .iter()
+        .find(|tool| tool.name.as_ref() == "browser_exec")
+        .and_then(|tool| tool.annotations.as_ref())
+        .expect("browser_exec should carry annotations");
+    assert_eq!(exec.read_only_hint, Some(false));
+    assert_eq!(exec.destructive_hint, Some(true));
+    assert_eq!(exec.open_world_hint, Some(true));
+
+    // Every tool must appear in exactly one of the groups above, so a new tool
     // cannot be added without a deliberate decision about its annotation.
     for tool in &tools {
         let name = tool.name.as_ref();
         assert!(
-            read_only.contains(&name) || mutating.contains(&name),
+            read_only.contains(&name) || mutating.contains(&name) || name == "browser_exec",
             "{name} is classified as neither read-only nor mutating"
         );
     }
@@ -2488,7 +2499,7 @@ async fn input_index(server: &BrowserUseMcpServer) -> anyhow::Result<i64> {
 }
 
 #[cfg(feature = "live-chrome")]
-struct EnvGuard {
+pub(crate) struct EnvGuard {
     previous: Vec<(&'static str, Option<String>)>,
 }
 
@@ -2497,11 +2508,11 @@ struct EnvGuard {
 /// them; without the lock the two race and either can fail spuriously. Tokio's
 /// mutex because the guard is held across awaits.
 #[cfg(feature = "live-chrome")]
-static LLM_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static LLM_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(feature = "live-chrome")]
 impl EnvGuard {
-    fn set_many(values: &[(&'static str, &str)]) -> Self {
+    pub(crate) fn set_many(values: &[(&'static str, &str)]) -> Self {
         let previous = values
             .iter()
             .map(|(key, value)| {
