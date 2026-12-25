@@ -136,6 +136,11 @@ fn a_star_inside_a_host_stays_within_one_label() {
         ),
         ("*.goo*.com", "https://a.good.com/", "https://a.b.good.com/"),
         ("10.0.*.*", "http://10.0.0.7/", "http://10.0.0.evil.test/"),
+        (
+            "ex?mpl*.com",
+            "https://example.com/",
+            "https://a.example.com/",
+        ),
         ("*", "https://a.b.example.com/", "chrome://settings"),
         (
             "https://*.example.com",
@@ -146,6 +151,34 @@ fn a_star_inside_a_host_stays_within_one_label() {
         check(&allow(&[pattern]), &[inside], &[outside]);
         check(&prohibit(&[pattern]), &[outside], &[inside]);
     }
+}
+
+/// An upgrade narrowed these; what blocks less than it seems to has to be said.
+#[test]
+fn a_prohibited_star_that_blocks_little_is_told_to_the_user() {
+    let whole = ["*", "*.example.com", "http*://*:80*/*", "example.com/*/x"];
+    let inner = [
+        "192.168.*",
+        "*ads*",
+        "https://*.goo*.com/*",
+        "*example.com:80",
+    ];
+    assert_eq!(prohibit(&whole).warnings(), Vec::<String>::new());
+    let warnings = prohibit(&inner).warnings();
+    assert_eq!(warnings.len(), inner.len(), "{warnings:?}");
+    assert_eq!(
+        warnings[0],
+        "BROWSER_USE_PROHIBITED_DOMAINS: \"192.168.*\" blocks only hosts with as many \
+         dot-separated parts as it has (3): a * inside a host stays within one part. Write \
+         *.example.com to block a domain with all its subdomains, or set \
+         BROWSER_USE_BLOCK_IP_ADDRESSES=true to block addresses"
+    );
+    check(&prohibit(&["192.168.*"]), &["http://192.168.1.1/"], &[]);
+    let ignored = UrlPolicy {
+        prohibited_domains: owned(&inner),
+        ..allow(&["example.com"])
+    };
+    assert_eq!(ignored.warnings(), Vec::<String>::new());
 }
 
 #[test]
@@ -184,6 +217,27 @@ fn a_path_works_without_a_scheme() {
     let url = "https://a.example.test/docs-old";
     check(&prohibit(&["example.test/docs"]), &[], &[url]);
     check(&allow(&["*.example.test/docs"]), &[], &[url]);
+}
+
+#[test]
+fn a_browser_page_has_a_path_even_when_the_url_shows_none() {
+    for pattern in [
+        "chrome://version",
+        "chrome*://version/*",
+        "chrome://version/",
+    ] {
+        let urls = ["chrome://version", "chrome://version/"];
+        check(&prohibit(&[pattern]), &["chrome://settings"], &urls);
+        check(&allow(&[pattern]), &urls, &["chrome://settings"]);
+    }
+}
+
+/// As upstream, which ends the host only at a `/`.
+#[test]
+fn a_query_right_after_the_host_matches_nothing() {
+    let url = "https://example.com/?a=1";
+    check(&allow(&["example.com?a=1"]), &[], &[url]);
+    check(&prohibit(&["example.com?a=1"]), &[url], &[]);
 }
 
 #[test]

@@ -832,7 +832,11 @@ impl ServerHandler for BrowserUseMcpServer {
                 "browser-use",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(exec::instructions(&self.exec, &self.actor.policy()))
+            .with_instructions(exec::instructions(
+                &self.exec,
+                &self.actor.policy(),
+                bu_actor::attaches(),
+            ))
     }
 
     fn list_tools(

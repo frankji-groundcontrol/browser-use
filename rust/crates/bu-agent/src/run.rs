@@ -58,7 +58,7 @@ pub async fn run_task(
 
     // Declared before `run`, whose worker has to be gone when this goes.
     let mut scratch = Scratch(Some(workspace.clone()));
-    let system = prompt::system(&workspace, &actor.policy());
+    let system = prompt::system(&workspace, &actor.policy(), bu_actor::attaches());
     let end = started + options.timeout;
     let mut run = Run {
         options,

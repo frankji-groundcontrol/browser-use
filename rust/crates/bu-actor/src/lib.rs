@@ -23,8 +23,8 @@ pub use bu_cdp::SelectOptionOutcome;
 pub use bu_cdp::TypeOutcome;
 pub use bu_cdp::UploadOutcome;
 pub use bu_cdp::UrlPolicy as BrowserUrlPolicy;
-pub use bu_cdp::{leads_to_app, refuse_app_url};
-pub use repl::{DebugTarget, Driving};
+pub use bu_cdp::{has_inner_star, leads_to_app, refuse_app_url};
+pub use repl::{attaches, DebugTarget, Driving};
 
 const SESSION_ID: &str = "default";
 /// Default backstop timeout for any single browser command, so a wedged renderer
@@ -598,6 +598,9 @@ impl BrowserActor {
         let shared = repl::Shared::default();
         shared.publish(&policy);
         warn_if_denylist_is_ignored(&policy);
+        for warning in policy.warnings() {
+            tracing::warn!("{warning}");
+        }
         Self {
             session: None,
             page: None,
@@ -851,6 +854,7 @@ impl BrowserActor {
         require_full_url(url)?;
         // Enforcement point #1: block disallowed targets before navigating.
         self.ensure_url_allowed(url)?;
+        let before = self.page.clone();
         let page = if new_tab {
             self.new_active_page().await?
         } else {
@@ -864,22 +868,14 @@ impl BrowserActor {
                     if let Some(session) = self.session.as_ref() {
                         let _ = session.close_tab(&target).await;
                     }
-                    self.page = None;
+                    self.page = before;
                 }
                 return Err(error);
             }
         };
         // Enforcement point #2: a page that came without a request, or in a tab
         // that the session does not guard.
-        if !self.policy.is_unrestricted() {
-            let landed = page.state().await?;
-            if let Some(why) = self.policy.blocked(&landed.url) {
-                if self.opened_tab(&page).await? {
-                    let _ = page.navigate("about:blank").await;
-                }
-                bail!("navigation blocked by security policy: {why}");
-            }
-        }
+        self.guard_page_url(&page).await?;
         Ok(loading_status)
     }
 
@@ -913,8 +909,8 @@ impl BrowserActor {
         // Blanking a tab its user opened would lose what they had there.
         if !self.opened_tab(page).await? {
             bail!(
-                "active page blocked by security policy: {why}. Browser-use did not open this \
-                 tab, so it was left as it is; open an allowed URL in a new tab"
+                "active page blocked by security policy: {why}. The tab shows it: browser-use did \
+                 not open this tab, so it was left as it is; open an allowed URL in a new tab"
             );
         }
         page.navigate("about:blank")

@@ -129,3 +129,24 @@ async fn a_move_within_the_page_is_done_at_once_in_both_directions() -> anyhow::
     assert_eq!(url(state), json!(format!("{base}/1")));
     Ok(())
 }
+
+/// The page itself hears nothing of a frame of another site that goes back.
+#[tokio::test]
+async fn going_back_in_a_frame_is_done_at_once() -> anyhow::Result<()> {
+    let (base, server) = two_pages().await?;
+    let other_site = base.replace("127.0.0.1", "localhost");
+    let code = format!(
+        "goto_url('{base}/1'); wait_for_load()
+js(\"document.body.innerHTML = '<iframe></iframe>'; document.querySelector('iframe').src = '{other_site}/1'\"); wait(0.5)
+js(\"document.querySelector('iframe').src = '{other_site}/2'\"); wait(0.5)
+print(bool(iframe_target('/2')))"
+    );
+    let output = at_once(&server, "browser_exec", json!({ "code": code })).await?;
+    assert!(text_content(&output).starts_with("True"), "{output:?}");
+    at_once(&server, "browser_go_back", json!({})).await?;
+    let code =
+        json!({"code": "wait(0.5); print(bool(iframe_target('/1')), page_info()['url'][-2:])"});
+    let output = at_once(&server, "browser_exec", code).await?;
+    assert!(text_content(&output).starts_with("True /1"), "{output:?}");
+    Ok(())
+}

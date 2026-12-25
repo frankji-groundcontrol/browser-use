@@ -216,8 +216,8 @@ Browser-side settings are unchanged:
 | Var | Purpose |
 | --- | --- |
 | `BROWSER_USE_HEADLESS` | `true` for servers. |
-| `BROWSER_USE_ALLOWED_DOMAINS` | Optional comma-separated allowlist; navigation off-list is refused before its request is sent, and the tab keeps its page. Entries: `example.com`, `*.example.com` (all subdomains), `example.com/docs`, `https://example.com`. A `*` elsewhere in a host stays within one label. |
-| `BROWSER_USE_PROHIBITED_DOMAINS` | Optional denylist (consulted when no allowlist is set). |
+| `BROWSER_USE_ALLOWED_DOMAINS` | Optional comma-separated allowlist; navigation off-list is refused before its request is sent, and the tab keeps its page. In a browser attached with `BROWSER_USE_CDP_URL` this holds only in tabs browser-use opened: in a tab you opened, a link or redirect can still load such a page, and the tab stays on it. Entries: `example.com`, `*.example.com` (all subdomains), `example.com/docs`, `https://example.com`. A `*` elsewhere in a host stays within one label. |
+| `BROWSER_USE_PROHIBITED_DOMAINS` | Optional denylist (consulted when no allowlist is set). Same entries, and the same limit to browser-use's own tabs; `example.com` covers its subdomains here. A `*` inside a host stays within one label, so `10.*` blocks no address and `*ads*` no host with a dot: write `*.example.com`, or set `BROWSER_USE_BLOCK_IP_ADDRESSES` for addresses. The server logs a warning about each such entry when it starts. |
 | `BROWSER_USE_BLOCK_IP_ADDRESSES` | `true` to reject bare-IP navigation (SSRF hardening). |
 | `BROWSER_USE_CDP_URL` | Attach to an already-running Chrome instead of launching one. |
 | `BROWSER_USE_USER_DATA_DIR` | Reuse a profile across runs so logins survive. |

@@ -1,6 +1,9 @@
 //! Opening pages and going back.
 
-use std::{borrow::Cow, time::Duration};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, ensure, Context, Result};
 use chromiumoxide::{
@@ -8,6 +11,7 @@ use chromiumoxide::{
         EventFrameNavigated, EventNavigatedWithinDocument, GetNavigationHistoryParams,
         GetNavigationHistoryReturns, StopLoadingParams,
     },
+    listeners::EventStream,
     Command, Method,
 };
 use futures_util::StreamExt;
@@ -95,15 +99,7 @@ impl BrowserPage {
     /// finished fetching every subresource, as with a hanging analytics beacon or a long-poll.
     /// `Err`: no page came, so the tab shows what it did before or Chrome's error page.
     pub async fn navigate(&self, url: &str) -> Result<Option<String>> {
-        let mut navigated = self.page.event_listener::<EventFrameNavigated>().await?;
-        let committed = async {
-            while let Some(event) = navigated.next().await {
-                if event.frame.parent_id.is_none() {
-                    return;
-                }
-            }
-            std::future::pending().await
-        };
+        let committed = committed(self.page.event_listener().await?);
         let mut moved = self
             .page
             .event_listener::<EventNavigatedWithinDocument>()
@@ -172,20 +168,43 @@ impl BrowserPage {
             .remove(self.page.target_id().inner());
     }
 
-    /// Navigates back in browser history. Without an earlier page it does nothing.
+    /// Navigates back in browser history. Without an earlier page it does nothing. An error if the
+    /// URL policy refused where it led.
     pub async fn go_back(&self) -> Result<()> {
-        let before = self.history_index().await?;
-        if before == 0 {
+        let history = self.history().await?;
+        let before = history.current_index;
+        let url = |at: i64| Some(&history.entries.get(usize::try_from(at).ok()?)?.url);
+        let Some(previous) = url(before - 1) else {
             return Ok(());
-        }
+        };
+        // Then it can be a frame that goes back, of which the page's own events do not tell.
+        let same_url = url(before) == Some(previous);
+        let committed = committed(self.page.event_listener().await?);
+        let mut moved = self
+            .page
+            .event_listener::<EventNavigatedWithinDocument>()
+            .await?;
+        let tab = self.page.target_id();
+        let began = Instant::now();
         self.eval("window.history.back()")
             .await
             .context("failed to navigate back")?;
-        // No event says it is done: a page from the back/forward cache fires no `load`, and a route
-        // within a page fires none at all. A page may also refuse to go.
+        // Not `load`, which a page from the back/forward cache does not fire. Chrome names the entry
+        // it is still on its way to as the current one. A page may also refuse to go.
         let arrived = async {
-            while self.history_index().await.unwrap_or(before) == before {
-                tokio::time::sleep(POLL).await;
+            tokio::pin!(committed);
+            loop {
+                tokio::select! {
+                    () = &mut committed => break,
+                    Some(event) = moved.next() => if event.frame_id.inner() == tab.inner() { break },
+                    () = tokio::time::sleep(POLL) => {}
+                }
+                if let Some(refusal) = self.guard.take_since(tab.inner(), began) {
+                    bail!("navigation blocked by security policy: {refusal}");
+                }
+                if same_url && self.history_index().await.unwrap_or(before) != before {
+                    break;
+                }
             }
             while self
                 .eval("document.readyState")
@@ -197,9 +216,10 @@ impl BrowserPage {
                 tokio::time::sleep(POLL).await;
             }
             self.catch_up().await;
+            Ok(())
         };
-        let _ = tokio::time::timeout(BACK_BUDGET, arrived).await;
-        Ok(())
+        let arrived = tokio::time::timeout(BACK_BUDGET, arrived).await;
+        arrived.unwrap_or(Ok(()))
     }
 
     /// The page that going back leads to, if there is one.
@@ -219,6 +239,16 @@ impl BrowserPage {
         let history = history.await.context("failed to read the tab's history")?;
         Ok(history.result)
     }
+}
+
+/// Waits for the tab's next document.
+async fn committed(mut navigated: EventStream<EventFrameNavigated>) {
+    while let Some(event) = navigated.next().await {
+        if event.frame.parent_id.is_none() {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]

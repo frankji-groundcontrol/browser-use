@@ -126,7 +126,10 @@ impl Host {
     /// Navigates a tab off a disallowed page and says so. A tab that is not ours is left alone.
     async fn reset(&self, cdp: &Cdp, tab: &str, why: String) -> String {
         let short: String = tab.chars().take(8).collect();
-        let ours = self.own() || self.state().tabs.get(tab).is_some_and(|tab| tab.ours);
+        let held = self.state().tabs.get(tab).is_some_and(|tab| tab.ours);
+        // A browser tool can have opened it, too.
+        let guard = self.actor.nav_guard();
+        let ours = self.own() || held || guard.is_some_and(|guard| guard.holds(tab));
         if !ours {
             return format!("{why}. Tab {short} shows it; browser-use did not open that tab and left it as it is");
         }
@@ -274,6 +277,9 @@ impl Host {
                     let to = json!({ "url": url });
                     let opened = self.on_tab(cdp, tab, &session, "Page.navigate", &to, timeout);
                     if let Err(refused @ Failure::Blocked(_)) = opened.await {
+                        let close = json!({ "targetId": tab });
+                        let _ = cdp.call(None, "Target.closeTarget", close, OPTIONAL).await;
+                        self.state().drop_tab(tab);
                         return Err(refused);
                     }
                 }

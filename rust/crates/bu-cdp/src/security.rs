@@ -103,6 +103,26 @@ impl UrlPolicy {
         })
     }
 
+    /// What to tell the user who wrote the prohibited patterns that block less than they seem to.
+    pub fn warnings(&self) -> Vec<String> {
+        if self.disable_security || !self.allowed_domains.is_empty() {
+            return Vec::new();
+        }
+        let narrow = |pattern: &&String| has_inner_star(pattern);
+        let patterns = self.prohibited_domains.iter().filter(narrow);
+        patterns
+            .map(|pattern| {
+                let parts = host_of(pattern).split('.').count();
+                format!(
+                    "BROWSER_USE_PROHIBITED_DOMAINS: {pattern:?} blocks only hosts with as many \
+                     dot-separated parts as it has ({parts}): a * inside a host stays within one part. \
+                     Write *.example.com to block a domain with all its subdomains, or set \
+                     BROWSER_USE_BLOCK_IP_ADDRESSES=true to block addresses"
+                )
+            })
+            .collect()
+    }
+
     fn scope(&self) -> String {
         if !self.allowed_domains.is_empty() {
             format!("allowed_domains ({})", list(&self.allowed_domains))
@@ -154,17 +174,34 @@ fn canonical_host(host: &str) -> String {
     }
 }
 
+/// Scheme, host with port, and what follows from the first `/` on.
+fn split_pattern(pattern: &str) -> (Option<&str>, &str, &str) {
+    let pattern = pattern.trim();
+    // `://` can also stand in a path.
+    let (scheme, rest) = match pattern.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains('/') => (Some(scheme), rest),
+        _ => (None, pattern),
+    };
+    let (authority, tail) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    (scheme, authority, tail)
+}
+
+fn host_of(pattern: &str) -> &str {
+    split_port(split_pattern(pattern).1).0
+}
+
+/// Whether the host of a pattern has a `*` that stays within one label: neither `*` alone nor the
+/// one of `*.example.com`.
+pub fn has_inner_star(pattern: &str) -> bool {
+    let host = host_of(pattern);
+    host != "*" && host.strip_prefix("*.").unwrap_or(host).contains('*')
+}
+
 /// `prohibited` widens a pattern so that a denylist does not fail open: a bare host
 /// covers its subdomains, a scheme pattern without a port covers every port, and a path
 /// covers everything that starts with it.
 fn pattern_matches(pattern: &str, url: &Url, host: &str, prohibited: bool) -> bool {
-    let pattern = pattern.trim();
-    // `://` can also stand in a path.
-    let (scheme, rest) = match pattern.split_once("://") {
-        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => (Some(scheme), rest),
-        _ => (None, pattern),
-    };
-    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (scheme, authority, tail) = split_pattern(pattern);
     if pattern.contains('\\') || authority.contains('@') {
         return false;
     }
@@ -247,12 +284,17 @@ fn tail_matches(tail: &str, url: &Url, prohibited: bool) -> bool {
     let Ok(expected) = Url::parse(&format!("http://pattern{tail}")) else {
         return false;
     };
+    // `chrome://version` has none.
+    let path = match url.path() {
+        "" => "/",
+        path => path,
+    };
     if prohibited {
         // Upstream's rule for both lists. A fragment never reaches the server.
         let expected = &expected[Position::BeforePath..Position::AfterQuery];
-        let shown = &url[Position::BeforePath..Position::AfterQuery];
+        let shown = format!("{path}{}", &url[Position::AfterPath..Position::AfterQuery]);
         return if expected.contains('*') {
-            glob_match(expected, shown)
+            glob_match(expected, &shown)
         } else {
             shown.starts_with(expected)
         };
@@ -265,10 +307,10 @@ fn tail_matches(tail: &str, url: &Url, prohibited: bool) -> bool {
         return false;
     }
     if expected.path().contains('*') {
-        return glob_match(expected.path(), url.path());
+        return glob_match(expected.path(), path);
     }
-    let path = expected.path().trim_end_matches('/');
-    url.path() == path || url.path().starts_with(&format!("{path}/"))
+    let expected = expected.path().trim_end_matches('/');
+    path == expected || path.starts_with(&format!("{expected}/"))
 }
 
 /// fnmatch-style glob supporting `*` (any run, including `/`) and `?` (one char).

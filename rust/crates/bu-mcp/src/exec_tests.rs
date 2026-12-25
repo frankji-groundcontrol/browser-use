@@ -84,6 +84,20 @@ async fn instructions_teach_the_tools_that_exist() {
             && text.contains("is blocked, and the tab keeps")
     );
 
+    let policy = BrowserUrlPolicy {
+        prohibited_domains: vec!["127.*".into(), "*.example.com".into()],
+        ..Default::default()
+    };
+    let attached = crate::exec::instructions(&server.exec, &policy, true);
+    assert!(
+        attached.ends_with(
+            "The browser must not open 127.*, *.example.com (a * inside a host stays within one part between dots). A navigation that breaks this is blocked, and the tab keeps its page, but only in tabs you open \
+             (new_tab): in a tab the user opened, a link or redirect can still lead there, and the tab stays on that page; \
+             do not try to get around it.\n"
+        ),
+        "{attached}"
+    );
+
     server.exec.enabled = false;
     let text = server.get_info().instructions.unwrap();
     assert!(!text.contains("browser_exec") && !text.contains("browser_use_agent"));

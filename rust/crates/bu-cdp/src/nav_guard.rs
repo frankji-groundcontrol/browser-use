@@ -8,9 +8,9 @@
 //! back/forward cache or from its own service worker) is left to the checks after the fact.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -50,6 +50,9 @@ struct Shared {
     browser: Weak<SharedBrowser>,
     /// Somebody else's browser: only the tabs we opened are guarded, and their popups.
     attached: bool,
+    /// Those tabs by id, from before they are guarded. Never forgotten: a popup can be heard of
+    /// after its opener has closed.
+    opened: Mutex<HashSet<String>>,
     /// Where refusals are told.
     events: PageEvents,
     policy: Mutex<UrlPolicy>,
@@ -67,6 +70,7 @@ enum Scope {
 
 #[derive(Debug)]
 struct Refusal {
+    at: Instant,
     tab: String,
     /// The `loaderId` that `Page.navigate` answers with. Chrome names none for a tab's first page.
     navigation: Option<String>,
@@ -84,6 +88,7 @@ impl NavGuard {
         Self(Arc::new(Shared {
             browser,
             attached,
+            opened: Mutex::default(),
             events,
             policy: Mutex::default(),
             scopes: Mutex::default(),
@@ -106,10 +111,14 @@ impl NavGuard {
         let guard = self.clone();
         tokio::spawn(async move {
             while let Some(event) = created.next().await {
-                let tab = &event.target_info;
-                let opener = tab.opener_id.as_ref();
-                if opener.is_some_and(|opener| guard.has(opener.inner())) {
-                    guard.add_tab(tab.target_id.inner()).await;
+                let tab = event.target_info.target_id.inner().clone();
+                let opener = event.target_info.opener_id.as_ref();
+                let mut opened = lock(&guard.0.opened);
+                if opener.is_some_and(|opener| opened.contains(opener.inner())) {
+                    opened.insert(tab.clone());
+                    // Each on its own: one that has closed again is waited for in vain.
+                    let guard = guard.clone();
+                    tokio::spawn(async move { guard.add_tab(&tab).await });
                 }
             }
         });
@@ -117,9 +126,10 @@ impl NavGuard {
 
     /// Guards a tab we opened, also one that another client of ours did. It is guarded on return.
     pub async fn add_tab(&self, target_id: &str) {
-        if !self.0.attached || self.has(target_id) {
+        if self.holds(target_id) {
             return;
         }
+        lock(&self.0.opened).insert(target_id.to_owned());
         if let Some(page) = page_of(&self.0.browser, target_id).await {
             self.watch(Scope::Tab(page)).await;
         }
@@ -145,7 +155,8 @@ impl NavGuard {
         self.switch(&scope).await;
     }
 
-    pub(crate) async fn set_policy(&self, policy: UrlPolicy) {
+    /// From now on no guarded tab opens a page that `policy` forbids.
+    pub async fn set_policy(&self, policy: UrlPolicy) {
         *lock(&self.0.policy) = policy;
         let scopes = self.scopes().clone();
         join_all(scopes.iter().map(|scope| self.switch(scope))).await;
@@ -191,6 +202,7 @@ impl NavGuard {
         let navigation = event.network_id.as_ref().map(|id| id.inner().clone());
         // Before the answer: the command that it ends returns right after.
         self.refuse(Refusal {
+            at: Instant::now(),
             tab: tab.clone(),
             navigation: navigation.clone(),
             text: format!("{why}. The browser did not load {shown}"),
@@ -213,10 +225,18 @@ impl NavGuard {
 
     /// Why this navigation of the tab was refused, for the caller who started it. No notice repeats it.
     pub fn take(&self, tab: &str, navigation: Option<&str>) -> Option<String> {
+        self.take_first(|known| known.tab == tab && known.navigation.as_deref() == navigation)
+    }
+
+    /// As [`Self::take`], for a navigation that Chrome gave no id: the first one refused in the tab
+    /// since `then`.
+    pub(crate) fn take_since(&self, tab: &str, then: Instant) -> Option<String> {
+        self.take_first(|known| known.tab == tab && known.at >= then)
+    }
+
+    fn take_first(&self, wanted: impl Fn(&Refusal) -> bool) -> Option<String> {
         let mut refusals = lock(&self.0.refusals);
-        let at = refusals
-            .iter()
-            .position(|known| known.tab == tab && known.navigation.as_deref() == navigation)?;
+        let at = refusals.iter().position(wanted)?;
         let refusal = refusals.remove(at)?;
         self.0.events.unnote(&refusal.notice());
         Some(refusal.text)
@@ -227,8 +247,9 @@ impl NavGuard {
         lock(&self.0.refusals).iter().any(|known| known.tab == tab)
     }
 
-    fn has(&self, target_id: &str) -> bool {
-        self.scopes().iter().any(|scope| scope.is_tab(target_id))
+    /// Whether no forbidden page can load in this tab.
+    pub fn holds(&self, target_id: &str) -> bool {
+        !self.0.attached || self.scopes().iter().any(|scope| scope.is_tab(target_id))
     }
 
     fn scopes(&self) -> MutexGuard<'_, Vec<Scope>> {

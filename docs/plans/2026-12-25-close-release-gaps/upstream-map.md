@@ -40,6 +40,27 @@ test named there.
 | `e664a3580` | README picture | no | taken with the merge |
 | `4e74933c7` | filelock 4.3.0 for developers | no | Python only |
 
-Two choices of the Rust policy stay stricter than upstream: an allowed path ends at a
-`/`, so `example.com/docs` does not allow `/docs-old`, and a query or fragment in a
-pattern has to match.
+## Where the domain rules differ from upstream
+
+Compared by running both on the same patterns and URLs. All of it concerns the allowed
+list, unless it says otherwise.
+
+Stricter in Rust:
+
+- A path ends at a `/`: `example.com/docs` does not allow `/docs-old`.
+- A query has to match as a whole: `example.com/find?q=` does not allow `/find?q=abc`.
+
+Wider in Rust:
+
+- A `*` in a port also works without a scheme: `localhost:*` and `localhost:80*` allow any
+  port that fits. Upstream allows none. As prohibited patterns they block in Rust only.
+- Numbers beside a `*` in a host: `10.0.*.*` allows `10.0.0.7`. Upstream reads the label
+  `10` as an address of its own and never matches. A prohibited one blocks in Rust only.
+- `example.com/docs/` also allows `/docs`.
+- Paths are compared percent-encoded, so `example.com/ü` allows `/%C3%BC`. A prohibited
+  one blocks it in Rust only.
+- A `#fragment`: `example.com/a#b` allows `/a#b`, and a prohibited one blocks `/a`.
+  Upstream never matches such a pattern.
+
+Not supported in Rust: character classes such as `[a-z]` beside a `*`. An allowed or
+prohibited pattern with one matches nothing.

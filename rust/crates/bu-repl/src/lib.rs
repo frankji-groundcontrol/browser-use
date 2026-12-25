@@ -37,7 +37,7 @@ use host::Host;
 use state::StateDir;
 use worker::Worker;
 
-pub use policy::listed;
+pub use policy::{explained, ONLY_IN_OUR_TABS};
 
 /// Longest output kept inline; the rest is on disk. The worker applies the same number.
 const MAX_OUTPUT_CHARS: usize = 12_000;

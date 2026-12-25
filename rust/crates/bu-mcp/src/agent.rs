@@ -196,7 +196,7 @@ impl BrowserUseMcpServer {
         };
 
         if let Some(base) = restore {
-            let _ = self.actor.set_policy(base).await;
+            self.actor.restore_policy(base).await;
         }
         let Some(report) = report else {
             return Ok(cancelled_result());
