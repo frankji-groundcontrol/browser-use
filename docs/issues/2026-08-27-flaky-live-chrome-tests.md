@@ -25,6 +25,12 @@ Measured by stashing all working changes and running against clean `HEAD`:
 - Both `bu-actor` tests pass consistently when that crate runs alone and fail
   together when the whole workspace runs serially.
 
+2026-12-25: the `bu-agent` test went with the 0.x loop; its successor is
+`a_wedged_page_still_gives_the_model_a_turn`. A fourth test joined the list:
+`bu-repl::frames_uploads_and_network_idle` fails about 1 run in 15 because
+`wait_for_network_idle()` returns `False` after a cross-site iframe moved to its
+own process (4 of 60 runs on the code before the agent change, 3 of 31 after it).
+
 The failing tests are exactly the ones that deliberately induce a *timeout* or a
 *wedged command*, so they assert on timing. Under full-suite load — other crates'
 Chromium instances still shutting down, CPU contended — the timing budget they

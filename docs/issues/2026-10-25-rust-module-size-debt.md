@@ -13,7 +13,6 @@ blocker for the tested behavior ports.
 | `rust/crates/bu-cdp/src/lib.rs` | Thin public exports; session/launch ownership, page state/screenshots, and native input in focused modules; retain existing keys/dom/discovery/security modules |
 | `rust/crates/bu-cdp/src/dom.rs` | Snapshot extraction, sensitivity/live-value policy, interaction filtering, and image context as focused modules |
 | `rust/crates/bu-mcp/src/tests.rs` | Existing contract helpers with grouped input, DOM, lifecycle, security and LLM test modules |
-| `rust/crates/bu-agent/src/lib.rs` | Agent loop plus a sibling live-test module containing the existing local model fixture |
 | `rust/crates/bu-dom/src/lib.rs` | HTML attributes/inline style parsing, Markdown extraction/chunking, and tests in focused modules |
 
 Bounded fix prompt: move one responsibility at a time without changing public

@@ -27,9 +27,13 @@ upstream 1.0's `browser_exec`:
   `browser_close_tab`, `browser_list_sessions`, `browser_close_session`,
   `browser_close_all`. These need **no LLM key**; the calling agent is the brain.
 - **2 LLM-backed tools** — `browser_extract_content` (page → structured answer)
-  and `retry_with_browser_use_agent` (a full autonomous sub-agent with vision,
-  multi-action, and reasoning). These call the server's own OpenAI-compatible (or
-  AWS Bedrock) model, so they need `BROWSER_USE_LLM_*` configured (§3).
+  and `retry_with_browser_use_agent` (an autonomous sub-agent that writes Python
+  for the same browser, so it needs `python3` as well). These call the server's own
+  OpenAI-compatible (or AWS Bedrock) model, so they need `BROWSER_USE_LLM_*`
+  configured (§3). An agent run can take 28 minutes: a client with a shorter limit
+  should send a progress token, and gets a notification at least every 25 s. By
+  default the same model judges the finished run in one more request;
+  `judge: false` leaves that out.
 - **5 fork-only additions** — `browser_paste_at_coordinates` and
   `browser_press_key` (keyboard input for canvas pages such as Flutter Web, where
   there is no element to index; `browser_press_key` takes combos like `Meta+a`
@@ -46,10 +50,12 @@ upstream 1.0's `browser_exec`:
   `python3` 3.9 or newer on the server's `PATH`; no LLM key. A call replies within
   50 s; code still running keeps running, and `code: ""` waits for it.
 
-> **`browser_exec` runs arbitrary code as you**, with your files and network. A
-> client that already auto-approves every `browser-use` tool approves this one too
-> after an upgrade: review those rules first, or set
-> `BROWSER_USE_DISABLE_EXEC=true` to remove the tool.
+> **`browser_exec` and `retry_with_browser_use_agent` run arbitrary code as you**,
+> with your files and network. The agent's code is written by the model after
+> reading web pages, which can try to mislead it. A client that already
+> auto-approves every `browser-use` tool approves both after an upgrade: review
+> those rules first, or set `BROWSER_USE_DISABLE_EXEC=true`, which removes
+> `browser_exec` and refuses agent runs.
 
 ### Flutter Web and canvas pages
 
@@ -208,7 +214,7 @@ Browser-side settings are unchanged:
 | `BROWSER_USE_BLOCK_IP_ADDRESSES` | `true` to reject bare-IP navigation (SSRF hardening). |
 | `BROWSER_USE_CDP_URL` | Attach to an already-running Chrome instead of launching one. |
 | `BROWSER_USE_USER_DATA_DIR` | Reuse a profile across runs so logins survive. |
-| `BROWSER_USE_DISABLE_EXEC` | `true` removes `browser_exec`, which runs Python as the user. |
+| `BROWSER_USE_DISABLE_EXEC` | `true` removes `browser_exec` and refuses `retry_with_browser_use_agent`: both run Python as the user. |
 
 > **Removed 2026-08-27.** `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`,
 > `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `MODEL_PROVIDER`,

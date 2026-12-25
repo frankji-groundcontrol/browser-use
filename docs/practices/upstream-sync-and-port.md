@@ -38,7 +38,7 @@ the Rust port claims parity with?* Two rules that mattered:
 - After GREEN, **revert the fix temporarily and rerun** — a regression lock
   that doesn't fail without its fix is decoration. Both hardening tests here
   were validated that way (stale indices survive; zero LLM requests).
-- Mocking budget: the LLM only. `bu-agent`'s `ScriptedLlmServer` already
+- Mocking budget: the LLM only. `bu-agent`'s `test_server.rs` already
   captures request bodies — check for an existing seam before building one
   (a redundant `ScriptedLlm` variant got built and reverted this way).
 

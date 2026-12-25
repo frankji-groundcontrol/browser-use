@@ -16,11 +16,11 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | Crate | Concern | Design doc |
 | --- | --- | --- |
 | `bu-core` | The `browser-use-rs` binary (`--mcp` entry). | [07](07-mcp-integration.md) |
-| `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
+| `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
-| `bu-repl` | Persistent Python cells for `browser_exec`: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
+| `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
 | `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`), `discovery.rs` (Chromium/env), `input.rs` (validated native date/time filling). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
-| `bu-agent` | Perceive→decide→act loop: `action.rs` (multi-action + reasoning schema), `lib.rs` (loop + vision), `report.rs`. | [05](05-agent-control-loop.md) |
+| `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
 | `bu-bus`, `bu-config`, `bu-session`, `bu-tools` | Reserved empty crates, not runtime implementations. Their proposed responsibilities currently live in `bu-actor`, `bu-cdp`, `bu-llm`, and `bu-mcp`; do not depend on them for functionality. | — |
@@ -63,7 +63,8 @@ worker leaves the browser alone, and variables survive a browser relaunch.
   running, and later calls return the rest. Only `browser_close_all` or the end
   of the server stops it, with everything it started.
 - **Exclusion.** `browser_exec` and `retry_with_browser_use_agent` refuse to run
-  beside each other.
+  beside each other. `BROWSER_USE_DISABLE_EXEC=true` turns both off, because the
+  agent runs Python too.
 - **Environment.** The child gets an allowlist: no keys, no `BROWSER_USE_CDP_URL`.
   This keeps secrets out of printed output; it is not a sandbox.
 - **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
@@ -93,21 +94,47 @@ Python's serializer exactly:
 
 ## Agent loop ([05](05-agent-control-loop.md))
 
-`bu-agent` runs perceive→decide→act. Each step attaches the page **screenshot**
-when `use_vision` (default true) via multimodal messages, emits reasoning
-(`evaluation_previous_goal`/`memory`/`next_goal`) plus an ordered **multi-action**
-list (batch stops after a navigation/click to avoid stale indices), feeds action
-errors + extraction results into a persistent read-state, caps consecutive
-failures, and synthesizes a best-effort `done` if it runs out of steps. The report
-matches Python's `retry_with_browser_use_agent` wording.
+`bu-agent` ports upstream 1.0's loop (see
+[13 — the Python 1.0 engine](13-python-1-0-engine.md)); the JSON-action loop of 0.x
+is gone. The model has three native tools: `python` runs a cell in a `bu-repl`
+namespace of its own, and `finish_from_repl` and `finish` deliver the result. The
+whole conversation goes out with every request.
+
+- **Cells.** One at a time, killed after 120 s, in a private workspace directory.
+  What `screenshot()` and `show_image()` show follows the tool results as a user
+  message, which every wire format accepts. Above 20 messages with images, all but
+  the newest 2 lose them. `use_vision=false` sends no image anywhere.
+- **Budgets.** `max_steps` turns may act. A run they leave unfinished gets one turn
+  that can only deliver, and one repair. So does a run at 90% of its 1700 s, or
+  earlier on a shorter one. Cells and requests stop where that turn starts.
+- **Failures.** Failed cells never end a run. Three turns in a row without anything
+  to run lead to the delivery turn and status `error`. A provider failure or a
+  browser that cannot be started again ends the acting at once, and no further
+  request is made to dress up the result: the report holds the last
+  `checkpoint(..., partial=True)`, else the model's last text.
+- **Long runs.** Above 180,000 characters, or when the provider says the request is
+  too long, everything before the last two turns becomes a summary with a link to
+  the full text in the workspace.
+- **Judge.** One more request to the same model, at low effort, with the trace and
+  the last 4 distinct screenshots. Its verdict stands beside the agent's own, which
+  is `unknown` when the agent gave none.
+- **Report.** `Task completed in N steps` (or `Task not completed ...`), `Success`,
+  the result, the error and the visited pages as before, then status, usage, where
+  files were left, and the judgement. Only status `error` sets `isError`.
+
+A client that sends a progress token gets a notification after every cell and at
+least every 25 s. Differences from upstream: the model's context window is unknown
+here, so the default budget for unknown models applies; the judge reads a trace
+instead of continuing the conversation; and there is no web search, captcha solver,
+secret store or feedback.
 
 ## LLM providers ([06](06-llm-provider-abstraction.md))
 
 `bu-llm::LlmProvider` uses explicit `BROWSER_USE_LLM_*` configuration for
 OpenAI chat, OpenAI Responses or Anthropic Messages, with Bedrock Converse
 behind the `bedrock` feature. Endpoint, API key, API kind and model are explicit;
-legacy provider variables do not select a backend. `chat`, `complete` and
-`stream` share one request path: a 429 gets 11 attempts and honours the
+legacy provider variables do not select a backend. `complete` and `stream`
+share one request path: a 429 gets 11 attempts and honours the
 provider's own wait up to 60 s, a server or connection error gets 6, and a reply
 that fails or breaks off after it started is repeated once. An exhausted quota is
 reported at once. A caller can set a deadline, which bounds both the waits and the
