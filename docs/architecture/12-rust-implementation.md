@@ -72,6 +72,8 @@ worker leaves the browser alone, and variables survive a browser relaunch.
   levels, such as `DOM.getDocument` with `depth=-1` on a page nested 60 elements deep, or
   when its parameters do. So does a value for `finish_from_repl`. The error names a way that
   works.
+- **Whole numbers beyond 64 bits.** `finish_from_repl` refuses a value that holds one, because
+  the server would round it. A partial checkpoint keeps such a value as JSON text.
 - **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
   are checked first, and the [navigation guard](#security-url-access-policy) refuses
   what a page does by itself. Around every other command the tab's own frame tree is
