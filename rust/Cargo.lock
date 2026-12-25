@@ -586,6 +586,7 @@ name = "bu-cdp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-tungstenite",
  "base64",
  "chromiumoxide",
  "futures-util",

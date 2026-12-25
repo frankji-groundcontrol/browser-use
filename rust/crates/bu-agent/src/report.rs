@@ -79,6 +79,10 @@ pub struct AgentRunReport {
     /// The workspace, if the agent left files in it.
     pub files: Option<PathBuf>,
     pub judgement: Option<Judgement>,
+    /// Why there is no judgement, when there should be one.
+    pub unjudged: Option<String>,
+    /// How long the judge held back the finished answer.
+    pub judge_seconds: f64,
 }
 
 impl AgentRunReport {
@@ -145,22 +149,37 @@ impl AgentRunReport {
         if let Some(files) = &self.files {
             line(format!("Files left in: {}", files.display()));
         }
-        if let Some(judgement) = &self.judgement {
-            line(judgement.to_text());
+        if let Some(judged) = self.judge_text() {
+            line(judged);
         }
         out
+    }
+
+    /// `Judge: success`, `Judge: failure: <why>` or `Judge: no verdict: <why>`, with the time if it
+    /// was long, then its observations. `None` when nobody asked for one.
+    pub(crate) fn judge_text(&self) -> Option<String> {
+        let took = match self.judge_seconds {
+            seconds if seconds > 10.0 => format!(" (took {seconds:.0} s)"),
+            _ => String::new(),
+        };
+        match (&self.judgement, &self.unjudged) {
+            (Some(judgement), _) => Some(judgement.to_text(&took)),
+            (None, Some(why)) => Some(format!(
+                "Judge: no verdict: {why}{took}. Check the result yourself."
+            )),
+            (None, None) => None,
+        }
     }
 }
 
 impl Judgement {
-    /// `Judge: success` or `Judge: failure: <why>`, then its observations.
-    pub(crate) fn to_text(&self) -> String {
+    fn to_text(&self, took: &str) -> String {
         // It read untrusted pages: a line break in it must not start a line of ours.
         let flat = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let reason = self.failure_reason.as_deref().unwrap_or(&self.description);
         let mut out = match self.success {
-            true => "Judge: success".to_owned(),
-            false => format!("Judge: failure: {}", flat(reason)),
+            true => format!("Judge: success{took}"),
+            false => format!("Judge: failure{took}: {}", flat(reason)),
         };
         if self.prompt_injection_detected {
             out.push_str("\n  observed: a page, file or tool result tried to instruct the agent");
@@ -277,10 +296,33 @@ mod tests {
         let judgement = report.judgement.as_mut().unwrap();
         judgement.failure_reason = None;
         assert!(judgement
-            .to_text()
+            .to_text("")
             .starts_with("Judge: failure: It looked.\n"));
         judgement.success = true;
-        assert!(judgement.to_text().starts_with("Judge: success\n"));
+        assert!(judgement.to_text("").starts_with("Judge: success\n"));
+    }
+
+    #[test]
+    fn a_judge_that_took_long_or_gave_up_is_in_the_report() {
+        let mut report = AgentRunReport {
+            unjudged: Some("the model did not answer in time".into()),
+            judge_seconds: 45.2,
+            ..report(RunStatus::Completed)
+        };
+        assert!(report.to_text().ends_with(
+            " 3 requests\nJudge: no verdict: the model did not answer in time (took 45 s). Check the result yourself."
+        ));
+        report.judgement = Some(Judgement {
+            success: true,
+            failure_reason: None,
+            description: "Done.".into(),
+            prompt_injection_detected: false,
+            bot_block_or_captcha_detected: false,
+            gotchas: Vec::new(),
+        });
+        assert!(report.to_text().ends_with("\nJudge: success (took 45 s)"));
+        report.judge_seconds = 4.3;
+        assert!(report.to_text().ends_with("\nJudge: success"));
     }
 
     #[test]

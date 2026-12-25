@@ -802,17 +802,23 @@ async fn a_run_is_judged_once_by_its_own_model() {
     let requests = model.requests();
     assert!(!requests[3].to_string().contains("input_image"));
 
-    for failure in [
-        Reply::Text(r#"{"success": "maybe"}"#.into()),
-        Reply::Fails(400, "no such model"),
+    for (failure, counted, why) in [
+        (
+            Reply::Text(r#"{"success": "maybe"}"#.into()),
+            2,
+            "the model gave no usable answer",
+        ),
+        (
+            Reply::Fails(400, "no such model"),
+            1,
+            "the model request failed with HTTP 400",
+        ),
     ] {
-        let counted = if matches!(failure, Reply::Text(_)) {
-            2
-        } else {
-            1
-        };
         let model = Model::new(vec![finish("done"), failure]);
         let report = run(&model, judged()).await;
+        assert!(report.to_text().ends_with(&format!(
+            "\nJudge: no verdict: {why}. Check the result yourself."
+        )));
         assert_eq!(
             (report.status, report.judgement),
             (RunStatus::Completed, None)

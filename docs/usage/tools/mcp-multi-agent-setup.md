@@ -32,8 +32,8 @@ upstream 1.0's `browser_exec`:
   OpenAI-compatible (or AWS Bedrock) model, so they need `BROWSER_USE_LLM_*`
   configured (§3). An agent run can take 28 minutes: a client with a shorter limit
   should send a progress token, and gets a notification at least every 25 s. By
-  default the same model judges the finished run in one more request;
-  `judge: false` leaves that out.
+  default the same model judges the finished run in one more request, which may
+  hold back the answer for 45 s at most; `judge: false` leaves that out.
 - **6 fork-only additions** — `browser_upload_file` (local files into a file input,
   including the hidden ones behind styled buttons), `browser_paste_at_coordinates` and
   `browser_press_key` (keyboard input for canvas pages such as Flutter Web, where

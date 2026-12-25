@@ -127,7 +127,7 @@ own settings and its downloads are not reported.
 ## Vendored `chromiumoxide`
 
 [`rust/vendor/chromiumoxide`](../../rust/vendor/chromiumoxide) is the published
-0.7.0 with four fixes inside the crate; its `Cargo.toml` explains them. See the
+0.7.0 with five fixes inside the crate; its `Cargo.toml` explains them. See the
 [follow-up](../issues/2026-12-25-vendored-chromiumoxide.md).
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))
@@ -182,7 +182,9 @@ whole conversation goes out with every request.
   replaced, the thinking after them is left out.
 - **Judge.** One more request to the same model, at low effort, with the trace and
   the last 4 distinct screenshots. Its verdict stands beside the agent's own, which
-  is `unknown` when the agent gave none.
+  is `unknown` when the agent gave none. It holds back a finished answer for 45 s at
+  most, the look at the last page and all retries included; then the report says
+  `Judge: no verdict` and why. A judge that took over 10 s has its time in the report.
 - **Report.** `Task completed in N steps` (or `Task not completed ...`), `Success`,
   the result, the error and the visited pages as before, then status, usage, where
   files were left, and the judgement. Only status `error` sets `isError`.

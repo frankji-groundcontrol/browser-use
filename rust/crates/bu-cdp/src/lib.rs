@@ -1720,6 +1720,9 @@ mod session_tests;
 mod surrogate_tests;
 
 #[cfg(test)]
+mod connection_tests;
+
+#[cfg(test)]
 mod focus_scope_tests {
     use super::wants_focus_emulation;
 
