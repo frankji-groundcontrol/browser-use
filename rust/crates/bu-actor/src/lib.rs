@@ -854,6 +854,7 @@ impl BrowserActor {
         require_full_url(url)?;
         // Enforcement point #1: block disallowed targets before navigating.
         self.ensure_url_allowed(url)?;
+        let before = self.page.clone();
         let page = if new_tab {
             self.new_active_page().await?
         } else {
@@ -867,7 +868,7 @@ impl BrowserActor {
                     if let Some(session) = self.session.as_ref() {
                         let _ = session.close_tab(&target).await;
                     }
-                    self.page = None;
+                    self.page = before;
                 }
                 return Err(error);
             }

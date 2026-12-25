@@ -723,6 +723,13 @@ impl BrowserSession {
         page.close()
             .await
             .with_context(|| format!("failed to close tab {tab_ref}"))?;
+        // Until it is off the list it could be picked as the next tab to drive.
+        let gone = async {
+            while self.resolve_tab(&target_id).await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), gone).await;
         Ok(target_id)
     }
 

@@ -152,7 +152,8 @@ async fn a_navigation_of_ours_that_ends_on_a_forbidden_site_says_so_itself() -> 
     let actor = ActorHandle::spawn();
     actor.set_policy(localhost_only()).await?;
     let (start, hop) = (sites.page("/start"), sites.page("/hop"));
-    actor.navigate(start.clone(), false).await?;
+    actor.navigate(sites.page("/one"), false).await?;
+    actor.navigate(start.clone(), true).await?;
     let refusal = sites.refusal("/hopped");
     for new_tab in [false, true] {
         let error = actor.navigate(hop.clone(), new_tab).await.unwrap_err();
@@ -161,8 +162,12 @@ async fn a_navigation_of_ours_that_ends_on_a_forbidden_site_says_so_itself() -> 
             format!("navigation blocked by security policy: {refusal}")
         );
         assert_eq!(actor.take_notices().await?, Vec::<String>::new());
-        assert_eq!(actor.page_state().await?.url, start);
-        assert_eq!(actor.list_tabs().await?.len(), 1);
+        assert_eq!(
+            actor.page_state().await?.url,
+            start,
+            "still the current tab"
+        );
+        assert_eq!(actor.list_tabs().await?.len(), 2);
     }
 
     let repl = Repl::new(actor.clone(), Mode::Agent);
