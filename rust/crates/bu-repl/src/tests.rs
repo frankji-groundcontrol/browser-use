@@ -161,6 +161,20 @@ async fn a_cancelled_call_lets_go_and_loses_no_output() {
 }
 
 #[tokio::test]
+async fn a_worker_too_busy_to_answer_loses_no_output() {
+    let repl = repl(Mode::Mcp);
+    // A backtracking match holds the interpreter lock: find the size that takes about 5 to 10 s.
+    let sized = run(&repl, "import re, time\nslow = lambda n: re.match('(a+)+$', 'a' * n + 'b')\nn = 18\nwhile True:\n    began = time.time(); slow(n)\n    if time.time() - began > 0.3: break\n    n += 1").await;
+    assert!(!sized.failed, "{}", sized.output);
+    let code = "print('before', flush=True); slow(n + 4); print('after')";
+    let busy = repl.exec(code, Duration::from_millis(200)).await;
+    assert!(busy.still_running && !busy.failed, "{busy:?}");
+    assert_eq!(busy.output, "", "the worker could not answer");
+    let rest = run(&repl, "").await;
+    assert_eq!(rest.earlier[0].output, "before\nafter\n");
+}
+
+#[tokio::test]
 async fn long_output_is_cut_and_kept_on_disk() {
     let repl = repl(Mode::Mcp);
     let exact = run(&repl, "print('é' * 12_000, end='')").await;
@@ -262,6 +276,8 @@ async fn the_promised_names_need_no_import() {
             "print(' '.join(sorted(n for n in globals() if not n.startswith('_'))))",
         );
         assert_eq!(listed.await.output.trim(), names.join(" "));
+        let help = run(&repl, "help(iframe_target)").await.output;
+        assert!(help.contains("The first cross-origin iframe"), "{help}");
     }
 }
 

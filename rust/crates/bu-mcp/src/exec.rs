@@ -163,6 +163,8 @@ pub(crate) fn instructions(exec: &Exec, policy: &BrowserUrlPolicy) -> String {
              - print() what you need; only printed text comes back.\n\
              - Find elements with js(code) or cdp(\"Accessibility.getFullAXTree\") rather than screenshots, act with \
              click_at_xy(x, y), type_text(text) or fill_input(selector, text), then check the result.\n\
+             - Also upload_file(selector, path), iframe_target(url), wait_for_element(selector), \
+             wait_for_network_idle(), http_get(url); help(name) explains one.\n\
              - CDP parameters are keywords: cdp(\"DOM.getDocument\", depth=-1).\n\
              - The first result names the browser in use.\n\
              - The code runs on this machine as the user, with their files and network access; it is not a sandbox. Never \

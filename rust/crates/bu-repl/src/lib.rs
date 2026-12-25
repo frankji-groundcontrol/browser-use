@@ -242,7 +242,12 @@ impl Repl {
                 "Not run: an earlier browser_exec call still held the browser after {:.0} s. Call again.",
                 timeout.as_secs_f64()
             );
-            return (failure(text), Value::Null);
+            let outcome = CellOutcome {
+                output: text,
+                failed: true,
+                ..CellOutcome::default()
+            };
+            return (outcome, Value::Null);
         };
         let mut outcome = CellOutcome::default();
         self.bury(&mut outcome, None);
@@ -253,7 +258,11 @@ impl Repl {
                 outcome.failed = !outcome.earlier.is_empty();
                 return (outcome, Value::Null);
             }
-            Err(error) => return (failure(format!("Error: {error}")), Value::Null),
+            Err(error) => {
+                outcome.failed = true;
+                outcome.output = format!("Error: {error}");
+                return (outcome, Value::Null);
+            }
         };
         let worker = session.worker.clone().expect("live() returns a worker");
         let n = new.then(|| self.0.cells.fetch_add(1, Ordering::Relaxed) + 1);
@@ -388,14 +397,6 @@ impl Repl {
         session.worker = Some(Arc::new(worker));
         *self.session() = Some(session.clone());
         Ok(Some(session))
-    }
-}
-
-fn failure(output: String) -> CellOutcome {
-    CellOutcome {
-        output,
-        failed: true,
-        ..CellOutcome::default()
     }
 }
 

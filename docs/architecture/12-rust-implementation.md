@@ -2,7 +2,7 @@
 
 The MCP server deployed on this host is a from-scratch **Rust reimplementation**
 of `browser-use --mcp`, living in the Cargo workspace under
-[`rust/`](../../rust) on branch `franky-rust`. It exposes 21 MCP tools: the
+[`rust/`](../../rust) on branch `franky-rust`. It exposes 22 MCP tools: the
 shared browser surface plus Rust-specific additions. This is a partial port,
 not byte-identical Python API or implementation parity. Docs `00`–`11` describe
 the Python design; the table below names the Rust runtime boundaries.
@@ -16,8 +16,9 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | Crate | Concern | Design doc |
 | --- | --- | --- |
 | `bu-core` | The `browser-use-rs` binary (`--mcp` entry). | [07](07-mcp-integration.md) |
-| `bu-mcp` | rmcp server: `lib.rs` (21 tool handlers + dispatch), `tools.rs` (tool defs), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
+| `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
+| `bu-repl` | Persistent Python cells for `browser_exec`: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
 | `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`), `discovery.rs` (Chromium/env), `input.rs` (validated native date/time filling). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Perceive→decide→act loop: `action.rs` (multi-action + reasoning schema), `lib.rs` (loop + vision), `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `message.rs` (multimodal), `openai.rs` (client + retry), `bedrock.rs` (feature-gated), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
@@ -46,6 +47,30 @@ touch Chromium concurrently. Two robustness properties fall out:
 
 Multi-process isolation is stronger than Python's shared profile: each Chromium
 launch gets a unique `user_data_dir`.
+
+## Python cells: `browser_exec`
+
+One long-lived `python3` child (3.9 or newer, first on `PATH`) keeps the
+namespace. It holds no browser connection: every helper is a request over a
+private pipe, and `bu-repl` sends the DevTools command itself on its own socket
+to the same browser. So the URL policy applies to raw `cdp()` calls, a killed
+worker leaves the browser alone, and variables survive a browser relaunch.
+
+- **One tab.** Before a cell's first browser command the REPL takes the actor's
+  active tab; after `new_tab`, `switch_tab` or `close_tab` the actor follows it.
+  Any cell command invalidates the actor's element indexes.
+- **50 s replies.** A cell runs on its own thread. If its call ends first it keeps
+  running, and later calls return the rest. Only `browser_close_all` or the end
+  of the server stops it, with everything it started.
+- **Exclusion.** `browser_exec` and `retry_with_browser_use_agent` refuse to run
+  beside each other.
+- **Environment.** The child gets an allowlist: no keys, no `BROWSER_USE_CDP_URL`.
+  This keeps secrets out of printed output; it is not a sandbox.
+- **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
+  are checked first. A page that navigates itself (script, redirect, link) can
+  load briefly: the next command is refused and the tab is reset to `about:blank`
+  after the cell. A tab in an attached browser that we did not open is refused but
+  never reset. Python's own network access is not restricted.
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))
 

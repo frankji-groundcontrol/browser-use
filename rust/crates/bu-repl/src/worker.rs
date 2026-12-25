@@ -238,7 +238,9 @@ impl Drop for Worker {
 /// The first usable `python3` on `path`.
 async fn find_python(path: Option<&OsStr>) -> Result<PathBuf, String> {
     let mut stub = false;
-    for dir in std::env::split_paths(path.unwrap_or_default()) {
+    // Absolute directories only: an empty entry means the working directory, which can hold anything.
+    let dirs = std::env::split_paths(path.unwrap_or_default()).filter(|dir| dir.is_absolute());
+    for dir in dirs {
         let python = dir.join("python3");
         let runs = python
             .metadata()
@@ -346,9 +348,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_python_is_named() {
-        let error = find_python(Some(OsStr::new("/nonexistent")))
-            .await
-            .unwrap_err();
+        let dir = StateDir::create().unwrap();
+        let planted = dir.path().join("python3");
+        std::fs::write(&planted, "").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().as_os_str();
+        assert_eq!(find_python(Some(path)).await, Ok(planted.clone()));
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = find_python(Some(path)).await.unwrap_err();
+        std::fs::remove_file(planted).unwrap();
+        assert_eq!(find_python(Some(OsStr::new("."))).await, Err(error.clone()));
         assert!(
             error.contains("no python3 on this server's PATH"),
             "{error}"

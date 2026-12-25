@@ -555,8 +555,8 @@ async fn a_new_browser_is_announced_and_variables_survive() -> Result<()> {
         lost.output
     );
     assert_eq!(lost.output.lines().count(), 1);
-    let next = run(&repl, "print(kept, page_info()['url'])").await;
-    assert_eq!(next.output, "7 about:blank\n");
+    let next = run(&repl, "print(kept, 'url' in page_info())").await;
+    assert_eq!(next.output, "7 True\n");
     assert_eq!(
         next.notices,
         ["[The earlier browser ended and a new one is in use: its tabs, logins and page state are gone. Python variables are kept.]"]

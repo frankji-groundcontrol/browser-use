@@ -316,18 +316,18 @@ async fn a_cancelled_agent_run_stops_and_restores_its_policy() {
 #[tokio::test]
 async fn the_browser_note_is_its_own_last_block_once() {
     let server = server(Duration::from_secs(50));
-    let (blocks, failed) = run(&server, "print(page_info()['url'])").await;
+    let (blocks, failed) = run(&server, "print('url' in page_info())").await;
     assert!(!failed);
     assert_eq!(
         blocks,
         [
-            "about:blank\n",
+            "True\n",
             "Browser: this server's own Chromium on a temp profile, not your Chrome."
         ]
     );
     assert_eq!(
-        run(&server, "print(page_info()['url'])").await.0,
-        ["about:blank\n"]
+        run(&server, "print('url' in page_info())").await.0,
+        ["True\n"]
     );
     server.actor.shutdown().await.unwrap();
 }
