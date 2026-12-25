@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
+    time::Duration,
 };
 
 use anyhow::{anyhow, Result};
@@ -13,6 +14,9 @@ use bu_cdp::{
 use serde_json::Value;
 
 use crate::{ActorHandle, BrowserActor, Command};
+
+/// Normally the actor is idle and this is not reached.
+const RESTORE_WAIT: Duration = Duration::from_secs(1);
 
 /// State callers read or set without queueing behind a running command.
 #[derive(Debug, Clone, Default)]
@@ -121,6 +125,19 @@ impl ActorHandle {
     pub fn policy(&self) -> UrlPolicy {
         let policy = self.shared.policy.read();
         policy.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Puts a policy back in force at once. A command that is still running, or was sent before,
+    /// ends under the one it found. [`Self::set_policy`] would wait for it.
+    pub async fn restore_policy(&self, policy: UrlPolicy) {
+        self.shared.publish(&policy);
+        if let Some(guard) = self.nav_guard() {
+            guard.set_policy(policy.clone()).await;
+        }
+        // The actor's own copy, before any later command.
+        let actor = self.clone();
+        let queued = tokio::spawn(async move { actor.set_policy(policy).await });
+        let _ = tokio::time::timeout(RESTORE_WAIT, queued).await;
     }
 
     /// Whether JavaScript dialogs stay open for the caller to answer. Otherwise they are accepted

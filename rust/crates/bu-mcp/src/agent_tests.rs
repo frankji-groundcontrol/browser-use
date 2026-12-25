@@ -268,3 +268,45 @@ async fn a_call_that_waits_for_another_run_says_so() {
     heard.retain(|line| line != "2: started");
     assert_eq!(heard, expected);
 }
+
+/// A page of another call that sends nothing holds the browser for 20 s.
+#[cfg(feature = "live-chrome")]
+#[tokio::test]
+async fn a_cancelled_run_gives_its_domains_up_at_once_while_the_browser_is_busy() {
+    use std::time::Duration;
+
+    let _lock = LLM_ENV_LOCK.lock().await;
+    let (_env, _) = model(vec![]).await;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url = format!("http://{}/", silent.local_addr().unwrap());
+    let server = BrowserUseMcpServer::new();
+    let base = server.actor.policy();
+    server.actor.debug_target(true).await.unwrap();
+
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let arguments = json!({"task": "t", "allowed_domains": ["127.0.0.1"]});
+    let running = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let cancelled = async { drop(cancelled.await) };
+            server.call_until(request(arguments), None, cancelled).await
+        })
+    };
+    while server.actor.policy() == base {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let actor = server.actor.clone();
+    let busy = tokio::spawn(async move { actor.navigate(silent_url, false).await });
+    let held = silent.accept().await.unwrap();
+    cancel.send(()).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), running).await;
+    let ended = ended.expect("the run hangs").unwrap().unwrap();
+    assert_eq!(ended, crate::cancelled_result());
+    assert_eq!(server.actor.policy(), base);
+
+    // Commands sent from now on find it restored as well.
+    drop((held, silent));
+    assert_eq!(server.actor.get_policy().await.unwrap(), base);
+    assert!(busy.await.unwrap().is_err());
+    server.actor.shutdown().await.unwrap();
+}
