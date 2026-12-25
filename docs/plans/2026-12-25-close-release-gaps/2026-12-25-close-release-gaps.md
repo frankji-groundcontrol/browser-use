@@ -32,7 +32,8 @@ All on Playwright Chromium build 1254, headless, with `ftp:` links.
       where we may not interfere (an attached Chrome, a profile of the user).
 - [ ] Navigation guard: a disallowed page is refused before its request leaves the
       browser, as upstream's `Guard` does. The checks after the fact stay.
-- [ ] Merge upstream `68dd14f0b..9eee74e3a` and port what applies.
+- [ ] Merge upstream `68dd14f0b..9eee74e3a` and port what applies
+      ([commit by commit](upstream-map.md)).
 - [ ] CI: Rust on Linux and macOS, one headed run on each, and the Python workflows on
       `franky-rust`.
 - [ ] The judge cannot hold a finished answer for minutes; the cause of the flaky

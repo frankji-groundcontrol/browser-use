@@ -70,7 +70,7 @@ pub use nav_guard::NavGuard;
 pub use navigation::{refuse_app_url, require_full_url};
 pub use page_events::DialogSwitch;
 pub use repl::BrowserKind;
-pub use security::UrlPolicy;
+pub use security::{has_inner_star, UrlPolicy};
 pub use select::SelectOptionOutcome;
 pub use upload::{FileInput, UploadOutcome};
 
