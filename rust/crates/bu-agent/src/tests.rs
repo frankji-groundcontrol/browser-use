@@ -597,6 +597,37 @@ async fn a_long_history_is_replaced_by_a_checkpoint() {
 }
 
 #[tokio::test]
+async fn a_summary_that_was_cut_off_is_not_used_but_counts_as_usage() {
+    let long = |n: usize| python(format!("print({n}) #{}", "x".repeat(70_000)));
+    let model = Model::new(vec![
+        long(1),
+        long(2),
+        long(3),
+        Reply::Raw(json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "HALF A SUMM"}]}],
+            "usage": {"input_tokens": 1000, "output_tokens": 16384},
+        })),
+        python("4"),
+        Reply::Text("SUMMARY".into()),
+        finish("done"),
+    ]);
+    let report = run(&model, options(10)).await;
+    assert_eq!(report.final_result, "done", "{report:?}");
+    let requests = model.requests();
+    let sent = |n: usize| requests[n].to_string();
+    assert!(sent(4).contains("print(1) #") && !sent(4).contains("HALF A SUMM"));
+    assert!(sent(5).contains("print(1) #") && requests[5].get("tools").is_none());
+    assert!(sent(6).contains("SUMMARY") && !sent(6).contains("print(1) #"));
+    let usage = &report.usage;
+    assert_eq!(
+        (report.steps, usage.requests, usage.input, usage.output),
+        (5, 7, 1060, 16390)
+    );
+}
+
+#[tokio::test]
 async fn a_request_over_the_context_window_is_compacted_and_sent_once_more() {
     let over = || Reply::Fails(400, "prompt is too long: 210000 tokens > 200000 maximum");
     let cell = |n: usize| python(format!("print({n}) #{}", "x".repeat(5_000)));

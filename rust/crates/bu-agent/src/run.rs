@@ -423,6 +423,11 @@ impl<F: FnMut(&str) + Send> Run<'_, F> {
         };
         let done = done.await;
         if let Err(error) = &done {
+            // One that was cut off was billed all the same.
+            let cut_off = error.downcast_ref::<LlmError>();
+            if let Some(usage) = cut_off.and_then(|error| error.usage.as_ref()) {
+                self.usage.add(Some(usage));
+            }
             tracing::warn!("Compaction failed, continuing with the full history: {error:#}");
         }
         done.is_ok()
