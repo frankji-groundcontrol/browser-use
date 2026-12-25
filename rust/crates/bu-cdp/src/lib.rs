@@ -37,6 +37,7 @@ use chromiumoxide::{
 use futures_util::StreamExt;
 use tokio::{sync::RwLock, task::JoinHandle};
 
+mod app_links;
 mod ax_tree;
 mod capture;
 mod discovery;
@@ -62,6 +63,7 @@ use geometry::Rect;
 use keys::{editing_command_events, plan_key_press, KeyEvent, KeyPhase};
 use page_events::PageEvents;
 
+pub use app_links::leads_to_app;
 pub use downloads::Downloads;
 pub use input::TypeOutcome;
 pub use nav_guard::NavGuard;
@@ -297,6 +299,7 @@ impl BrowserSession {
             }
             None => {
                 let (dir, lock) = unique_user_data_dir()?;
+                app_links::block_in(&dir)?;
                 (dir.clone(), Some((dir, lock)))
             }
         };
@@ -365,6 +368,7 @@ impl BrowserSession {
         scratch_user_data_dir: Option<(PathBuf, std::fs::File)>,
         attached: bool,
     ) -> Self {
+        app_links::set_up(&mut handler, attached, scratch_user_data_dir.is_some());
         let healthy = Arc::new(AtomicBool::new(true));
         let handler_healthy = healthy.clone();
         let handler_task = tokio::spawn(async move {
@@ -390,6 +394,8 @@ impl BrowserSession {
         let events = PageEvents::new(!attached);
         tokio::spawn(events.clone().listen(Arc::downgrade(&browser)));
         let guard = NavGuard::new(Arc::downgrade(&browser), attached, events.clone());
+        let app_links = app_links::watch(events.clone(), Arc::downgrade(&browser), attached);
+        tokio::spawn(app_links);
 
         Self {
             browser,
@@ -840,9 +846,14 @@ impl BrowserPage {
             .context("failed to decode page title")?;
         // Chrome reports its error page under the URL that failed; only the document
         // itself says what it is.
-        let load_error = self
-            .events
-            .load_error(self.page.target_id().inner(), &document_url);
+        let load_error = match document_url.starts_with("chrome-error:") {
+            true => self.stopped_app_link().await,
+            false => None,
+        };
+        let load_error = load_error.or_else(|| {
+            self.events
+                .load_error(self.page.target_id().inner(), &document_url)
+        });
         Ok(PageState {
             // None until the frame tree is read, empty until a new tab first navigates.
             url: url.unwrap_or(document_url),
@@ -967,6 +978,7 @@ impl BrowserPage {
         if window_moved {
             return Ok(());
         }
+        self.require_input().await?;
         // Chrome never answers a wheel event sent to a tab it does not paint.
         if self.is_hidden().await {
             self.activate().await.context("failed to show the tab")?;
@@ -1396,6 +1408,7 @@ impl BrowserPage {
 
     /// Dispatches a synthetic mouse click at viewport coordinates.
     pub async fn click_coordinates(&self, x: f64, y: f64) -> Result<()> {
+        self.require_input().await?;
         self.dispatch_mouse_event(DispatchMouseEventType::MousePressed, x, y)
             .await?;
         self.dispatch_mouse_event(DispatchMouseEventType::MouseReleased, x, y)
@@ -1512,7 +1525,9 @@ impl BrowserPage {
     ///
     /// What each event carries (editing commands, text) is decided in [`keys`].
     pub async fn press_key(&self, key: &str) -> Result<()> {
-        for (phase, event) in plan_key_press(key)? {
+        let events = plan_key_press(key)?;
+        self.require_input().await?;
+        for (phase, event) in events {
             self.dispatch_key_event(phase, &event).await?;
         }
         Ok(())

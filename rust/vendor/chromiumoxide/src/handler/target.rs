@@ -339,6 +339,9 @@ impl Target {
                 self.init_state = TargetInit::InitializingFrame(FrameManager::init_commands(
                     self.config.request_timeout,
                 ));
+                if self.config.attached_by_browser {
+                    return self.poll(cx, now);
+                }
                 let params = AttachToTargetParams::builder()
                     .target_id(self.target_id().clone())
                     .flatten(true)
@@ -612,6 +615,8 @@ pub struct TargetConfig {
     pub viewport: Option<Viewport>,
     pub request_intercept: bool,
     pub cache_enabled: bool,
+    /// vendored change: the browser attaches by itself, see `Handler::hold_new_pages`
+    pub attached_by_browser: bool,
 }
 
 impl Default for TargetConfig {
@@ -622,6 +627,7 @@ impl Default for TargetConfig {
             viewport: Default::default(),
             request_intercept: false,
             cache_enabled: true,
+            attached_by_browser: false,
         }
     }
 }

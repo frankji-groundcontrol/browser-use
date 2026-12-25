@@ -21,6 +21,8 @@ use tokio::task::JoinSet;
 use tokio::time::{timeout, Duration};
 
 #[cfg(feature = "live-chrome")]
+mod app_links;
+#[cfg(feature = "live-chrome")]
 mod capture;
 #[cfg(feature = "live-chrome")]
 mod cells;

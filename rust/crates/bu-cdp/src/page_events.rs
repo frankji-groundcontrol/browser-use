@@ -20,6 +20,8 @@ use futures_util::StreamExt;
 use serde_json::Value;
 use tokio::sync::watch;
 
+use crate::app_links::AppLinks;
+
 /// Longest dialog message reported, in characters.
 const MAX_DIALOG_CHARS: usize = 300;
 /// A page can raise dialogs on a timer for hours before anyone reads about them.
@@ -47,6 +49,7 @@ struct Shared {
     accept_dialogs: watch::Sender<bool>,
     /// Every open dialog, by target id, with the session that heard of it and so can answer it.
     dialogs: Mutex<HashMap<String, (SessionId, Value)>>,
+    app_links: AppLinks,
 }
 
 /// Lines for the next tool result, oldest first, each with how often it came in a row.
@@ -69,7 +72,12 @@ impl PageEvents {
             theirs: Mutex::default(),
             accept_dialogs: watch::Sender::new(true),
             dialogs: Mutex::default(),
+            app_links: AppLinks::default(),
         }))
+    }
+
+    pub(crate) fn app_links(&self) -> &AppLinks {
+        &self.0.app_links
     }
 
     pub(crate) fn add_page(&self, target_id: &str) {
@@ -78,7 +86,7 @@ impl PageEvents {
         }
     }
 
-    fn is_ours(&self, target_id: &str) -> bool {
+    pub(crate) fn is_ours(&self, target_id: &str) -> bool {
         match &self.0.ours {
             Some(ours) => {
                 lock(ours).contains(target_id) || lock(&self.0.driven).as_deref() == Some(target_id)
@@ -302,6 +310,23 @@ impl DialogSwitch {
             Some((session, _)) => answer(self.browser.clone(), session, accept, prompt_text).await,
             None => false,
         }
+    }
+
+    /// What [`crate::BrowserSession::take_notices`] would return now, with what is known of `tab`, for a
+    /// client that acted over a connection of its own.
+    pub async fn take_notices(&self, tab: Option<&str>) -> Vec<String> {
+        // After the first answer this connection has heard of all that happened before, and after
+        // the second it has been noted.
+        let caught_up = async {
+            let browser = self.browser.upgrade()?;
+            let browser = browser.read().await;
+            browser.version().await.ok()?;
+            browser.version().await.ok()
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), caught_up).await;
+        let mut notices = self.events.take_notices();
+        notices.extend(tab.and_then(|tab| self.events.app_links().untold(tab)));
+        notices
     }
 
     /// Counts a tab that another client of ours opened as ours.

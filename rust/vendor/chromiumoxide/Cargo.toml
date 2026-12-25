@@ -13,7 +13,10 @@
 # 5. Messages that do not parse. Every one was an error in the log, an answer among them left its
 #    command waiting for 30 s, and Chrome 158 changed three events. read() in src/conn.rs fails the
 #    command at once and skips such an event with a debug line.
-# Remove this copy once a release handles all five.
+# 6. Commands that a page has to get before its own scripts run. Handler::hold_new_pages lets Chrome
+#    hold each new page until it has those of Handler::before_scripts. Frames from another site,
+#    also inside one another, get them on their own sessions, whose events count as their page's.
+# Remove this copy once a release handles all six.
 
 [package]
 edition = "2021"

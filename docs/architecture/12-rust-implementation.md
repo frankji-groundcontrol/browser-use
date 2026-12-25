@@ -19,7 +19,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`dialogs.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `app_links.rs` (links to other apps), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -108,6 +108,27 @@ download, an empty answer or a silent server is an error, and the tab keeps its 
 `browser_go_back` watches the tab's history instead of a load event, which a page
 from the back/forward cache never fires.
 
+## Links to other apps
+
+Chrome hands `mailto:` to the mail app without asking. For `slack:` and the like it asks
+in a prompt that no DevTools command sees or closes, and until the tab leaves the site its
+page gets no mouse and no keys. `bu-cdp/app_links.rs` keeps pages from getting there:
+
+- **A URL we are asked to open** is refused (`refuse_app_url`). Its list of the browser's
+  own schemes also makes the two guards below.
+- **A listener in every page of a browser launched here**, also in popups, tabs of a cell
+  and frames, runs in a JavaScript world of its own. It cancels a link, a script or a form,
+  and the page stays as it is. Chrome holds each new page until it has the listener.
+- **A block list in the throwaway profile** stops what no listener hears of: the first page
+  of a frame or a tab, and a redirect. These end on an error page. A profile of the user
+  gets no block list, so there the next point applies to those.
+- **Where nothing is stopped**, in an attached browser or such a profile, the request marks
+  the tab. Before the next click or key there the mouse is moved over a spot of ours, on
+  top of the page. If the page does not notice, the command is an error that names the link.
+  Typing by index still works, because that text does not come through the keyboard.
+
+What was stopped or asked for is a notice in the next reply, or in the cell's own.
+
 ## Secret fields
 
 Password, one-time-code and card fields are recognised by their attributes, or by an
@@ -127,7 +148,7 @@ own settings and its downloads are not reported.
 ## Vendored `chromiumoxide`
 
 [`rust/vendor/chromiumoxide`](../../rust/vendor/chromiumoxide) is the published
-0.7.0 with five fixes inside the crate; its `Cargo.toml` explains them. See the
+0.7.0 with six changes inside the crate; its `Cargo.toml` explains them. See the
 [follow-up](../issues/2026-12-25-vendored-chromiumoxide.md).
 
 ## DOM perception ([03](03-dom-perception-pipeline.md))

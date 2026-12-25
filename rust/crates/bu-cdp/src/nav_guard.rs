@@ -227,11 +227,6 @@ impl NavGuard {
         lock(&self.0.refusals).iter().any(|known| known.tab == tab)
     }
 
-    /// As [`BrowserSession::take_notices`], without waiting for a running command.
-    pub fn take_notices(&self) -> Vec<String> {
-        self.0.events.take_notices()
-    }
-
     fn has(&self, target_id: &str) -> bool {
         self.scopes().iter().any(|scope| scope.is_tab(target_id))
     }

@@ -1,10 +1,10 @@
-# `chromiumoxide` 0.7.0 is vendored with five fixes
+# `chromiumoxide` 0.7.0 is vendored with six changes
 
 Status: open
 Found: 2026-12-25
 
 `rust/vendor/chromiumoxide` is the published 0.7.0 crate (its source matches the
-crates.io archive whose checksum was in `Cargo.lock`) plus about 150 lines, each
+crates.io archive whose checksum was in `Cargo.lock`) plus about 350 lines, each
 marked "vendored change":
 
 1. Half of a cut emoji arrives as a lone `\udXXX` escape, which `serde_json`
@@ -25,6 +25,10 @@ marked "vendored change":
    here uses them. Such an event is now skipped with a debug line that names it. An
    answer that does not parse left its command waiting for 30 s; it now fails the
    command at once.
+6. Nothing could reach a page before its own scripts ran, and frames from another site not
+   at all. Chrome now holds each new page of a browser launched here until it has the
+   listener for [links to other apps](2026-12-25-app-links-swallow-clicks.md). Frames get it
+   on their own sessions.
 
 An answer to `DOM.getDocument` still does not parse when the page is nested about 60
 elements deep: `serde_json` stops at 128 levels. `browser_get_state` then fails at once,
@@ -41,7 +45,8 @@ Move the workspace to the newest `chromiumoxide`, delete `rust/vendor`, and run
 `half_an_emoji_in_the_page_does_not_break_reading_it`,
 `a_dialog_in_a_popup_does_not_freeze_the_tools`,
 `a_popups_own_dialog_waits_for_the_cells_answer` and the `navigation` tests in `bu-mcp`,
-and `a_download_or_a_silent_server_is_no_page_and_spares_the_next_one`,
+the `app_link` tests in `bu-mcp`, `bu-cdp` and `bu-repl`, and
+`a_download_or_a_silent_server_is_no_page_and_spares_the_next_one`,
 `an_event_newer_than_the_client_is_no_error` and
 `a_command_whose_answer_cannot_be_read_fails_at_once` in `bu-cdp`. If one fails, offer
 that fix upstream and keep only its part of the copy.

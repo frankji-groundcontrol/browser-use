@@ -1,8 +1,8 @@
 # Issue records
 
-- [2026-12-25 — Links to other apps swallow clicks](2026-12-25-app-links-swallow-clicks.md) — after a clicked `facetime:` or `slack:` link, later clicks on that site do nothing until the tab visits another site.
+- [2026-12-25 — Links to other apps swallow clicks](2026-12-25-app-links-swallow-clicks.md) — resolved: a page that opened `slack:` or `mailto:` lost every later click or started the app; it is stopped and reported now.
 
-- [2026-12-25 — Vendored `chromiumoxide`](2026-12-25-vendored-chromiumoxide.md) — 0.7.0 carries five fixes in `rust/vendor` until a release has them.
+- [2026-12-25 — Vendored `chromiumoxide`](2026-12-25-vendored-chromiumoxide.md) — 0.7.0 carries six changes in `rust/vendor` until a release has them.
 
 - [2026-12-25 — Headless shell chosen over full Chromium](2026-12-25-headless-shell-chosen-over-full-chromium.md)
   — resolved: text sorting picked the wrong browser, so clipboard reads were empty on MBP-local.

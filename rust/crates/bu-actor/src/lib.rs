@@ -17,13 +17,13 @@ use tokio::sync::{mpsc, oneshot};
 
 mod repl;
 
-pub use bu_cdp::refuse_app_url;
 pub use bu_cdp::BrowserKind;
 pub use bu_cdp::ScreenshotFormat;
 pub use bu_cdp::SelectOptionOutcome;
 pub use bu_cdp::TypeOutcome;
 pub use bu_cdp::UploadOutcome;
 pub use bu_cdp::UrlPolicy as BrowserUrlPolicy;
+pub use bu_cdp::{leads_to_app, refuse_app_url};
 pub use repl::{DebugTarget, Driving};
 
 const SESSION_ID: &str = "default";
