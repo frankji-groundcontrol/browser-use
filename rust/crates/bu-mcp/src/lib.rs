@@ -323,6 +323,12 @@ impl BrowserUseMcpServer {
             ClickOutcome::NewTabUnsupported => {
                 format!("Clicked element {index} (new tab not supported for non-link elements)")
             }
+            ClickOutcome::TakenBy(taker) => {
+                format!(
+                    "Clicked element {index}, but {taker} took the click there. If the page did not \
+                     react, close what is in the way (browser_screenshot shows it) and click again"
+                )
+            }
         };
         Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
     }

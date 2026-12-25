@@ -19,7 +19,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout. | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`dialogs.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom_tree.rs` (the page's nodes as a list), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `app_links.rs` (links to other apps), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom_tree.rs` (the page's nodes as a list), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `aim.rs` (where to click an element), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `app_links.rs` (links to other apps), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -111,6 +111,27 @@ download, an empty answer or a silent server is an error, and the tab keeps its 
 `browser_go_back` waits up to 5 s for the tab's next document instead of a load event,
 which a page from the back/forward cache never fires. It is an error if the URL policy
 refused where it led.
+
+## Clicks by index
+
+Chrome gives a mouse click to whatever is at that point and reports success either way. So
+`browser_click` with an index first asks Chrome what lies in the middle of the element
+(`aim.rs`, `DOM.getNodeForLocation`):
+
+- The element, a part of it, its label or, when it takes no mouse itself, what it lies in:
+  the click goes there, and nothing scrolls.
+- Anything else: the element is scrolled into view, through every frame and scroll box
+  around it. If its middle is still covered, 24 more spots of its box are tried, but none
+  on another control inside it, and then once more with the element in the middle of the
+  screen, away from bars at the edges.
+- If no spot is free, the click goes to the middle all the same, because an overlay often
+  handles it, and the reply names what took it.
+- An element that no scrolling brings on screen, such as Flutter's 1×1 placeholder, gets
+  `HTMLElement.click()`. So does one that was off the screen and is covered once it is there.
+
+For a link in text set in columns Chrome names the wrong place. That is corrected in the page
+itself but not in a frame, where the reply says which element took the click. Clicks at
+coordinates go where they are told. Typing and selecting by index use no mouse.
 
 ## Links to other apps
 
