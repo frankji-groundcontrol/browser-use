@@ -1,6 +1,6 @@
 # 13 · Python 1.0 engine (upstream)
 
-Upstream browser-use 1.0 (merged here at 1.0.12, `68dd14f0b`) replaced the 0.x
+Upstream browser-use 1.0 (1.0.12, merged here up to `9eee74e3a`) replaced the 0.x
 design in pages 00–11. The model no longer picks one action per step from a DOM
 dump. It writes Python in one persistent REPL that has the
 [browser-harness](https://github.com/browser-use/browser-harness) helpers and raw
