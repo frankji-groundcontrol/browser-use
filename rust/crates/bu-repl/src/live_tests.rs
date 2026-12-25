@@ -771,6 +771,38 @@ async fn an_attached_browser_keeps_its_own_tabs_and_survives_a_dropped_connectio
     Ok(())
 }
 
+/// The person's own dialog, open since before the first cell: only a cell may answer it.
+#[tokio::test]
+async fn a_cell_answers_a_dialog_in_a_tab_of_somebody_elses_browser() -> Result<()> {
+    let person = ActorHandle::spawn();
+    person.hold_dialogs(true);
+    let page = "data:text/html,<title>-</title><script>setTimeout(()=>{document.title='kept:'+confirm('Discard?')},3000)</script>";
+    person.navigate(page.into(), false).await?;
+    std::env::set_var(
+        "BROWSER_USE_CDP_URL",
+        person.debug_target(true).await?.websocket_url,
+    );
+    let actor = ActorHandle::spawn();
+    actor.debug_target(false).await?;
+    std::env::remove_var("BROWSER_USE_CDP_URL");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    let repl = Repl::new(actor.clone(), Mode::Mcp);
+    let began = Instant::now();
+    let asked = ok(&repl, "print(page_info())").await;
+    assert!(asked.contains("'message': 'Discard?'"), "{asked}");
+    let answered = ok(
+        &repl,
+        "_ = cdp('Page.handleJavaScriptDialog', accept=False); print(js('document.title'))",
+    )
+    .await;
+    assert_eq!(answered, "kept:false\n");
+    assert!(began.elapsed() < Duration::from_secs(8));
+    actor.shutdown().await?;
+    person.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn sessions_reattach_and_only_the_current_tab_reports_network() -> Result<()> {
     let server =

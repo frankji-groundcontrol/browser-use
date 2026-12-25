@@ -135,6 +135,13 @@ impl Downloads {
     }
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // Only an empty one: the caller was given the paths of the files in the others.
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
 impl Download {
     fn fail(&mut self) {
         self.end = Some(format!("[download did not finish: {}]", self.name));
@@ -289,6 +296,8 @@ mod tests {
         );
         assert!(downloads.take_notices().is_empty());
         fs::remove_file(saved).unwrap();
-        assert!(downloads.remove_if_empty());
+        let dir = downloads.dir().to_owned();
+        drop(downloads);
+        assert!(!dir.exists());
     }
 }

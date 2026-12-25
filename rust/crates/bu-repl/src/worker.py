@@ -272,7 +272,13 @@ def page_info():
     while True:
         if dialog := _ask('dialog'):
             return {'dialog': dialog}
-        if raw := js(_PAGE_INFO_JS):
+        try:
+            raw = js(_PAGE_INFO_JS)
+        except RuntimeError:
+            if dialog := _ask('dialog'):  # it opened in between
+                return {'dialog': dialog}
+            raise
+        if raw:
             return json.loads(raw)
         if time.monotonic() >= deadline:
             raise RuntimeError(
