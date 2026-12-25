@@ -7,8 +7,9 @@
 //! | `*.example.com` | `example.com` and every subdomain, http and https |
 //! | `localhost:3000` | that host on that port |
 //! | `https://example.com` | that scheme and host on the default port (prohibited: every port) |
-//! | `https://example.com/docs` | that path and what is below it; prohibited: every path and query that starts with it, so `/docs-old` and `/docs?x` too |
+//! | `https://example.com/docs`, `example.com/docs` | that path and what is below it; prohibited: every path and query that starts with it, so `/docs-old` and `/docs?x` too |
 //! | `http*://*.example.com/*`, `http://localhost:*` | globs on scheme, host, port and path |
+//! | `app*.example.com` | a `*` inside a host stays within one label: `app1.example.com`, not `app1.eu.example.com`. Only `*` alone and `*.example.com` span several; with a scheme the latter leaves out `example.com` itself |
 
 use std::net::IpAddr;
 
@@ -158,50 +159,46 @@ fn canonical_host(host: &str) -> String {
 /// covers everything that starts with it.
 fn pattern_matches(pattern: &str, url: &Url, host: &str, prohibited: bool) -> bool {
     let pattern = pattern.trim();
-    let port_matches = |pattern: &str| {
-        let port = url.port_or_known_default();
+    // `://` can also stand in a path.
+    let (scheme, rest) = match pattern.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '?', '#']) => (Some(scheme), rest),
+        _ => (None, pattern),
+    };
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if pattern.contains('\\') || authority.contains('@') {
+        return false;
+    }
+    let (host_pattern, port) = split_port(authority);
+    let port_matches = || {
+        let shown = url.port_or_known_default();
         glob_match(
-            pattern,
-            &port.map(|port| port.to_string()).unwrap_or_default(),
+            port,
+            &shown.map(|port| port.to_string()).unwrap_or_default(),
         )
     };
-    if let Some((scheme, rest)) = pattern.split_once("://") {
-        let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-        let (host_pattern, port) = split_port(authority);
-        return !pattern.contains('\\')
-            && !authority.contains('@')
-            && glob_match(&scheme.to_ascii_lowercase(), url.scheme())
-            && host_matches(host_pattern, host)
+    let site_matches = if let Some(scheme) = scheme {
+        glob_match(&scheme.to_ascii_lowercase(), url.scheme())
+            && host_matches(host_pattern, host, false)
             && if port.is_empty() {
                 prohibited || url.port().is_none()
             } else {
-                port_matches(port)
+                port_matches()
             }
-            && tail_matches(tail, url, prohibited);
-    }
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    let (host_pattern, port) = split_port(pattern);
-    if !port.is_empty() && !port_matches(port) {
-        return false;
-    }
-    if let Some(domain) = host_pattern
-        .strip_prefix("*.")
-        .filter(|domain| !domain.contains('*'))
-    {
-        return is_or_is_under(host, &canonical_host(domain));
-    }
-    if host_matches(host_pattern, host) {
-        return true;
-    }
-    let domain = canonical_host(host_pattern);
-    if prohibited {
-        is_or_is_under(host, &domain)
     } else {
-        // `www.` is implied for `a.b` only, not for `mail.a.b` or `a.co.uk`.
-        domain.matches('.').count() == 1 && host.strip_prefix("www.") == Some(domain.as_str())
-    }
+        matches!(url.scheme(), "http" | "https")
+            && (port.is_empty() || port_matches())
+            && (host_matches(host_pattern, host, true) || {
+                let domain = canonical_host(host_pattern);
+                if prohibited {
+                    is_or_is_under(host, &domain)
+                } else {
+                    // `www.` is implied for `a.b` only, not for `mail.a.b` or `a.co.uk`.
+                    domain.matches('.').count() == 1
+                        && host.strip_prefix("www.") == Some(domain.as_str())
+                }
+            })
+    };
+    site_matches && tail_matches(tail, url, prohibited)
 }
 
 fn is_or_is_under(host: &str, domain: &str) -> bool {
@@ -218,25 +215,34 @@ fn split_port(authority: &str) -> (&str, &str) {
     authority.rsplit_once(':').unwrap_or((authority, ""))
 }
 
-fn host_matches(pattern: &str, host: &str) -> bool {
+/// `apex`: `*.example.com` covers `example.com` too.
+fn host_matches(pattern: &str, host: &str, apex: bool) -> bool {
+    if pattern == "*" {
+        return true;
+    }
     if !pattern.contains('*') {
         return canonical_host(pattern) == host;
     }
-    // Labels without a `*` still convert, so `*.bücher.de` meets its punycode host.
-    let glob: Vec<String> = pattern
-        .split('.')
-        .map(|label| {
-            if label.is_ascii() || label.contains('*') {
-                label.to_ascii_lowercase()
+    if let Some(domain) = pattern
+        .strip_prefix("*.")
+        .filter(|domain| !domain.contains('*'))
+    {
+        let domain = canonical_host(domain);
+        return is_or_is_under(host, &domain) && (apex || host != domain);
+    }
+    let labels = host.split('.');
+    let parts = pattern.split('.');
+    labels.clone().count() == parts.clone().count()
+        && labels.zip(parts).all(|(label, part)| {
+            if part.is_ascii() || part.contains('*') {
+                glob_match(&part.to_ascii_lowercase(), label)
             } else {
-                canonical_host(label)
+                canonical_host(part) == label
             }
         })
-        .collect();
-    glob_match(&glob.join("."), host)
 }
 
-/// Path, query and fragment of a full-URL pattern.
+/// Path, query and fragment of a pattern.
 fn tail_matches(tail: &str, url: &Url, prohibited: bool) -> bool {
     let Ok(expected) = Url::parse(&format!("http://pattern{tail}")) else {
         return false;

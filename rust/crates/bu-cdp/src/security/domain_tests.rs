@@ -121,6 +121,72 @@ fn glob_patterns() {
 }
 
 #[test]
+fn a_star_inside_a_host_stays_within_one_label() {
+    for (pattern, inside, outside) in [
+        (
+            "https://good.com*",
+            "https://good.common/",
+            "https://good.com.extra.test/",
+        ),
+        ("goo*.com", "https://good.com/", "https://good.extra.com/"),
+        (
+            "https://sub*.example.com",
+            "https://sub1.example.com/",
+            "https://sub1.extra.example.com/",
+        ),
+        ("*.goo*.com", "https://a.good.com/", "https://a.b.good.com/"),
+        ("10.0.*.*", "http://10.0.0.7/", "http://10.0.0.evil.test/"),
+        ("*", "https://a.b.example.com/", "chrome://settings"),
+        (
+            "https://*.example.com",
+            "https://a.b.example.com/",
+            "https://example.com/",
+        ),
+    ] {
+        check(&allow(&[pattern]), &[inside], &[outside]);
+        check(&prohibit(&[pattern]), &[outside], &[inside]);
+    }
+}
+
+#[test]
+fn a_path_works_without_a_scheme() {
+    for (pattern, matching, other) in [
+        (
+            "example.test/",
+            "https://example.test/any",
+            "https://other.test/",
+        ),
+        (
+            "example.test/docs",
+            "http://www.example.test:8080/docs/1",
+            "https://example.test/news",
+        ),
+        (
+            "*.example.test/docs",
+            "http://a.b.example.test/docs/1",
+            "https://example.test/news",
+        ),
+        (
+            "localhost:8080/*/edit",
+            "http://localhost:8080/a/edit",
+            "http://localhost:8081/a/edit",
+        ),
+        (
+            "example.test/redirect://next",
+            "https://example.test/redirect://next",
+            "https://example.test/",
+        ),
+    ] {
+        check(&allow(&[pattern]), &[matching], &[other]);
+        check(&prohibit(&[pattern]), &[other], &[matching]);
+    }
+    // As with a scheme: a prohibited path covers all that starts with it, an allowed one does not.
+    let url = "https://a.example.test/docs-old";
+    check(&prohibit(&["example.test/docs"]), &[], &[url]);
+    check(&allow(&["*.example.test/docs"]), &[], &[url]);
+}
+
+#[test]
 fn www_is_added_only_for_one_dot_domains() {
     check(
         &allow(&["example.com", "example.co.uk", "mail.example.org"]),

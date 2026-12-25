@@ -215,7 +215,7 @@ Browser-side settings are unchanged:
 | Var | Purpose |
 | --- | --- |
 | `BROWSER_USE_HEADLESS` | `true` for servers. |
-| `BROWSER_USE_ALLOWED_DOMAINS` | Optional comma-separated allowlist; navigation off-list is blocked and disallowed pages are reset to `about:blank`. |
+| `BROWSER_USE_ALLOWED_DOMAINS` | Optional comma-separated allowlist; navigation off-list is blocked and disallowed pages are reset to `about:blank`. Entries: `example.com`, `*.example.com` (all subdomains), `example.com/docs`, `https://example.com`. A `*` elsewhere in a host stays within one label. |
 | `BROWSER_USE_PROHIBITED_DOMAINS` | Optional denylist (consulted when no allowlist is set). |
 | `BROWSER_USE_BLOCK_IP_ADDRESSES` | `true` to reject bare-IP navigation (SSRF hardening). |
 | `BROWSER_USE_CDP_URL` | Attach to an already-running Chrome instead of launching one. |

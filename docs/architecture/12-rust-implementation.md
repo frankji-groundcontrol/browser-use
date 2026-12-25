@@ -218,11 +218,14 @@ for proven contracts and broader gaps.
 
 ## Security: URL access policy
 
-`bu-cdp/security.rs` ports Python's `SecurityWatchdog` (`_is_url_allowed`,
-`_is_url_match`, `_is_ip_address`): allowed/prohibited domains with glob +
-root-domain www handling, and `block_ip_addresses` covering dotted/decimal/
-hex/octal IPv4 (exotic Unicode forms are canonicalized upstream by the `url`
-crate's IDNA). The policy is sourced from `BROWSER_USE_ALLOWED_DOMAINS` /
+`bu-cdp/security.rs` follows upstream 1.0's `DomainRules`
+([`domains.py`](../../browser_use/domains.py)): allowed/prohibited domains with
+globs, ports, paths and root-domain www handling, and `block_ip_addresses`
+covering dotted/decimal/hex/octal IPv4 (exotic Unicode forms are canonicalized
+by the `url` crate's IDNA). A `*` inside a host stays within one label: `app*.example.com`
+does not match `app1.eu.example.com`. Only `*` alone and `*.example.com` span
+several, so a prohibited `*ads*` blocks no host with a dot. The table at the top
+of the file lists every form. The policy is sourced from `BROWSER_USE_ALLOWED_DOMAINS` /
 `BROWSER_USE_PROHIBITED_DOMAINS` / `BROWSER_USE_BLOCK_IP_ADDRESSES`, and
 `retry_with_browser_use_agent`'s `allowed_domains` argument scopes an override for
 that run (restored after; agent runs serialized behind a mutex so concurrent runs
