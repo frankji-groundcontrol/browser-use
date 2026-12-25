@@ -98,6 +98,8 @@ fn playwright_roots() -> Vec<PathBuf> {
 
     if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
         roots.push(home.join(".cache").join("ms-playwright"));
+        // Playwright's own default on macOS.
+        roots.push(home.join("Library/Caches/ms-playwright"));
     }
 
     roots
@@ -364,6 +366,15 @@ mod tests {
             p.to_string_lossy()
                 .contains("chrome-mac-arm64/Google Chrome for Testing.app")
         }));
+    }
+
+    #[test]
+    fn playwright_installs_are_found_where_it_puts_them_on_linux_and_macos() {
+        let home = PathBuf::from(env::var("HOME").expect("HOME set in tests"));
+        let roots = playwright_roots();
+        for folder in [".cache/ms-playwright", "Library/Caches/ms-playwright"] {
+            assert!(roots.contains(&home.join(folder)), "{folder}: {roots:?}");
+        }
     }
 
     #[test]
