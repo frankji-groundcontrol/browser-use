@@ -87,8 +87,8 @@ drives the browser owns its dialogs:
 
 In an attached browser the tabs we opened, and their popups, stay ours. In a tab the
 user opened a dialog is ours only while a `browser_*` command acts on that tab, its
-click settle time included. One that opens later belongs to the user: it is left
-open, and a command on that tab fails at once and names it.
+click settle time included. One that opens at another time, or that a cell raises
+there, is left open, and a command on that tab fails at once and names it.
 
 Reports are capped: repeats in a row become one line with a count, and only the last
 20 lines are kept.
