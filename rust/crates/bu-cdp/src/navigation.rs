@@ -11,8 +11,9 @@ use chromiumoxide::{
     cdp::browser_protocol::{
         network::{EventLoadingFailed, EventRequestWillBeSent, RequestId, ResourceType},
         page::{
-            EventFrameNavigated, EventNavigatedWithinDocument, GetNavigationHistoryParams,
-            GetNavigationHistoryReturns, NavigateToHistoryEntryParams, StopLoadingParams,
+            EventFrameNavigated, EventNavigatedWithinDocument, GetFrameTreeParams,
+            GetNavigationHistoryParams, GetNavigationHistoryReturns, NavigateToHistoryEntryParams,
+            StopLoadingParams,
         },
     },
     listeners::EventStream,
@@ -278,12 +279,21 @@ impl BrowserPage {
         Ok(None)
     }
 
-    /// The page that going back leads to, if there is one.
-    pub async fn previous_url(&self) -> Result<Option<String>> {
+    /// The page the tab shows and the one that going back leads to, also while a page that waits for
+    /// another one answers no script.
+    pub async fn history_urls(&self) -> Result<[Option<String>; 2]> {
         let history = self.history().await?;
-        let previous = usize::try_from(history.current_index - 1).ok();
-        let previous = previous.and_then(|at| history.entries.get(at));
-        Ok(previous.map(|entry| entry.url.clone()))
+        let url = |at: i64| {
+            let entry = history.entries.get(usize::try_from(at).ok()?);
+            entry.map(|entry| entry.url.clone())
+        };
+        Ok([url(history.current_index), url(history.current_index - 1)])
+    }
+
+    /// The URL that failed, when the tab shows Chrome's error page.
+    pub(crate) async fn failed_url(&self) -> Option<String> {
+        let tree = self.page.execute(GetFrameTreeParams::default());
+        tree.await.ok()?.result.frame_tree.frame.unreachable_url
     }
 
     async fn history_index(&self) -> Result<i64> {

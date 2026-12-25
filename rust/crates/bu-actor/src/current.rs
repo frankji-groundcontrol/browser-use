@@ -24,11 +24,19 @@ impl BrowserActor {
     /// The current tab for input, which was meant for the page the caller has seen last. When that
     /// tab has closed this fails, once.
     pub(crate) async fn tab_for_input(&mut self) -> Result<BrowserPage> {
+        let page = self.unjudged_tab_for_input().await?;
+        self.guard_page_url(&page).await?;
+        Ok(page)
+    }
+
+    /// [`Self::tab_for_input`], whose page the URL policy still has to judge.
+    pub(crate) async fn unjudged_tab_for_input(&mut self) -> Result<BrowserPage> {
         self.active_session().await?;
         if let Some(line) = self.leave_closed_tab().await? {
             bail!("nothing was sent: {line}. Call browser_get_state before you act on it");
         }
-        self.guard_active_url().await
+        let page = self.active_page().await?;
+        Ok(page)
     }
 
     pub(crate) async fn list_tabs(&mut self) -> Result<Vec<TabInfo>> {

@@ -331,7 +331,10 @@ pre-check before navigating, post-redirect reset, new-tab targets,
 `switch_tab`/`close_tab`/`list_sessions`/`page_state`/`go_back`) resetting a
 disallowed active page to `about:blank`, and `tabs()` filtering disallowed
 background tabs (e.g. from `window.open`). This closed a class of leaks a 3-round
-adversarial verification surfaced.
+adversarial verification surfaced. Chrome's error page counts as the address that failed, so
+that of an allowed site stays and that of a forbidden one is reset. Before it goes back,
+`browser_go_back` judges the page by the tab's history, because a tab that waits for a slow
+server runs no script.
 
 ## Hardening provenance
 

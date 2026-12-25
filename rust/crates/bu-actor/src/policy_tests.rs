@@ -55,6 +55,7 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
         "type",
         "select",
         "upload",
+        "back",
         "scroll",
         "viewport",
         "html",
@@ -116,6 +117,7 @@ async fn forbidden_first_page_and_mutations() -> Result<()> {
                 .upload_files(None, Some("input"), &["Cargo.toml".into()])
                 .await
                 .map(|_| ()),
+            "back" => actor.go_back().await.map(|_| ()),
             "viewport" => actor.set_viewport(400, 300, false).await.map(|_| ()),
             _ => actor.get_html(None).await.map(|_| ()),
         };

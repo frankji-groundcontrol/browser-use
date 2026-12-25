@@ -854,11 +854,10 @@ impl BrowserPage {
             .context("failed to read page title")?
             .into_value()
             .context("failed to decode page title")?;
-        // Chrome reports its error page under the URL that failed; only the document
-        // itself says what it is.
-        let load_error = match document_url.starts_with("chrome-error:") {
-            true => self.stopped_app_link().await,
-            false => None,
+        // Chrome's error page has a URL of its own. It stands for the one that failed.
+        let (failed, load_error) = match document_url.starts_with("chrome-error:") {
+            true => (self.failed_url().await, self.stopped_app_link().await),
+            false => (None, None),
         };
         let load_error = load_error.or_else(|| {
             self.events
@@ -866,7 +865,7 @@ impl BrowserPage {
         });
         Ok(PageState {
             // None until the frame tree is read, empty until a new tab first navigates.
-            url: url.unwrap_or(document_url),
+            url: failed.or(url).unwrap_or(document_url),
             title,
             load_error,
         })

@@ -1,6 +1,7 @@
 //! Navigating to what is no page, and going back, through the MCP tools.
 
 use super::{call, page_events::serve, text_content, BrowserUseMcpServer};
+use bu_actor::BrowserUrlPolicy;
 use rmcp::model::CallToolResult;
 use serde_json::{json, Value};
 use tokio::time::{timeout, Duration};
@@ -271,5 +272,103 @@ async fn a_back_between_two_documents_with_one_url_waits_for_the_page() -> anyho
         assert!(text_content(&back).contains(said), "{back:?}");
         assert_eq!(title(&server).await?, shown);
     }
+    Ok(())
+}
+
+fn loopback_only() -> BrowserUrlPolicy {
+    BrowserUrlPolicy {
+        allowed_domains: vec!["127.0.0.1".into()],
+        ..Default::default()
+    }
+}
+
+/// A tab that waits for the next page runs no script, so nobody can ask it what it shows.
+#[tokio::test]
+async fn going_back_works_while_a_link_waits_for_a_silent_server() -> anyhow::Result<()> {
+    let base = serve(&[
+        ("/", "", "200 OK", "<title>start</title>"),
+        (
+            "/link",
+            "",
+            "200 OK",
+            "<title>link</title><a href=/silent>x</a>",
+        ),
+        ("/silent", "", "", ""),
+        ("/empty", "", "204 No Content", ""),
+    ])
+    .await?;
+    for policy in [BrowserUrlPolicy::default(), loopback_only()] {
+        let server = BrowserUseMcpServer::new();
+        server.actor().set_policy(policy).await?;
+        for path in ["/", "/link"] {
+            let url = format!("{base}{path}");
+            at_once(&server, "browser_navigate", json!({ "url": url })).await?;
+        }
+        assert_eq!(title(&server).await?, "link");
+        at_once(&server, "browser_click", json!({"index": 0})).await?;
+        let back = at_once(&server, "browser_go_back", json!({})).await?;
+        assert_eq!(text_content(&back), "Navigated back");
+        assert_eq!(title(&server).await?, "start");
+
+        // A tab that never got a page has no URL.
+        let popup = "js(\"window.open('/empty'); 1\"); wait(0.5); _ = switch_tab(next(t for t in list_tabs() if not t['title']))";
+        let opened = call("browser_exec", json!({ "code": popup }));
+        let opened = server.call_browser_tool(opened).await?;
+        assert_ne!(opened.is_error, Some(true), "{opened:?}");
+        let back = at_once(&server, "browser_go_back", json!({})).await?;
+        assert!(text_content(&back).contains("no earlier page"), "{back:?}");
+    }
+    Ok(())
+}
+
+/// It stands for the address that failed, not for one of Chrome's own.
+#[tokio::test]
+async fn the_url_policy_judges_an_error_page_by_the_address_that_failed() -> anyhow::Result<()> {
+    let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let allowed = format!("http://{}/gone", gone.local_addr()?);
+    drop(gone);
+    let forbidden = allowed.replace("127.0.0.1", "localhost");
+    let base = serve(&[("/", "", "200 OK", "<title>start</title>")]).await?;
+    let server = BrowserUseMcpServer::new();
+    // The policy comes after the page: it keeps a tab from asking for a forbidden one.
+    let state_at = |url: &str, new_tab: bool| {
+        let (server, arguments) = (&server, json!({ "url": url, "new_tab": new_tab }));
+        async move {
+            let policy = BrowserUrlPolicy::default();
+            server.actor().set_policy(policy).await?;
+            at_once(server, "browser_navigate", arguments).await?;
+            server.actor().set_policy(loopback_only()).await?;
+            at_once(server, "browser_get_state", json!({})).await
+        }
+    };
+    state_at(&base, false).await?;
+    let state = state_at(&allowed, false).await?;
+    assert_ne!(state.is_error, Some(true), "{state:?}");
+    assert_eq!(state.structured_content.expect("state")["url"], allowed);
+    let back = at_once(&server, "browser_go_back", json!({})).await?;
+    assert_eq!(text_content(&back), "Navigated back");
+
+    // Nor is another tab reset for it.
+    state_at(&allowed, false).await?;
+    let state = state_at(&base, true).await?.structured_content;
+    let state = state.expect("state");
+    let tabs = state["tabs"].as_array().expect("tabs");
+    assert!(tabs.iter().any(|tab| tab["url"] == allowed), "{state}");
+    assert_eq!(state["notices"], Value::Null);
+
+    let refused = state_at(&forbidden, false).await?;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    let why = "localhost is not in allowed_domains (127.0.0.1); reset to about:blank";
+    assert!(text_content(&refused).contains(why), "{refused:?}");
+
+    // Going back judges it by the history.
+    let policy = BrowserUrlPolicy::default();
+    server.actor().set_policy(policy).await?;
+    let again = json!({ "url": forbidden });
+    at_once(&server, "browser_navigate", again).await?;
+    server.actor().set_policy(loopback_only()).await?;
+    let refused = at_once(&server, "browser_go_back", json!({})).await?;
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(text_content(&refused).contains(why), "{refused:?}");
     Ok(())
 }

@@ -845,8 +845,14 @@ impl BrowserActor {
 
     /// Navigates back and invalidates the selector cache (the document changed).
     async fn go_back(&mut self) -> Result<Option<String>> {
-        let page = self.tab_for_input().await?;
-        if let Some(url) = page.previous_url().await? {
+        let page = self.unjudged_tab_for_input().await?;
+        let [shown, previous] = page.history_urls().await?;
+        let shown = shown.context("cannot verify active page URL")?;
+        // Empty until the first page of a new tab arrives.
+        if !shown.is_empty() {
+            self.guard_url(&page, &shown).await?;
+        }
+        if let Some(url) = previous {
             self.ensure_url_allowed(&url)?;
         }
         let loading_status = page.go_back().await?;
@@ -913,7 +919,12 @@ impl BrowserActor {
             .state()
             .await
             .context("cannot verify active page URL")?;
-        let Some(why) = self.policy.blocked(&state.url) else {
+        self.guard_url(page, &state.url).await
+    }
+
+    /// Fails when `page` shows a forbidden `url`, and resets it if it is ours.
+    async fn guard_url(&self, page: &BrowserPage, url: &str) -> Result<()> {
+        let Some(why) = self.policy.blocked(url) else {
             return Ok(());
         };
         // Blanking a tab its user opened would lose what they had there.
