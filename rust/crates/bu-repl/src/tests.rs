@@ -387,3 +387,21 @@ async fn an_agent_cells_long_output_keeps_its_error() {
     assert!(long.output.contains("[Truncated. Full captured output: "));
     assert!(long.output.ends_with("ZeroDivisionError: division by zero"));
 }
+
+#[tokio::test]
+async fn agent_cells_run_in_their_workspace() {
+    let repl = repl(Mode::Agent);
+    let workspace = repl.workspace().unwrap();
+    assert_eq!(
+        run(&repl, "import os\nos.getcwd()").await.output.trim(),
+        workspace.to_str().unwrap()
+    );
+    run(&repl, "_ = checkpoint('rows.json', [1])").await;
+    run(&repl, "import os; os.kill(os.getpid(), 9)").await;
+    let read = run(&repl, "print(open('rows.json').read())").await;
+    assert!(!read.failed, "the restarted worker is elsewhere: {read:?}");
+    assert_eq!(repl.workspace().unwrap(), workspace);
+    repl.close().await;
+    assert!(workspace.join("rows.json").is_file());
+    std::fs::remove_dir_all(workspace).unwrap();
+}

@@ -23,8 +23,10 @@ use serde_json::{json, Map, Value};
 
 const SESSION_ID: &str = "default";
 
+mod agent;
 mod exec;
 mod tools;
+use agent::Progress;
 use exec::Exec;
 pub use tools::low_level_tools;
 
@@ -78,13 +80,14 @@ impl BrowserUseMcpServer {
         &self,
         request: CallToolRequestParams,
     ) -> Result<CallToolResult, ErrorData> {
-        self.call_until(request, future::pending()).await
+        self.call_until(request, None, future::pending()).await
     }
 
     /// Runs one tool. `cancelled` ends the two that can run for minutes; the others finish.
     async fn call_until(
         &self,
         request: CallToolRequestParams,
+        progress: Option<Progress>,
         cancelled: impl Future<Output = ()> + Send,
     ) -> Result<CallToolResult, ErrorData> {
         if !low_level_tools()
@@ -116,7 +119,10 @@ impl BrowserUseMcpServer {
             "browser_list_tabs" => self.list_tabs().await,
             "browser_switch_tab" => self.switch_tab(request.arguments).await,
             "browser_close_tab" => self.close_tab(request.arguments).await,
-            "retry_with_browser_use_agent" => self.retry_agent(request.arguments, cancelled).await,
+            agent::TOOL => {
+                self.retry_agent(request.arguments, progress, cancelled)
+                    .await
+            }
             exec::TOOL => tokio::select! {
                 result = self.exec.call(request.arguments.as_ref()) => Ok(result),
                 () = cancelled => Ok(cancelled_result()),
@@ -432,87 +438,6 @@ impl BrowserUseMcpServer {
             Err(error) => return Ok(browser_tool_error("browser_get_html failed", error)),
         };
         Ok(CallToolResult::success(vec![ContentBlock::text(html)]))
-    }
-
-    async fn retry_agent(
-        &self,
-        arguments: Option<Map<String, Value>>,
-        cancelled: impl Future<Output = ()> + Send,
-    ) -> Result<CallToolResult, ErrorData> {
-        tokio::pin!(cancelled);
-        // Serialize agent runs: only one drives the shared browser at a time, and
-        // the scoped-policy save/restore below is reentrancy-safe under overlap.
-        let _agent_guard = tokio::select! {
-            guard = self.agent_lock.lock() => guard,
-            () = &mut cancelled => return Ok(cancelled_result()),
-        };
-        let _browser = match self.exec.reserve() {
-            Ok(browser) => browser,
-            Err(refused) => return Ok(refused),
-        };
-
-        let task =
-            required_str(arguments.as_ref(), "task", "retry_with_browser_use_agent")?.to_owned();
-        let max_steps = optional_i64(arguments.as_ref(), "max_steps")
-            .unwrap_or(100)
-            .max(1) as usize;
-        let model = optional_str(arguments.as_ref(), "model").map(str::to_owned);
-        // Python's retry tool defaults use_vision to true.
-        let use_vision = optional_bool(arguments.as_ref(), "use_vision").unwrap_or(true);
-        // A non-empty allowed_domains confines the agent to those domains for this
-        // run (matching Python's `if allowed_domains:` override); empty/absent = no
-        // override. Restore the base policy afterward.
-        let allowed_domains =
-            optional_string_list(arguments.as_ref(), "allowed_domains").filter(|d| !d.is_empty());
-
-        // Build the LLM BEFORE mutating the policy, so a config error can't
-        // return past the restore and leak the scoped policy into the session.
-        let provider = match build_agent_llm(model).await {
-            Ok(provider) => provider,
-            Err(error) => {
-                return Ok(browser_tool_error(
-                    "retry_with_browser_use_agent failed",
-                    error,
-                ))
-            }
-        };
-
-        let restore = match allowed_domains {
-            Some(domains) => match self.actor.get_policy().await {
-                Ok(base) => {
-                    let scoped = bu_actor::BrowserUrlPolicy {
-                        allowed_domains: domains,
-                        ..base.clone()
-                    };
-                    match self.actor.set_policy(scoped).await {
-                        Ok(_) => Some(base),
-                        Err(error) => {
-                            return Ok(browser_tool_error("browser policy update failed", error))
-                        }
-                    }
-                }
-                Err(error) => return Ok(browser_tool_error("browser policy read failed", error)),
-            },
-            None => None,
-        };
-
-        // No `?` between set_policy(scoped) and the restore below; run_task
-        // returns a report rather than propagating errors, so restore always runs.
-        // A cancelled client stops only the run itself, for the same reason.
-        let report = tokio::select! {
-            report = bu_agent::run_task(task, max_steps, self.actor.clone(), &provider, use_vision) => Some(report),
-            () = &mut cancelled => None,
-        };
-
-        if let Some(base) = restore {
-            let _ = self.actor.set_policy(base).await;
-        }
-        let Some(report) = report else {
-            return Ok(cancelled_result());
-        };
-        Ok(CallToolResult::success(vec![ContentBlock::text(
-            report.to_python_report(),
-        )]))
     }
 
     async fn extract_content(
@@ -869,7 +794,14 @@ impl ServerHandler for BrowserUseMcpServer {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResult, ErrorData>> + Send + '_ {
         // rmcp keeps running a handler whose client cancelled; it only sets this token.
-        async move { self.call_until(request, context.ct.cancelled_owned()).await }
+        async move {
+            let progress = context.meta.get_progress_token().map(|token| Progress {
+                peer: context.peer.clone(),
+                token,
+            });
+            self.call_until(request, progress, context.ct.cancelled_owned())
+                .await
+        }
     }
 }
 
@@ -938,19 +870,6 @@ fn cap_markdown(markdown: &str, limit: usize) -> String {
     }
     let truncated: String = markdown.chars().take(limit).collect();
     format!("{truncated}\n\n[content truncated at {limit} characters]")
-}
-
-fn optional_string_list(arguments: Option<&Map<String, Value>>, key: &str) -> Option<Vec<String>> {
-    arguments
-        .and_then(|args| args.get(key))
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
 }
 
 fn optional_bool(arguments: Option<&Map<String, Value>>, key: &str) -> Option<bool> {

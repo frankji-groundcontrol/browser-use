@@ -533,6 +533,28 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
 }
 
 #[tokio::test]
+async fn visited_pages_leave_out_what_the_policy_hides() -> Result<()> {
+    let server = Server::start(|_| Some(html("<title>page</title>"))).await;
+    let actor = ActorHandle::spawn();
+    actor.set_policy(allow("localhost")).await?;
+    let repl = Repl::new(actor.clone(), Mode::Agent);
+    let (one, two) = (server.other_site("/1"), server.other_site("/2"));
+    ok(
+        &repl,
+        &format!("_ = new_tab({one:?}); wait_for_load(); _ = goto_url({two:?}); wait_for_load(); _ = goto_url({one:?}); wait_for_load()"),
+    )
+    .await;
+    let hidden = format!(
+        "js('location.href = ' + json.dumps({:?})); wait(1)",
+        server.url("/3")
+    );
+    run(&repl, &hidden).await;
+    assert_eq!(repl.visited(), [one, two]);
+    actor.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_new_browser_is_announced_and_variables_survive() -> Result<()> {
     let actor = ActorHandle::spawn();
     let repl = Repl::new(actor.clone(), Mode::Mcp);

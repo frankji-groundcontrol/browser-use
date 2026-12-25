@@ -22,6 +22,7 @@ pub(crate) const STANDARD: Duration = Duration::from_secs(20);
 pub(crate) const OPTIONAL: Duration = Duration::from_secs(4);
 /// A launch has 20 s of its own, and another tool may hold the browser first.
 const CONNECT: Duration = Duration::from_secs(60);
+const NO_BROWSER: &str = "No browser to drive";
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -34,8 +35,12 @@ pub(crate) struct State {
     pub synced: bool,
     /// The connection dropped during this cell; it is made again for the next one.
     pub lost: bool,
+    /// The last attempt to connect found no browser and could not start one.
+    pub unreachable: bool,
     /// A cell reached the browser since the last [`Host::settle`].
     pub used: bool,
+    /// The pages our tabs have shown, in order, each once.
+    pub visited: Vec<String>,
     pub targets: HashMap<String, Value>,
     /// Tabs the REPL opened, switched to or was given.
     pub tabs: HashMap<String, Tab>,
@@ -139,6 +144,7 @@ impl Host {
         let mut state = self.state();
         state.synced = false;
         state.lost = false;
+        state.unreachable = false;
         drop(state);
         self.hold_dialogs(true);
     }
@@ -217,13 +223,17 @@ impl Host {
         if let Some(cdp) = self.ready()? {
             return Ok(cdp);
         }
-        tokio::time::timeout(CONNECT, self.connect())
+        let connected = tokio::time::timeout(CONNECT, self.connect())
             .await
             .unwrap_or_else(|_| {
                 Err(Failure::Browser(
                     "the browser is busy with another browser_* call; try again".into(),
                 ))
-            })
+            });
+        // The actor words it so only when there is no browser, not when a page is stuck.
+        self.state().unreachable =
+            matches!(&connected, Err(Failure::Browser(text)) if text.starts_with(NO_BROWSER));
+        connected
     }
 
     async fn connect(self: &Arc<Self>) -> Result<Arc<Cdp>, Failure> {
@@ -253,7 +263,7 @@ impl Host {
                 self.forget_browser(&target.websocket_url, target.browser);
                 let cdp = Cdp::connect(&target.websocket_url, on_signal)
                     .await
-                    .map_err(|error| Failure::Browser(format!("No browser to drive: {error}")))?;
+                    .map_err(|error| Failure::Browser(format!("{NO_BROWSER}: {error}")))?;
                 let cdp = Arc::new(cdp);
                 {
                     let mut state = self.state();
@@ -313,6 +323,7 @@ impl Host {
         let mut state = self.state();
         let before = std::mem::take(&mut *state);
         state.announced = before.announced;
+        state.visited = before.visited;
         state.used = true;
         state.notices = before.notices;
         if before.url == url {

@@ -45,6 +45,8 @@ pub struct ImageUrl {
 fn sniff_image_mime(image: &[u8]) -> &'static str {
     if image.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
+    } else if image.starts_with(b"RIFF") && image.get(8..12) == Some(b"WEBP") {
+        "image/webp"
     } else {
         "image/jpeg"
     }
@@ -87,26 +89,30 @@ pub fn message(role: impl Into<String>, content: impl Into<String>) -> ChatMessa
     }
 }
 
-/// Builds a chat message with a screenshot attached after the text as a base64
-/// data URL. The MIME type is sniffed from the image magic bytes (JPEG or PNG),
-/// so it cannot drift from whatever encoding the capture actually used.
+impl ContentPart {
+    /// An image as a base64 data URL. The MIME type is sniffed from the magic bytes
+    /// (JPEG, PNG or WebP), so it cannot drift from the encoding actually used.
+    pub fn image(image: &[u8]) -> Self {
+        let mime = sniff_image_mime(image);
+        Self::ImageUrl {
+            image_url: ImageUrl {
+                url: format!("data:{mime};base64,{}", STANDARD.encode(image)),
+            },
+        }
+    }
+}
+
+/// Builds a chat message with a screenshot attached after the text.
 pub fn message_with_image(
     role: impl Into<String>,
     text: impl Into<String>,
     image: &[u8],
 ) -> ChatMessage {
-    let data_url = format!(
-        "data:{};base64,{}",
-        sniff_image_mime(image),
-        STANDARD.encode(image)
-    );
     ChatMessage {
         role: role.into(),
         content: MessageContent::Parts(vec![
             ContentPart::Text { text: text.into() },
-            ContentPart::ImageUrl {
-                image_url: ImageUrl { url: data_url },
-            },
+            ContentPart::image(image),
         ]),
     }
 }
@@ -126,6 +132,7 @@ mod tests {
     fn image_mime_is_sniffed_from_magic_bytes() {
         assert_eq!(sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png");
         assert_eq!(sniff_image_mime(b"\xff\xd8\xffrest"), "image/jpeg");
+        assert_eq!(sniff_image_mime(b"RIFF\0\0\0\0WEBPVP8 "), "image/webp");
         // Unknown bytes fall back to the pipeline default.
         assert_eq!(sniff_image_mime(&[1, 2, 3]), "image/jpeg");
     }

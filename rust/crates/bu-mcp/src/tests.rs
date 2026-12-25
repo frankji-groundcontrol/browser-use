@@ -87,7 +87,7 @@ fn tools_list_returns_22_low_level_tools() {
     assert_eq!(
             retry.description.as_deref(),
             Some(
-            "Retry a task using the browser-use agent. Only use this as a last resort if you fail to interact with a page multiple times."
+            "Retry a task using the browser-use agent. Only use this as a last resort if you fail to interact with a page multiple times. The agent writes Python that runs on this machine as the user, with their files and network access. A run stops acting after about 28 minutes and returns what it has."
             )
         );
     assert_eq!(
@@ -117,6 +117,15 @@ fn tools_list_returns_22_low_level_tools() {
                     "type": "boolean",
                     "description": "Whether to use vision capabilities (screenshots) for the agent",
                     "default": true
+                },
+                "judge": {
+                    "type": "boolean",
+                    "description": "Have the same model judge the finished run against the task, in one more request. Its verdict is reported apart from the agent's own.",
+                    "default": true
+                },
+                "judge_context": {
+                    "type": "string",
+                    "description": "Your own criteria or the expected answer, which the judge puts first"
                 }
             },
             "required": ["task"]
@@ -2494,7 +2503,6 @@ async fn input_index(server: &BrowserUseMcpServer) -> anyhow::Result<i64> {
     ))
 }
 
-#[cfg(feature = "live-chrome")]
 pub(crate) struct EnvGuard {
     previous: Vec<(&'static str, Option<String>)>,
 }
@@ -2503,10 +2511,8 @@ pub(crate) struct EnvGuard {
 /// test pins BROWSER_USE_LLM_* to a mock server while the missing-credentials test blanks
 /// them; without the lock the two race and either can fail spuriously. Tokio's
 /// mutex because the guard is held across awaits.
-#[cfg(feature = "live-chrome")]
 pub(crate) static LLM_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(feature = "live-chrome")]
 impl EnvGuard {
     pub(crate) fn set_many(values: &[(&'static str, &str)]) -> Self {
         let previous = values
@@ -2522,12 +2528,12 @@ impl EnvGuard {
 
     /// Blanks variables so credential resolution sees them as unset (the
     /// resolver filters empty values); `Drop` restores the originals.
+    #[cfg(feature = "live-chrome")]
     fn blank_many(keys: &[&'static str]) -> Self {
         Self::set_many(&keys.iter().map(|key| (*key, "")).collect::<Vec<_>>())
     }
 }
 
-#[cfg(feature = "live-chrome")]
 impl Drop for EnvGuard {
     fn drop(&mut self) {
         for (key, previous) in self.previous.drain(..) {

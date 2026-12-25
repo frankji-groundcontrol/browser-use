@@ -74,15 +74,6 @@ impl LlmProvider {
         Ok(Self::Http(LlmClient::new(config)?))
     }
 
-    /// Sends chat messages and returns the assistant text, regardless of provider.
-    pub async fn chat(&self, messages: Vec<ChatMessage>) -> anyhow::Result<String> {
-        match self {
-            Self::Http(client) => client.chat(messages).await,
-            #[cfg(feature = "bedrock")]
-            Self::Bedrock(client) => client.chat(messages).await,
-        }
-    }
-
     /// Sends a typed request and preserves tool calls and token usage. A failure
     /// downcasts to [`LlmError`].
     pub async fn complete(&self, request: CompletionRequest) -> anyhow::Result<Completion> {
@@ -103,6 +94,20 @@ impl LlmProvider {
             Self::Http(client) => client.stream(request, emit).await,
             #[cfg(feature = "bedrock")]
             Self::Bedrock(client) => client.stream(request, emit).await,
+        }
+    }
+
+    /// The same model for a side task such as a summary: at low effort, if it was
+    /// given one.
+    pub fn at_low_effort(&self) -> anyhow::Result<Self> {
+        match self {
+            Self::Http(client) if client.config().reasoning_effort.is_some() => {
+                Ok(Self::Http(LlmClient::new(LlmConfig {
+                    reasoning_effort: Some("low".to_owned()),
+                    ..client.config().clone()
+                })?))
+            }
+            other => Ok(other.clone()),
         }
     }
 

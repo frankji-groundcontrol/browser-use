@@ -18,8 +18,9 @@ USAGE:
     browser-use-rs --help|--version
 
 OPTIONS:
-    -n, --max-steps <N>   step budget for the agent (default: 10)
-        --vision          attach a screenshot to each model prompt
+    -n, --max-steps <N>   step budget for the agent (default: 10); one more
+                          turn may follow to deliver the result
+        --vision          let the model see screenshots
         --model <NAME>    override BROWSER_USE_LLM_MODEL for this run
         --headful         show the browser window instead of running headless
 

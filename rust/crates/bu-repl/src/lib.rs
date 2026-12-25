@@ -6,6 +6,7 @@
 
 use std::{
     fmt,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
@@ -49,6 +50,7 @@ pub enum Mode {
     Mcp,
     /// The agent's code cells: the last expression is shown, `await` works at top level,
     /// screenshots come back as images, and a cell past its timeout is killed with the worker.
+    /// They run in [`Repl::workspace`].
     Agent,
 }
 
@@ -69,6 +71,8 @@ pub struct CellOutcome {
     pub earlier: Vec<EarlierCell>,
     /// Facts about the browser or the REPL that the model must know, one line each.
     pub notices: Vec<String>,
+    /// The cell found no browser and none could be started or attached.
+    pub browser_gone: bool,
 }
 
 /// A cell from an earlier call: what it printed since, and whether it ended.
@@ -214,6 +218,22 @@ impl Repl {
         json::parse(&std::fs::read_to_string(path).ok()?)
     }
 
+    /// The directory [`Mode::Agent`] cells run in, made now if need be. `downloads/` in it gets the
+    /// files the browser saves. It outlives the REPL if a cell left something there.
+    pub fn workspace(&self) -> Result<PathBuf> {
+        let session = self.opened().map_err(|error| anyhow!(error))?;
+        // As os.getcwd() spells it: the temporary directory is a symlink on macOS.
+        Ok(session.state.path().canonicalize()?)
+    }
+
+    /// The pages its tabs have shown, in order, each once.
+    pub fn visited(&self) -> Vec<String> {
+        let session = self.session();
+        session
+            .as_ref()
+            .map_or_else(Vec::new, |session| session.host.state().visited.clone())
+    }
+
     /// Kills the worker with everything its cells started and drops the browser connection. The
     /// next call starts over.
     pub async fn close(&self) {
@@ -281,6 +301,7 @@ impl Repl {
         }
         guard.0 = None;
         let (resets, notices) = session.host.settle().await;
+        outcome.browser_gone = session.host.state().unreachable;
 
         let mut value = Value::Null;
         match worker.end() {
@@ -350,6 +371,8 @@ impl Repl {
         } else {
             outcome.notices.extend(resets.into_iter().chain(notices));
             outcome.notices.extend(session.host.browser_note());
+            // Nobody asks for it here, and a server can run for weeks.
+            session.host.state().visited.clear();
         }
         (outcome, value)
     }
@@ -377,25 +400,36 @@ impl Repl {
         }
     }
 
+    /// The session as it is, or a new one without a worker.
+    fn opened(&self) -> Result<Session, String> {
+        let mut session = self.session();
+        match &*session {
+            // Gone after close(), or when the system cleared out its temporary directory.
+            Some(session) if session.worker.is_some() || session.state.path().is_dir() => {
+                return Ok(session.clone())
+            }
+            _ => {}
+        }
+        let state = StateDir::create()
+            .map_err(|error| format!("no directory for the Python worker: {error}"))?;
+        let new = Session {
+            worker: None,
+            host: Host::new(self.0.actor.clone(), state.downloads()),
+            state: Arc::new(state),
+        };
+        Ok(session.insert(new).clone())
+    }
+
     /// The session with a worker in it, started if `start` says so. Callers hold the call lock.
     async fn live(&self, start: bool) -> Result<Option<Session>, String> {
-        let existing = self.session().clone();
-        let mut session = match existing {
-            Some(session) if session.worker.is_some() => return Ok(Some(session)),
-            _ if !start => return Ok(None),
-            // Gone after close(), or when the system cleared out its temporary directory.
-            Some(session) if session.state.path().is_dir() => session,
-            _ => {
-                let state = StateDir::create()
-                    .map_err(|error| format!("no directory for the Python worker: {error}"))?;
-                Session {
-                    worker: None,
-                    host: Host::new(self.0.actor.clone(), state.downloads()),
-                    state: Arc::new(state),
-                }
-            }
-        };
-        *self.session() = Some(session.clone());
+        if !start {
+            let session = self.session().clone();
+            return Ok(session.filter(|session| session.worker.is_some()));
+        }
+        let mut session = self.opened()?;
+        if session.worker.is_some() {
+            return Ok(Some(session));
+        }
         let worker = Worker::start(self.0.mode, &session.state, session.host.clone()).await?;
         session.worker = Some(Arc::new(worker));
         *self.session() = Some(session.clone());

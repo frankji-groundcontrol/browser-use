@@ -154,6 +154,7 @@ impl Host {
             state.current = Some(tab.to_owned());
             state.gone = None;
             state.orphaned = false;
+            self.visit(&mut state, tab);
         }
         if activate {
             let params = json!({ "targetId": tab });
@@ -314,7 +315,7 @@ impl Host {
     }
 }
 
-fn is_blank(url: &str) -> bool {
+pub(crate) fn is_blank(url: &str) -> bool {
     matches!(url, "" | "about:blank" | "data:text/html,")
         || [
             "about:blank#",

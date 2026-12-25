@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::client::{Clock, ANSWER_TIMEOUT, STREAM_TIMEOUT};
 use crate::error::Sent;
-use crate::message::{ChatMessage, ContentPart, MessageContent};
+use crate::message::{ContentPart, MessageContent};
 use crate::{Completion, CompletionRequest, LlmError, LlmErrorKind, StreamEvent};
 use std::time::Duration;
 
@@ -108,15 +108,6 @@ impl BedrockChatClient {
             .set_temperature(temperature)
             .build();
         Ok(self)
-    }
-
-    /// Sends text/image chat through the same typed Converse boundary.
-    pub async fn chat(&self, messages: Vec<ChatMessage>) -> Result<String> {
-        let output = self.complete(messages.into()).await?;
-        if output.text.trim().is_empty() {
-            return Err(anyhow!("Bedrock response did not include assistant text"));
-        }
-        Ok(output.text)
     }
 
     /// Preserves tool calls, structured arguments and token accounting. The SDK
@@ -248,10 +239,12 @@ fn content_blocks(content: &MessageContent) -> Result<Vec<ContentBlock>> {
 }
 
 /// Maps the data URL's mime prefix to Bedrock's image format. The screenshot
-/// pipeline emits JPEG; PNG is kept for any caller passing its own data URL.
+/// pipeline emits JPEG; the others are for any caller passing its own data URL.
 fn data_url_format(url: &str) -> ImageFormat {
     if url.starts_with("data:image/png") {
         ImageFormat::Png
+    } else if url.starts_with("data:image/webp") {
+        ImageFormat::Webp
     } else {
         ImageFormat::Jpeg
     }
@@ -300,6 +293,10 @@ mod tests {
         assert!(matches!(
             data_url_format("data:image/png;base64,AQID"),
             ImageFormat::Png
+        ));
+        assert!(matches!(
+            data_url_format("data:image/webp;base64,AQID"),
+            ImageFormat::Webp
         ));
     }
 }

@@ -82,16 +82,21 @@ async fn instructions_teach_the_tools_that_exist() {
     assert!(text.contains("may only open example.com") && text.contains("can load briefly"));
 
     server.exec.enabled = false;
-    assert!(!server
-        .get_info()
-        .instructions
-        .unwrap()
-        .contains("browser_exec"));
+    let text = server.get_info().instructions.unwrap();
+    assert!(!text.contains("browser_exec") && !text.contains("browser_use_agent"));
     let (blocks, failed) = run(&server, "print(1)").await;
     assert!(failed);
     assert_eq!(
         blocks,
         ["browser_exec is turned off on this server (BROWSER_USE_DISABLE_EXEC)."]
+    );
+    // The agent runs Python of its own.
+    let request = CallToolRequestParams::new("retry_with_browser_use_agent")
+        .with_arguments(json!({ "task": "t" }).as_object().unwrap().clone());
+    let (blocks, failed) = shown(&server.call_browser_tool(request).await.unwrap());
+    assert!(
+        failed && blocks[0].contains("BROWSER_USE_DISABLE_EXEC"),
+        "{blocks:?}"
     );
 }
 
@@ -200,7 +205,7 @@ impl Client {
         client
     }
 
-    async fn send(&mut self, mut message: Value) {
+    pub async fn send(&mut self, mut message: Value) {
         message["jsonrpc"] = "2.0".into();
         let line = format!("{message}\n");
         self.out.write_all(line.as_bytes()).await.unwrap();
@@ -215,15 +220,14 @@ impl Client {
             .await;
     }
 
+    pub async fn next(&mut self) -> Value {
+        let line = self.lines.next_line().await.unwrap();
+        serde_json::from_str(&line.expect("server closed")).unwrap()
+    }
+
     pub async fn reply(&mut self, id: u64) -> Value {
         loop {
-            let line = self
-                .lines
-                .next_line()
-                .await
-                .unwrap()
-                .expect("server closed");
-            let message: Value = serde_json::from_str(&line).unwrap();
+            let message = self.next().await;
             if message["id"] == id {
                 return message["result"].clone();
             }

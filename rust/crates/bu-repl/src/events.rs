@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use crate::{
     cdp::Signal,
     downloads,
-    host::{Host, Tab},
+    host::{Host, State, Tab},
+    tabs::is_blank,
     Failure,
 };
 
@@ -45,7 +46,8 @@ impl Host {
                     let popup = state.tabs.entry(target.clone()).or_default();
                     popup.ours |= ours;
                 }
-                state.targets.insert(target, info);
+                state.targets.insert(target.clone(), info);
+                self.visit(&mut state, &target);
             }
             "Target.targetDestroyed" => {
                 let target = id(&params["targetId"]);
@@ -126,6 +128,15 @@ impl Host {
             state
                 .events
                 .push_back(json!({ "method": method, "params": params, "session_id": session }));
+        }
+    }
+
+    /// Notes the page a tab of ours shows, unless the policy hides that page.
+    pub(crate) fn visit(&self, state: &mut State, tab: &str) {
+        let url = state.url_of(tab).to_owned();
+        let new = state.tabs.contains_key(tab) && !is_blank(&url) && !state.visited.contains(&url);
+        if new && self.check(&url).is_ok() {
+            state.visited.push(url);
         }
     }
 

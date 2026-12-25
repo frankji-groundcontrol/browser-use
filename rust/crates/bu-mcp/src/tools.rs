@@ -295,7 +295,7 @@ pub fn low_level_tools() -> Vec<Tool> {
         ),
         tool(
             "retry_with_browser_use_agent",
-            "Retry a task using the browser-use agent. Only use this as a last resort if you fail to interact with a page multiple times.",
+            "Retry a task using the browser-use agent. Only use this as a last resort if you fail to interact with a page multiple times. The agent writes Python that runs on this machine as the user, with their files and network access. A run stops acting after about 28 minutes and returns what it has.",
             json!({
                 "type": "object",
                 "properties": {
@@ -321,6 +321,15 @@ pub fn low_level_tools() -> Vec<Tool> {
                         "type": "boolean",
                         "description": "Whether to use vision capabilities (screenshots) for the agent",
                         "default": true
+                    },
+                    "judge": {
+                        "type": "boolean",
+                        "description": "Have the same model judge the finished run against the task, in one more request. Its verdict is reported apart from the agent's own.",
+                        "default": true
+                    },
+                    "judge_context": {
+                        "type": "string",
+                        "description": "Your own criteria or the expected answer, which the judge puts first"
                     }
                 },
                 "required": ["task"]

@@ -59,7 +59,11 @@ impl Worker {
                 python.display()
             )
         };
-        let mut child = Command::new(&python)
+        let mut command = Command::new(&python);
+        if mode == Mode::Agent {
+            command.current_dir(state.path());
+        }
+        let mut child = command
             .arg(state.script())
             .env_clear()
             .envs(std::env::vars_os().filter(|(name, _)| passes_to_cells(name)))
