@@ -1,5 +1,8 @@
 # Change records
 
+- [2026-12-26 — Gaps of the 1.0 release closed](2026-12-26-close-release-gaps.md)
+  — lost clicks, a navigation guard, service workers, deep pages, upstream `9eee74e3a`, and CI on Linux and macOS.
+
 - [2026-12-25 — Upstream 1.0 sync and Rust feature alignment](2026-12-25-upstream-1-0-sync/index.md)
   — Python 1.0.12 merged; `browser_exec`, uploads, dialogs and the 1.0 agent loop in Rust.
 

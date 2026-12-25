@@ -64,6 +64,5 @@ Update after every green milestone. Newest first.
     e.g. `claude mcp remove browser-use -s user && claude mcp add browser-use -s user
     -e OPENAI_API_KEY='${OPENAI_API_KEY}' -e OPENAI_BASE_URL='${OPENAI_BASE_URL}' --
     <python> <wrapper>`.
-- CI lives at `rust/ci/rust.yml` (not `.github/workflows/`): the push token lacks
-  `workflow` scope. A maintainer with that scope should move it into
-  `.github/workflows/`.
+- CI lived at `rust/ci/rust.yml` until 2026-12-26 and never ran; it is
+  `.github/workflows/rust.yml` now.

@@ -1,5 +1,8 @@
 # Learning records
 
+- [2026-12-26 — A sent click is not a click](2026-12-26-a-sent-click-is-not-a-click.md)
+  — DevTools input succeeds even when no page gets it; test the effect, not the answer.
+
 - [2026-12-25 — Explain a failing baseline before calling it flaky](2026-12-25-explain-a-failing-baseline.md)
   — four "load flakes" on a second Mac were two real defects; vary one host difference at a time.
 
