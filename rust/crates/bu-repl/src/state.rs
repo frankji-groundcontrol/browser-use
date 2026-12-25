@@ -35,6 +35,15 @@ impl StateDir {
         fs::write(self.script(), include_str!("worker.py"))
     }
 
+    /// Removes what holds no result. Screenshots, downloads and long output stay: the model was
+    /// given their paths.
+    pub fn clean(&self) {
+        let _ = fs::remove_file(self.script());
+        for dir in [self.0.join("cells"), self.downloads(), self.0.clone()] {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -53,12 +62,7 @@ impl StateDir {
 }
 
 impl Drop for StateDir {
-    /// Removes what holds no result. Screenshots, downloads and long output stay: the model was
-    /// given their paths.
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.script());
-        for dir in [self.0.join("cells"), self.downloads(), self.0.clone()] {
-            let _ = fs::remove_dir(dir);
-        }
+        self.clean();
     }
 }

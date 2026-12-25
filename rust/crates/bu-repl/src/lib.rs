@@ -225,6 +225,8 @@ impl Repl {
                         .into(),
                 );
             }
+            // Not left to Drop: a server stopped by a signal exits without it.
+            session.state.clean();
         }
     }
 
@@ -381,8 +383,9 @@ impl Repl {
         let mut session = match existing {
             Some(session) if session.worker.is_some() => return Ok(Some(session)),
             _ if !start => return Ok(None),
-            Some(session) => session,
-            None => {
+            // Gone after close(), or when the system cleared out its temporary directory.
+            Some(session) if session.state.path().is_dir() => session,
+            _ => {
                 let state = StateDir::create()
                     .map_err(|error| format!("no directory for the Python worker: {error}"))?;
                 Session {

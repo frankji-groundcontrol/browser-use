@@ -219,8 +219,9 @@ async fn closing_kills_everything_the_cells_started() {
     let (path, code) = heartbeat("close");
     let running = repl.exec(&code, Duration::from_millis(800)).await;
     assert!(running.still_running, "{running:?}");
+    let state = repl.session().as_ref().unwrap().state.path().to_owned();
     repl.close().await;
-    assert!(!repl.is_running());
+    assert!(!repl.is_running() && !state.exists());
     assert_stopped(&path).await;
     let told = run(&repl, "").await;
     assert!(told.failed && told.earlier[0].failed);
