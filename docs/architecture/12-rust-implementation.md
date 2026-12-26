@@ -19,7 +19,7 @@ the staged plan is [parity-plan.md](../plans/2026-07-05-rust-rewrite/parity-plan
 | `bu-mcp` | rmcp server: `lib.rs` (tool handlers + dispatch), `tools.rs` (tool defs), `exec.rs` (`browser_exec`, server instructions), `agent.rs` (`retry_with_browser_use_agent`, progress), `tests.rs`. | [04](04-tools-and-action-registry.md), [07](07-mcp-integration.md) |
 | `bu-actor` | Single-owner actor serializing all browser work; URL-policy enforcement; per-command timeout; `current.rs` (the current tab, also when it closes), `repl.rs` (what the REPL shares). | [00](00-system-overview.md), [02](02-event-bus-and-watchdogs.md), [08](08-actor-scripting-api.md) |
 | `bu-repl` | Persistent Python cells for `browser_exec` and the agent: `worker.py` (embedded, standard library only), `worker.rs` (its process), `cdp.rs` (raw DevTools socket), `host.rs`/`tabs.rs`/`commands.rs`/`dialogs.rs`/`events.rs` (shared tab, dialogs, URL policy). | — |
-| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom_tree.rs` (the page's nodes as a list), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `aim.rs` (where to click an element), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `closed_tab.rs` (what takes the place of a closed tab), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `app_links.rs` (links to other apps), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
+| `bu-cdp` | Chromium via `chromiumoxide`: `lib.rs` (`BrowserSession`/`BrowserPage`), `dom_tree.rs` (the page's nodes as a list), `dom.rs` (three-tree fusion + filtering), `geometry.rs` (`Rect`/`RectUnion`), `security.rs` (`UrlPolicy`, upstream 1.0's domain rules), `nav_guard.rs` (refuses pages before their request), `discovery.rs` (Chromium/env), `aim.rs` (where to click an element), `input.rs`/`select.rs`/`upload.rs` (acting on form controls), `navigation.rs` (opening pages, going back), `closed_tab.rs` (what takes the place of a closed tab), `clipboard.rs` (taking pasted text off the clipboard), `read.rs` (reading a page that moves on meanwhile), `page_events.rs` (dialogs, failed loads), `app_links.rs` (links to other apps), `downloads.rs`, `identity.rs` (is an indexed element still there), `capture.rs` (screenshots). | [01](01-cdp-transport-and-session-manager.md), [03](03-dom-perception-pipeline.md) |
 | `bu-agent` | Upstream 1.0's agent: `run.rs` (loop, budgets), `prompt.rs` (system prompt, tools), `transcript.rs` (history, image pruning, compaction), `delivery.rs` (checks on a result), `judge.rs`, `report.rs`. | [05](05-agent-control-loop.md) |
 | `bu-llm` | Provider-agnostic LLM: `client.rs` (HTTP, time limits), `retry.rs`, `error.rs` (`LlmError`), one module per wire format (`responses.rs`, `openai.rs`, `anthropic.rs`, feature-gated `bedrock.rs`), `LlmProvider` enum. | [06](06-llm-provider-abstraction.md) |
 | `bu-dom` | `extract_clean_markdown` for `browser_extract_content`. | [03](03-dom-perception-pipeline.md) |
@@ -72,6 +72,8 @@ worker leaves the browser alone, and variables survive a browser relaunch.
   levels, such as `DOM.getDocument` with `depth=-1` on a page nested 60 elements deep, or
   when its parameters do. So does a value for `finish_from_repl`. The error names a way that
   works.
+- **Whole numbers beyond 64 bits.** `finish_from_repl` refuses a value that holds one, because
+  the server would round it. A partial checkpoint keeps such a value as JSON text.
 - **Policy limit.** `Page.navigate`, `Target.createTarget` and every `http_get` hop
   are checked first, and the [navigation guard](#security-url-access-policy) refuses
   what a page does by itself. Around every other command the tab's own frame tree is
@@ -117,11 +119,16 @@ earlier page, or if the URL policy refused where it led.
 ## When the current tab closes
 
 A sign-in window closes itself, and in an attached browser its user can close any tab. The
-tab that opened it is the current one then, or else any other; in an attached browser a new
-blank one, because the others are the user's. The reply says so once, usually that of the
-command during which it happened (`bu-actor/current.rs`). A click, a key, text or
-`browser_go_back` that comes later was meant for the page that is gone: it fails once, and
-nothing is sent. A cell gets its own `tab-closed` error instead.
+tab that opened it is the current one then, or else any other. In an attached browser the
+others are the user's, so there the opener takes over only if browser-use opened it, or if
+the model switched to it or sent it input before; otherwise a new blank tab does. The reply
+says so once, usually that of the command during which it happened (`bu-actor/current.rs`). A
+click, a key, text or `browser_go_back` that comes later was meant for the page that is gone:
+it fails once, and nothing is sent. A cell gets its own `tab-closed` error instead.
+
+Text that makes the page close its tab, as a one-time code does, has arrived, and the command
+succeeds. What `browser_paste_at_coordinates` put on the clipboard is then replaced by what was
+there before from a blank background tab, which closes at once (`bu-cdp/clipboard.rs`).
 
 ## Clicks by index
 
@@ -337,7 +344,10 @@ pre-check before navigating, post-redirect reset, new-tab targets,
 `switch_tab`/`close_tab`/`list_sessions`/`page_state`/`go_back`) resetting a
 disallowed active page to `about:blank`, and `tabs()` filtering disallowed
 background tabs (e.g. from `window.open`). This closed a class of leaks a 3-round
-adversarial verification surfaced.
+adversarial verification surfaced. Chrome's error page counts as the address that failed, so
+that of an allowed site stays and that of a forbidden one is reset. Before it goes back,
+`browser_go_back` judges the page by the tab's history, because a tab that waits for a slow
+server runs no script.
 
 ## Hardening provenance
 

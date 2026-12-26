@@ -405,7 +405,6 @@ async fn a_value_the_host_cannot_read_is_an_error_and_costs_nothing_else() {
     run(&repl, "deep = []\nfor _ in range(200): deep = [deep]").await;
     for (expression, why) in [
         ("deep", "recursion limit exceeded"),
-        ("[10 ** 400]", "number out of range"),
         ("{'id': 1, 'x': deep}", "recursion limit exceeded"),
     ] {
         let error = repl.eval(expression).await.unwrap_err().to_string();
@@ -418,6 +417,34 @@ async fn a_value_the_host_cannot_read_is_an_error_and_costs_nothing_else() {
 
     // The run has ended when somebody reads this one.
     run(&repl, "_ = checkpoint('deep.json', deep, partial=True)").await;
+    assert_eq!(repl.partial().unwrap()["value"], text);
+}
+
+/// The host keeps 64 bits of a whole number: a long id came out as another one.
+#[tokio::test]
+async fn a_whole_number_that_would_be_rounded_is_not_delivered() {
+    let repl = repl(Mode::Agent);
+    run(&repl, "rows = [{'id': 0, 'wei': 12345678901234567890123}]").await;
+    for (expression, number) in [
+        ("rows", "12345678901234567890123"),
+        ("2 ** 64", "18446744073709551616"),
+        ("-2 ** 63 - 1", "-9223372036854775809"),
+        ("[10 ** 400]", "1000000000"),
+    ] {
+        let error = repl.eval(expression).await.unwrap_err().to_string();
+        let start = format!("Error: this value cannot be delivered as it is: {number}");
+        assert!(error.starts_with(&start), "{expression}: {error}");
+        assert_eq!(error.lines().count(), 1, "{expression}: {error}");
+    }
+    assert_eq!(
+        repl.eval("[2 ** 64 - 1, -2 ** 63, 1e300, str(2 ** 64)]")
+            .await
+            .unwrap(),
+        json!([u64::MAX, i64::MIN, 1e300, "18446744073709551616"])
+    );
+    let text = json!(r#"[{"id": 0, "wei": 12345678901234567890123}]"#);
+    assert_eq!(repl.eval("json.dumps(rows)").await.unwrap(), text);
+    run(&repl, "_ = checkpoint('rows.json', rows, partial=True)").await;
     assert_eq!(repl.partial().unwrap()["value"], text);
 }
 

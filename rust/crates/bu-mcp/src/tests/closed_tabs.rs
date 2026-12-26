@@ -18,6 +18,9 @@ async fn home() -> anyhow::Result<(String, BrowserUseMcpServer)> {
         ("/signin", "", "200 OK", "<title>Sign in</title><button onclick='window.close()'>Allow</button>"),
         ("/other", "", "200 OK", "<title>Other</title>"),
         ("/empty", "", "204 No Content", ""),
+        ("/silent", "", "", ""),
+        ("/closes", "", "200 OK", "<img src=/silent><script>window.close()</script>"),
+        ("/code", "", "200 OK", "<title>Code</title><input type=password oninput='value.length < 6 || window.close()' style='position:fixed;left:0;top:0;width:200px;height:50px'>"),
     ])
     .await?;
     let server = BrowserUseMcpServer::new();
@@ -220,5 +223,81 @@ async fn a_tab_that_closes_during_a_cell_is_told_to_the_next_tool() -> anyhow::R
         "{told}"
     );
     server.actor().shutdown().await?;
+    Ok(())
+}
+
+/// It took 8 s and was a success.
+#[tokio::test]
+async fn a_back_to_a_page_that_closes_its_tab_is_an_error_at_once() -> anyhow::Result<()> {
+    let (base, server) = home().await?;
+    let [popup, opener] = sign_in(&server).await?;
+    // A page with a popup is not kept in the back/forward cache.
+    let script = "window.open(); history.replaceState(0, '', '/closes'); true";
+    server.actor().evaluate(script).await?;
+    let other = json!({ "url": format!("{base}/other") });
+    quick(&server, "browser_navigate", other).await?;
+    let back = quick(&server, "browser_go_back", json!({})).await?;
+    assert_eq!(back.is_error, Some(true), "{back:?}");
+    let text = all_text(&back);
+    assert!(text.contains("/closes: the tab has closed"), "{text}");
+    let line = format!(
+        "tab {popup}, which was the current one, has closed; tab {opener} is the current one now"
+    );
+    assert_eq!(text.matches(&line).count(), 1, "{text}");
+    server.actor().shutdown().await?;
+    Ok(())
+}
+
+/// As the last digit of a one-time code does.
+#[tokio::test]
+async fn text_that_makes_the_page_close_its_tab_has_arrived_and_is_off_the_clipboard(
+) -> anyhow::Result<()> {
+    let (base, server) = home().await?;
+    let copy = "cdp('Runtime.evaluate', userGesture=True, expression=\"addEventListener('copy', e => { e.preventDefault(); e.clipboardData.setData('text/plain', 'before') }, { once: true }); document.execCommand('copy')\")";
+    quick(&server, "browser_exec", json!({ "code": copy })).await?;
+    for name in ["browser_paste_at_coordinates", "browser_type"] {
+        let [popup, opener] = sign_in(&server).await?;
+        let code = json!({ "url": format!("{base}/code") });
+        quick(&server, "browser_navigate", code).await?;
+        let arguments = json!({"coordinate_x": 20, "coordinate_y": 20, "text": "s3cret"});
+        let typed = quick(&server, name, arguments).await?;
+        let line = format!("tab {popup}, which was the current one, has closed; tab {opener} is the current one now");
+        works(&typed, &line, name);
+        assert!(!all_text(&typed).contains("s3cret"), "{name}: {typed:?}");
+        let clipboard = quick(&server, "browser_read_clipboard", json!({})).await?;
+        assert!(
+            all_text(&clipboard).contains("before"),
+            "{name}: {clipboard:?}"
+        );
+        assert_eq!(tabs(&server).await?.len(), 2, "{name}");
+    }
+    server.actor().shutdown().await?;
+    Ok(())
+}
+
+/// The next reply named a tab that had closed long before.
+#[tokio::test]
+async fn a_tab_that_closed_during_a_cell_is_not_told_of_after_another_was_chosen(
+) -> anyhow::Result<()> {
+    for by_cell in [true, false] {
+        let (_, server) = home().await?;
+        let [_, opener] = sign_in(&server).await?;
+        let mut code = "js('setTimeout(() => window.close(), 0)')\nwhile any(t['title'] == 'Sign in' for t in list_tabs()): wait(0.1)".to_owned();
+        if by_cell {
+            code += "\n_ = switch_tab(next(t for t in list_tabs() if t['title'] == 'Home'))";
+        }
+        quick(&server, "browser_exec", json!({ "code": code })).await?;
+        if !by_cell {
+            quick(&server, "browser_switch_tab", json!({ "tab_id": opener })).await?;
+        }
+        let other = tabs(&server).await?;
+        let other = other.iter().find(|tab| tab["title"] == "Other").unwrap();
+        for tab in [other["id"].as_str().unwrap(), &opener] {
+            quick(&server, "browser_close_tab", json!({ "tab_id": tab })).await?;
+        }
+        let sessions = quick(&server, "browser_list_sessions", json!({})).await?;
+        assert_eq!(all_text(&sessions), "No active browser sessions");
+        server.actor().shutdown().await?;
+    }
     Ok(())
 }

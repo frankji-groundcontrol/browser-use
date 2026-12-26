@@ -139,6 +139,8 @@ async fn another_tool_takes_over_the_dialogs_of_a_running_cell() -> anyhow::Resu
 #[tokio::test]
 async fn a_cell_names_and_answers_a_dialog_that_opened_before_it_looked() -> anyhow::Result<()> {
     let server = BrowserUseMcpServer::new();
+    // Python can take longer to start than the page takes to ask, and then the server answers.
+    cell(&server, "print(1)").await?;
     let page = "<title>-</title><script>setTimeout(() => { document.title = 'hello ' + prompt('Name?', 'Ada') }, 1500)</script>";
     quick(&server, "browser_navigate", json!({"url": data_url(page)})).await?;
     cell(&server, "import time; time.sleep(3)").await?;

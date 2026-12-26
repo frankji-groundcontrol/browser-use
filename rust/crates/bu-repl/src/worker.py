@@ -717,6 +717,13 @@ def _jsonable(value):
     return str(value)
 
 
+def _rounded(text):
+    """The first whole number in this JSON that the host would round, since it keeps 64 bits."""
+    found = []
+    json.loads(text, parse_int=lambda digits: -(2**63) <= int(digits) < 2**64 or found.append(digits))
+    return found[0] if found else None
+
+
 def checkpoint(filename, value, partial=False):
     """Atomically save JSON to a file. partial=True also makes it the run's fallback result."""
 
@@ -728,7 +735,9 @@ def checkpoint(filename, value, partial=False):
 
     write(Path(filename), value)
     if partial:
-        write(STATE / 'partial.json', {'file': str(filename), 'value': json.dumps(value, default=_jsonable)})
+        text = json.dumps(value, default=_jsonable)
+        # a number the host would round keeps its digits in the text
+        write(STATE / 'partial.json', {'file': str(filename), 'value': json.dumps(text) if _rounded(text) else text})
     return str(filename)
 
 
@@ -850,7 +859,14 @@ def _run(cell, op, code):
         if op == 'eval':
             code = compile(code, '<finish>', 'eval', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT, dont_inherit=True)
             # as text: the host cannot read every value, and must still be able to read the message
-            cell.value = json.dumps(_evaluated(code), allow_nan=False, default=_jsonable)
+            value = json.dumps(_evaluated(code), allow_nan=False, default=_jsonable)
+            if number := _rounded(value):
+                cell.failed = True
+                return (
+                    f'this value cannot be delivered as it is: {number[:80]} needs more than 64 bits and would be '
+                    'rounded. Deliver json.dumps(...) of it, or str(...) of the number.'
+                )
+            cell.value = value
         elif AGENT:
             _evaluated(_compile(code, f'<cell {cell.n}>'))
         else:

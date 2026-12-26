@@ -255,6 +255,7 @@ impl BrowserActor {
         }
         if let Some(target_id) = target_id.filter(|tab| Some(tab) != active.as_ref()) {
             self.page = Some(session.page_by_target(&target_id).await?);
+            self.chosen.insert(target_id);
         }
         if let Some(page) = &self.page {
             if navigated.contains(&page.target_id()) {

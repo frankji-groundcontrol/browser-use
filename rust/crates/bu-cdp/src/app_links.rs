@@ -24,10 +24,7 @@ use chromiumoxide::{
         browser_protocol::{
             input::{DispatchMouseEventParams, DispatchMouseEventType},
             network,
-            page::{
-                self, AddScriptToEvaluateOnNewDocumentParams, CreateIsolatedWorldParams,
-                GetFrameTreeParams,
-            },
+            page::{self, AddScriptToEvaluateOnNewDocumentParams, CreateIsolatedWorldParams},
             target::EventReceivedMessageFromTarget,
         },
         js_protocol::runtime::{self, AddBindingParams, EvaluateParams},
@@ -272,12 +269,7 @@ impl BrowserPage {
         if self.attached {
             return None;
         }
-        let tree = self
-            .page
-            .execute(GetFrameTreeParams::default())
-            .await
-            .ok()?;
-        let link = tree.result.frame_tree.frame.unreachable_url?;
+        let link = self.failed_url().await?;
         refuse_app_url(&link).is_err().then(|| leads_to_app(&link))
     }
 

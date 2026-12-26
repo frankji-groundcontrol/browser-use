@@ -11,8 +11,9 @@ use chromiumoxide::{
     cdp::browser_protocol::{
         network::{EventLoadingFailed, EventRequestWillBeSent, RequestId, ResourceType},
         page::{
-            EventFrameNavigated, EventNavigatedWithinDocument, GetNavigationHistoryParams,
-            GetNavigationHistoryReturns, NavigateToHistoryEntryParams, StopLoadingParams,
+            EventFrameNavigated, EventNavigatedWithinDocument, GetFrameTreeParams,
+            GetNavigationHistoryParams, GetNavigationHistoryReturns, NavigateToHistoryEntryParams,
+            StopLoadingParams,
         },
     },
     listeners::EventStream,
@@ -24,7 +25,7 @@ use serde::Serialize;
 use serde_json::Value;
 use url::{ParseError, Url};
 
-use crate::BrowserPage;
+use crate::{closed_tab::has_closed, BrowserPage};
 
 /// Upstream's budgets: for a page to arrive, and then for it to load.
 const COMMIT_BUDGET: Duration = Duration::from_secs(20);
@@ -256,34 +257,43 @@ impl BrowserPage {
             let why = why.unwrap_or("Chrome shows an error page");
             bail!("failed to navigate to {previous}: {why}");
         }
+        // A page that is closing its tab stops loading, and then counts as complete.
+        let ready = "document.readyState === 'complete' && window.closed !== true";
         let loaded = async {
-            while self
-                .eval("document.readyState")
-                .await
-                .ok()
-                .and_then(|state| state.into_value::<String>().ok())
-                .is_none_or(|state| state != "complete")
-            {
-                tokio::time::sleep(POLL).await;
+            loop {
+                match self.eval(ready).await {
+                    Err(error) if has_closed(&error) => {
+                        bail!("failed to navigate to {previous}: the tab has closed")
+                    }
+                    Ok(ready) if ready.value() == Some(&true.into()) => return Ok(()),
+                    _ => tokio::time::sleep(POLL).await,
+                }
             }
         };
-        if tokio::time::timeout(READINESS_BUDGET, loaded)
-            .await
-            .is_err()
-        {
+        let Ok(loaded) = tokio::time::timeout(READINESS_BUDGET, loaded).await else {
             let _ = self.page.execute(StopLoadingParams::default()).await;
             return Ok(Some(still_loading()));
-        }
+        };
+        loaded?;
         self.catch_up().await;
         Ok(None)
     }
 
-    /// The page that going back leads to, if there is one.
-    pub async fn previous_url(&self) -> Result<Option<String>> {
+    /// The page the tab shows and the one that going back leads to, also while a page that waits for
+    /// another one answers no script.
+    pub async fn history_urls(&self) -> Result<[Option<String>; 2]> {
         let history = self.history().await?;
-        let previous = usize::try_from(history.current_index - 1).ok();
-        let previous = previous.and_then(|at| history.entries.get(at));
-        Ok(previous.map(|entry| entry.url.clone()))
+        let url = |at: i64| {
+            let entry = history.entries.get(usize::try_from(at).ok()?);
+            entry.map(|entry| entry.url.clone())
+        };
+        Ok([url(history.current_index), url(history.current_index - 1)])
+    }
+
+    /// The URL that failed, when the tab shows Chrome's error page.
+    pub(crate) async fn failed_url(&self) -> Option<String> {
+        let tree = self.page.execute(GetFrameTreeParams::default());
+        tree.await.ok()?.result.frame_tree.frame.unreachable_url
     }
 
     async fn history_index(&self) -> Result<i64> {

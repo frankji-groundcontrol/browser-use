@@ -1,7 +1,7 @@
 //! Single-owner browser actor for serialized browser-use operations.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -584,6 +584,8 @@ struct BrowserActor {
     page: Option<BrowserPage>,
     /// Was the current tab until it closed during a cell, if no other has taken its place yet.
     closed: Option<BrowserPage>,
+    /// Target ids of the tabs the caller switched to or sent input to.
+    chosen: HashSet<String>,
     selector_cache: SelectorCache,
     launch_counter: Option<Arc<AtomicUsize>>,
     policy: UrlPolicy,
@@ -610,6 +612,7 @@ impl BrowserActor {
             session: None,
             page: None,
             closed: None,
+            chosen: HashSet::new(),
             selector_cache: SelectorCache::default(),
             launch_counter,
             policy,
@@ -717,6 +720,9 @@ impl BrowserActor {
                     if self.page.is_some() {
                         let _ = self.note_closed_tab().await;
                     }
+                }
+                // That can take longer than the caller waits.
+                if !reply.is_closed() {
                     let _ = reply.send(Ok(self.take_notices()));
                 }
             }
@@ -845,8 +851,14 @@ impl BrowserActor {
 
     /// Navigates back and invalidates the selector cache (the document changed).
     async fn go_back(&mut self) -> Result<Option<String>> {
-        let page = self.tab_for_input().await?;
-        if let Some(url) = page.previous_url().await? {
+        let page = self.unjudged_tab_for_input().await?;
+        let [shown, previous] = page.history_urls().await?;
+        let shown = shown.context("cannot verify active page URL")?;
+        // Empty until the first page of a new tab arrives.
+        if !shown.is_empty() {
+            self.guard_url(&page, &shown).await?;
+        }
+        if let Some(url) = previous {
             self.ensure_url_allowed(&url)?;
         }
         let loading_status = page.go_back().await?;
@@ -913,7 +925,12 @@ impl BrowserActor {
             .state()
             .await
             .context("cannot verify active page URL")?;
-        let Some(why) = self.policy.blocked(&state.url) else {
+        self.guard_url(page, &state.url).await
+    }
+
+    /// Fails when `page` shows a forbidden `url`, and resets it if it is ours.
+    async fn guard_url(&self, page: &BrowserPage, url: &str) -> Result<()> {
+        let Some(why) = self.policy.blocked(url) else {
             return Ok(());
         };
         // Blanking a tab its user opened would lose what they had there.
@@ -1135,6 +1152,7 @@ impl BrowserActor {
             .await
             .with_context(|| format!("failed to activate tab {tab}"))?;
         self.page = Some(page.clone());
+        self.chosen.insert(page.target_id());
         page.state().await
     }
 
