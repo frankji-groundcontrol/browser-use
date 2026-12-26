@@ -1,19 +1,22 @@
 # Handoff
 
-## Current: upstream 1.0 alignment (2026-12-25)
+## Current: gaps of the 1.0 release closed (2026-12-26)
 
-- **Released:** `franky-rust`, now the fork's default branch, contains upstream 1.0.12
-  and the matching Rust work. Changes are pushed to it directly, without pull requests.
-- **Installed on both Macs:** source `25ff38f18`, 23 tools. Reconnect MCP clients to load
-  it. Roll back with `~/.local/bin/browser-use-rs.prev-20261225`.
-- **Read first:** [what changes for users](changelogs/2026-12-25-upstream-1-0-sync/index.md)
-  and the [verification](changelogs/2026-12-25-upstream-1-0-sync/verification.md).
+- **Released:** `franky-rust`, the fork's default branch, contains upstream up to
+  `9eee74e3a` and the fixes for what the 1.0 release left open. Changes are pushed to it
+  directly, without pull requests.
+- **Installed on both Macs:** source `a7a6693e3`, 23 tools. Reconnect MCP clients to load
+  it. Roll back with `~/.local/bin/browser-use-rs.prev-20261226`.
+- **Read first:** [what changed and what is still open](changelogs/2026-12-26-close-release-gaps.md),
+  above all "Read before upgrading". The release before it is described in
+  [upstream 1.0 sync](changelogs/2026-12-25-upstream-1-0-sync/index.md).
+- **GitHub Actions is blocked for this repository** since 2026-12-26 00:16 UTC. Only the
+  owner can clear that with GitHub. Until then nothing has tested the merged tree on Linux;
+  start with `gh run list --branch franky-rust` once it is lifted.
 - **Owner's decision:** whether `browser_exec`, which runs Python as the user, stays on
   by default. `BROWSER_USE_DISABLE_EXEC=true` turns it and the agent off.
-- **Open:** [clicks after an app link](issues/2026-12-25-app-links-swallow-clicks.md) and
-  the [vendored `chromiumoxide`](issues/2026-12-25-vendored-chromiumoxide.md).
-- **Upstream since:** `63b4db793` and `8120d1d56` change only a packaging workflow and
-  are not merged.
+- **Open:** the [vendored `chromiumoxide`](issues/2026-12-25-vendored-chromiumoxide.md) and
+  the changelog's [left-open list](changelogs/2026-12-26-close-release-gaps.md#left-open).
 
 ## Earlier local sync (2026-10-25)
 

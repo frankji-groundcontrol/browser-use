@@ -1,2 +1,3 @@
 {"at":"2026-12-25T16:20:00Z","action":"plan","changes":{"status":"in_progress","note":"measured prompt, guard cost and judge time; five slices opened"}}
 {"at":"2026-12-25T18:20:00Z","action":"main","changes":{"status":"in_progress","note":"five slices merged on gaps/integ (03718bf0e); review confirmed 13 findings, 1 blocker; fix round started with service workers and deep pages added"}}
+{"at":"2026-12-26T02:39:27Z","action":"main","changes":{"status":"completed","note":"three review rounds fixed; 529 Rust tests on macOS; released as a7a6693e3 on both Macs; GitHub blocked Actions, so the merged tree has no Linux run"}}

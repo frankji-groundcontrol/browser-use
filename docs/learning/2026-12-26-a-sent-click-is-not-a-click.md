@@ -19,5 +19,8 @@ of the code did ordinary things in a row and then looked at the page.
   name what is known.
 - Check for the opposite error as well. A first version refused clicks on seven kinds of
   page that would have received them, which is worse than a missed warning.
-- After a fix, let someone else attack it. Of the 32 defects found here, 13 were in the
-  new code itself.
+- After a fix, let someone else attack it. There were three rounds of review here, and each
+  found defects in the code written for the round before.
+- Look for the element, not for its name in the whole reply. A test that a button is still
+  listed passed without the fix, because the reply also holds the address, and the address
+  of a `data:` page is the page.

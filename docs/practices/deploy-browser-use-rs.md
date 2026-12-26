@@ -47,6 +47,10 @@ gh run rerun <run-id> --failed            # a macOS job that got no runner withi
 BROWSER_USE_HEADLESS=false cargo test -p bu-core --features live-chrome --test browser_exec a_session_works
 ```
 
+Every push of a branch with a pull request starts all of this, and macOS minutes are the
+scarce part. On 2026-12-26 GitHub cancelled the running jobs and blocked Actions for this
+repository after about 51 runs in 9 hours. Test on a Mac first and push once.
+
 CI builds no release binary, installs nothing and calls no model, so the steps above and
 below still apply.
 

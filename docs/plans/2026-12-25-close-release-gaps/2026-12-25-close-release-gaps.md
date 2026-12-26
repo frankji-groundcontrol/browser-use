@@ -2,7 +2,7 @@
 
 Date: 2026-12-25
 Owner: Claude
-Status: in progress
+Status: complete (2026-12-26)
 
 ## Outcome
 
@@ -28,17 +28,28 @@ All on Playwright Chromium build 1254, headless, with `ftp:` links.
 
 ## Slices
 
-- [ ] App links: stop them in browsers we launch, say so, and report swallowed input
+- [x] App links: stop them in browsers we launch, say so, and report swallowed input
       where we may not interfere (an attached Chrome, a profile of the user).
-- [ ] Navigation guard: a disallowed page is refused before its request leaves the
+- [x] Navigation guard: a disallowed page is refused before its request leaves the
       browser, as upstream's `Guard` does. The checks after the fact stay.
-- [ ] Merge upstream `68dd14f0b..9eee74e3a` and port what applies
+- [x] Merge upstream `68dd14f0b..9eee74e3a` and port what applies
       ([commit by commit](upstream-map.md)).
-- [ ] CI: Rust on Linux and macOS, one headed run on each, and the Python workflows on
+- [x] CI: Rust on Linux and macOS, one headed run on each, and the Python workflows on
       `franky-rust`.
-- [ ] The judge cannot hold a finished answer for minutes; the cause of the flaky
+- [x] The judge cannot hold a finished answer for minutes; the cause of the flaky
       `frames_uploads_and_network_idle`; DevTools messages that chromiumoxide drops.
-- [ ] Integrate, review once, fix, run every gate, install on both Macs.
+- [x] Integrate, review once, fix, run every gate, install on both Macs.
+
+## Result
+
+Released as `a7a6693e3` and installed on both Macs. See the
+[changelog](../../changelogs/2026-12-26-close-release-gaps.md) for the changes, the checks
+and what is left open. Two things differ from the plan:
+
+- There were three rounds of review instead of one, because each found defects in the fixes
+  of the round before.
+- CI ran for the parts, but the final merge was tested on a Mac only: GitHub blocked Actions
+  for this repository during the last run.
 
 ## Not in this plan
 
