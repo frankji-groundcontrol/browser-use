@@ -22,6 +22,8 @@ pub(crate) const REQUIRED_COMPUTED_STYLES: &[&str] = &[
     "background-color",
     "cursor",
     "pointer-events",
+    "position",
+    "overflow-y",
 ];
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EnhancedNode {
@@ -33,6 +35,8 @@ pub(crate) struct EnhancedNode {
     pub(crate) ax_properties: HashMap<String, serde_json::Value>,
     pub(crate) computed_styles: HashMap<String, String>,
     pub(crate) bounds: Option<Rect>,
+    /// The part of `bounds` that shows through the scroll boxes around it; `None` is all of it.
+    pub(crate) shown: Option<Rect>,
     pub(crate) paint_order: Option<i64>,
     pub(crate) has_js_click_listener: bool,
     /// Frame that owns the DOMSnapshot document this node's `bounds` came from.
@@ -547,6 +551,30 @@ pub(crate) fn collect_interactive_elements(
     }
 }
 
+/// Without this the rows scrolled out of a list count as lying over what is above the list.
+pub(crate) fn clip_to_scroll_boxes(tree: &DomTree, enhanced: &mut HashMap<i64, EnhancedNode>) {
+    // The box that clips what is below each node.
+    let mut boxes: Vec<Option<Rect>> = Vec::with_capacity(tree.nodes.len());
+    for node in &tree.nodes {
+        // The bounds in a frame count from its own corner.
+        let around = node.parent.filter(|_| node.link != Link::ContentDocument);
+        let mut clip = around.and_then(|parent| boxes[parent]);
+        if let Some(element) = enhanced.get_mut(node.backend_node_id.inner()) {
+            let style = |name: &str| element.computed_styles.get(name).map_or("", String::as_str);
+            if style("position") == "fixed" {
+                clip = None;
+            }
+            let clips = !matches!(style("overflow-y"), "" | "visible")
+                && !matches!(element.tag.as_str(), "html" | "body");
+            element.shown = clip.and_then(|clip| Some(element.bounds?.intersection(clip)));
+            if clips {
+                clip = element.shown.or(element.bounds).or(clip);
+            }
+        }
+        boxes.push(clip);
+    }
+}
+
 /// Drops interactive candidates fully covered by higher-painted opaque elements
 /// (e.g. a button under a full-screen modal backdrop). Mirrors Python's PaintOrderRemover.
 pub(crate) fn apply_paint_order_occlusion_filter(
@@ -561,7 +589,7 @@ pub(crate) fn apply_paint_order_occlusion_filter(
             Some((
                 node.paint_order?,
                 node.document_frame_id.as_deref(),
-                node.bounds?,
+                node.shown.or(node.bounds)?,
             ))
         })
         .filter(|(_, _, rect)| !rect.is_empty())

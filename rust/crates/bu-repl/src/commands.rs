@@ -172,6 +172,19 @@ impl Host {
         if matches!(method, "Page.navigate" | "Target.createTarget") {
             self.check_new(params["url"].as_str().unwrap_or_default())?;
         }
+        // None of these is a navigation of a tab, so the guard would not see them.
+        if method == "Network.loadNetworkResource" {
+            self.check(params["url"].as_str().unwrap_or_default())?;
+        }
+        if matches!(
+            method,
+            "Target.exposeDevToolsProtocol" | "Target.sendMessageToTarget"
+        ) && !self.actor.policy().is_unrestricted()
+        {
+            return Err(Failure::Blocked(format!(
+                "{method} is not available while domain rules are in force"
+            )));
+        }
         let cdp = self.link().await?;
         let session = request["session_id"].as_str();
         self.send(&cdp, session, method, params, timeout).await

@@ -355,6 +355,12 @@ async fn in_somebody_elses_browser_new_tab_leaves_their_blank_tab_alone() -> Res
     let actor = attach_to(&person).await?;
     let hop = sites.page("/hop");
     // Asked to use their tab we do, but we may not hold its pages.
+    let theirs = person
+        .debug_target(true)
+        .await?
+        .target_id
+        .expect("their tab");
+    actor.switch_tab(theirs).await?;
     let error = actor.navigate(hop.clone(), false).await.unwrap_err();
     let error = format!("{error:#}");
     assert!(

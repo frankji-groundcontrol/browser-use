@@ -455,3 +455,38 @@ async fn notices_stay_for_the_next_caller_when_this_one_gives_up_meanwhile() -> 
     assert!(notices[1].contains("has closed"), "{notices:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_users_page_is_replaced_only_once_the_agent_has_chosen_it() -> Result<()> {
+    let (base, server) = serve().await?;
+    let owner = BrowserSession::launch_headless().await?;
+    let theirs = owner.primary_page().await?;
+    theirs.navigate(&format!("{base}/theirs")).await?;
+    theirs.evaluate_json("draft.value = 'unsent'; true").await?;
+    let url = owner.websocket_url().await;
+    let next = format!("{base}/next");
+
+    let mut actor = BrowserActor::new(None);
+    actor.session = Some(BrowserSession::attach(&url).await?);
+    // As its first call, after it has looked at their page, and after it closed its own tab.
+    actor.navigate(&next, false).await?;
+    actor.page = None;
+    assert_eq!(actor.get_state(false).await?.page.title, "/theirs");
+    actor.navigate(&next, false).await?;
+    let own = actor.page.as_ref().expect("current tab").target_id();
+    actor.close_tab(&own).await?;
+    assert_ne!(actor.get_state(false).await?.page.title, "/theirs");
+    actor.navigate(&next, false).await?;
+    let draft = theirs.evaluate_json("[location.pathname, draft.value]");
+    let draft = draft.await?;
+
+    actor.switch_tab(&theirs.target_id()).await?;
+    actor.navigate(&next, false).await?;
+    let chosen = theirs.state().await?.title;
+    actor.close_all().await?;
+    owner.close().await?;
+    server.abort();
+    assert_eq!(draft, serde_json::json!(["/theirs", "unsent"]));
+    assert_eq!(chosen, "/next");
+    Ok(())
+}

@@ -38,6 +38,17 @@ impl Rect {
         self.x <= other.x && self.y <= other.y && self.x2() >= other.x2() && self.y2() >= other.y2()
     }
 
+    /// Without width or height when they do not meet.
+    pub(crate) fn intersection(self, other: Rect) -> Rect {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        Rect {
+            x,
+            y,
+            width: self.x2().min(other.x2()) - x,
+            height: self.y2().min(other.y2()) - y,
+        }
+    }
+
     pub(crate) fn intersection_area(self, other: Rect) -> f64 {
         let x_overlap = (self.x2().min(other.x2()) - self.x.max(other.x)).max(0.0);
         let y_overlap = (self.y2().min(other.y2()) - self.y.max(other.y)).max(0.0);

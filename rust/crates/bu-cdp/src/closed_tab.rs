@@ -39,8 +39,9 @@ impl BrowserSession {
         closed: &BrowserPage,
         chosen: &HashSet<String>,
     ) -> Result<BrowserPage> {
+        let mine = |id: &str| self.guard.holds(id) || chosen.contains(id);
         let opener = closed.page.opener_id().as_ref().map(|id| id.inner());
-        if let Some(opener) = opener.filter(|id| self.guard.holds(id) || chosen.contains(*id)) {
+        if let Some(opener) = opener.filter(|id| mine(id)) {
             if let Ok(page) = self.tab(opener).await {
                 return Ok(page);
             }
@@ -50,6 +51,15 @@ impl BrowserSession {
             if let Some(page) = self.first_page().await? {
                 page.activate().await?;
                 return Ok(page);
+            }
+        } else {
+            let pages = self.browser.read().await.pages().await;
+            let pages = pages.context("failed to list Chromium pages")?;
+            if let Some(page) = pages
+                .into_iter()
+                .find(|page| mine(page.target_id().inner()))
+            {
+                return Ok(self.driven(page).await);
             }
         }
         self.new_page().await

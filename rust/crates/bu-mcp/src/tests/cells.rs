@@ -359,3 +359,19 @@ async fn a_replaced_browser_is_reported_once() -> anyhow::Result<()> {
     server.actor().shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_service_worker_starts_after_a_cell_has_used_the_browser() -> anyhow::Result<()> {
+    let base = serve(&[
+        ("/", "", "200 OK", "<title>starting</title><script>navigator.serviceWorker.register('/worker.js'); navigator.serviceWorker.ready.then(() => document.title = 'ready')</script>"),
+        ("/worker.js", "", "200 OK", "onfetch = () => {}"),
+    ])
+    .await?;
+    let server = BrowserUseMcpServer::new();
+    let code = format!(
+        "js('1'); goto_url({base:?}); wait_for_load(); wait(1.5); print(page_info()['title'])"
+    );
+    let told = cell(&server, &code).await?;
+    assert!(told.contains("ready"), "{told}");
+    Ok(())
+}

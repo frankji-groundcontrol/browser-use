@@ -95,8 +95,13 @@ impl Host {
             state.sessions.insert(session.clone(), tab.to_owned());
             state.focus_emulation
         };
-        let auto_attach =
-            json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true });
+        // Not to service workers: while this session is attached a new one never starts. The first
+        // two are what Chrome leaves out by itself.
+        let exclude = |kind: &str| json!({ "type": kind, "exclude": true });
+        let auto_attach = json!({
+            "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true,
+            "filter": [exclude("browser"), exclude("tab"), exclude("service_worker"), {}],
+        });
         let enable = [
             Some(("Page.enable", json!({}))),
             Some(("DOM.enable", json!({}))),

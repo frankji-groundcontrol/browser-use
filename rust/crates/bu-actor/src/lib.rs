@@ -852,6 +852,13 @@ impl BrowserActor {
     /// Navigates back and invalidates the selector cache (the document changed).
     async fn go_back(&mut self) -> Result<Option<String>> {
         let page = self.unjudged_tab_for_input().await?;
+        // A page that a click asked for is not in the history until it arrives, and going back would
+        // skip the page with the link. Until then the tab answers no script.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            page.query_selector_exists("html"),
+        )
+        .await;
         let [shown, previous] = page.history_urls().await?;
         let shown = shown.context("cannot verify active page URL")?;
         // Empty until the first page of a new tab arrives.
@@ -876,6 +883,7 @@ impl BrowserActor {
         require_full_url(url)?;
         // Enforcement point #1: block disallowed targets before navigating.
         self.ensure_url_allowed(url)?;
+        let new_tab = new_tab || self.is_users_page().await?;
         let before = self.page.clone();
         let page = if new_tab {
             self.new_active_page().await?
@@ -899,6 +907,15 @@ impl BrowserActor {
         // that the session does not guard.
         self.guard_page_url(&page).await?;
         Ok(loading_status)
+    }
+
+    /// Whether the tab to act on belongs to the user of an attached browser and the agent has neither
+    /// switched to it nor used it. Their page may hold something half written.
+    async fn is_users_page(&mut self) -> Result<bool> {
+        let guard = self.active_session().await?.nav_guard();
+        let tab = self.page.as_ref().map(BrowserPage::target_id);
+        let tab = tab.unwrap_or_default();
+        Ok(!guard.holds(&tab) && !self.chosen.contains(&tab))
     }
 
     fn ensure_url_allowed(&self, url: &str) -> Result<()> {
@@ -1112,7 +1129,12 @@ impl BrowserActor {
         }
         let mut allowed = Vec::with_capacity(tabs.len());
         for mut tab in tabs {
-            if let Some(why) = self.policy.blocked(&tab.url) {
+            // Empty until the first page of a tab arrives.
+            if let Some(why) = self
+                .policy
+                .blocked(&tab.url)
+                .filter(|_| !tab.url.is_empty())
+            {
                 // Someone else's tab: leave it alone, and leave its URL and title out.
                 if !session.opened_tab(&tab.target_id).await? {
                     continue;
@@ -1158,13 +1180,21 @@ impl BrowserActor {
 
     async fn close_tab(&mut self, tab: &str) -> Result<String> {
         let active_target = self.page.as_ref().map(BrowserPage::target_id);
-        let session = self.active_session().await?;
+        self.active_session().await?;
+        let chosen = self.chosen.clone();
+        let session = self.session.as_ref().context("the browser is gone")?;
         let closed_target = session.close_tab(tab).await?;
 
         // Only re-point the active tab if the tab we closed WAS the active one
         // (exact target-id match, not a suffix collision).
         if active_target.as_deref() == Some(closed_target.as_str()) {
-            self.page = session.switch_tab("0").await.ok();
+            self.page = match self.page.take() {
+                // The first tab there is one of its user.
+                Some(closed) if session.is_attached() => {
+                    session.tab_after(&closed, &chosen).await.ok()
+                }
+                _ => session.switch_tab("0").await.ok(),
+            };
         } else {
             self.note_closed_tab().await?;
         }
@@ -1281,7 +1311,8 @@ impl BrowserActor {
             tracing::warn!("browser session is unhealthy; dropping it before relaunch");
             self.ended = true;
         }
-        (self.page, self.closed) = (None, None);
+        let before = self.page.take().map(|page| page.target_id());
+        self.closed = None;
 
         if let Some(counter) = &self.launch_counter {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -1302,6 +1333,13 @@ impl BrowserActor {
             self.lost = Some(match session.is_attached() {
                 true => REATTACHED,
                 false => RELAUNCHED,
+            });
+        }
+        // Not whatever tab comes first in a browser that somebody else uses.
+        if let Some(tab) = before.filter(|_| session.is_attached()) {
+            self.page = Some(match session.tab(&tab).await {
+                Ok(page) => page,
+                Err(_) => session.new_page().await?,
             });
         }
         Ok(self.session.insert(session))

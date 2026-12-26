@@ -558,18 +558,20 @@ async fn the_url_policy_holds_for_every_way_out_of_a_cell() -> Result<()> {
     actor.set_policy(allow("localhost")).await?;
     let repl = Repl::new(actor.clone(), Mode::Mcp);
     let code = format!(
-        "bad = {target:?}\ndef refused(f, *a, **k):\n    try: print('ran', f(*a, **k))\n    except PermissionError as e: print(e)\nrefused(new_tab, bad)\nnew_tab({:?}); wait_for_load()\nrefused(goto_url, bad); refused(cdp, 'Page.navigate', url=bad); refused(cdp, 'Target.createTarget', url=bad); refused(http_get, bad)\nprint(page_info()['title'], len(list_tabs()))",
+        "bad = {target:?}\ndef refused(f, *a, **k):\n    try: print('ran', f(*a, **k))\n    except PermissionError as e: print(e)\nrefused(new_tab, bad)\nnew_tab({:?}); wait_for_load()\nrefused(goto_url, bad); refused(cdp, 'Page.navigate', url=bad); refused(cdp, 'Target.createTarget', url=bad); refused(http_get, bad); refused(cdp, 'Network.loadNetworkResource', url=bad, options={{'disableCache': False, 'includeCredentials': True}})\nfor way in ('exposeDevToolsProtocol', 'sendMessageToTarget'): refused(cdp, 'Target.' + way)\nprint(page_info()['title'], len(list_tabs()))",
         open.other_site("/")
     );
     let output = ok(&repl, &code).await;
     let refusal = "blocked: 127.0.0.1 is not in allowed_domains (localhost)";
+    let way = |name| format!("Target.{name} is not available while domain rules are in force");
+    let (exposed, wrapped) = (way("exposeDevToolsProtocol"), way("sendMessageToTarget"));
     let lines: Vec<_> = output
         .lines()
         .filter(|line| !line.starts_with("new_tab"))
         .collect();
     assert_eq!(
         lines,
-        [refusal, refusal, refusal, refusal, refusal, "open 1"]
+        [refusal, refusal, refusal, refusal, refusal, refusal, &exposed, &wrapped, "open 1"]
     );
     assert!(blocked.requests().is_empty());
 

@@ -36,7 +36,7 @@ pub(super) fn all_text(result: &CallToolResult) -> String {
 }
 
 /// Serves `routes` (path, extra headers, status, body) for as long as the runtime lives. Without a
-/// status there is never an answer.
+/// status there is never an answer, and one for `/slow` takes 0.7 s.
 pub(super) async fn serve(routes: &'static [(&str, &str, &str, &str)]) -> anyhow::Result<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
@@ -54,10 +54,18 @@ pub(super) async fn serve(routes: &'static [(&str, &str, &str, &str)]) -> anyhow
                 if status.is_empty() {
                     std::future::pending::<()>().await;
                 }
+                if path == "/slow" {
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                }
+                let kind = if path.ends_with(".js") {
+                    "javascript"
+                } else {
+                    "html"
+                };
                 let _ = stream
                     .write_all(
                         format!(
-                            "HTTP/1.1 {status}\r\n{headers}Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            "HTTP/1.1 {status}\r\n{headers}Content-Type: text/{kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
                         .as_bytes(),

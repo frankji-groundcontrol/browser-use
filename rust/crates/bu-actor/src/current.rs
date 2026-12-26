@@ -41,6 +41,9 @@ impl BrowserActor {
     }
 
     pub(crate) async fn list_tabs(&mut self) -> Result<Vec<TabInfo>> {
+        if self.session.is_some() {
+            self.active_session().await?;
+        }
         self.note_closed_tab().await?;
         self.tabs().await
     }

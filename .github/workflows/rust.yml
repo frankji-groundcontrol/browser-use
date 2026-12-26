@@ -9,7 +9,6 @@ on:
   push:
     branches:
       - franky-rust
-      - 'gaps/**'
     paths:
       - 'rust/**'
       - '.github/workflows/rust.yml'

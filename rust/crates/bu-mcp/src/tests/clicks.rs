@@ -409,3 +409,20 @@ async fn an_element_off_the_screen_is_clicked_where_the_mouse_would_hit_another(
     }
     Ok(())
 }
+
+/// The rows scrolled out of the list lie, unseen, where the buttons are.
+#[tokio::test]
+async fn what_is_above_a_scrolled_list_is_still_listed() -> anyhow::Result<()> {
+    let page = "<div style='height:90px'><button>Archive</button></div>\
+        <div id=list style='height:200px;overflow:auto'></div>\
+        <script>list.innerHTML = '<div style=\"height:50px;background:white\">row</div>'.repeat(40); list.scrollTop = 900</script>";
+    let server = BrowserUseMcpServer::new();
+    server
+        .call_browser_tool(call("browser_navigate", json!({ "url": data_url(page) })))
+        .await?;
+    let state = server
+        .call_browser_tool(call("browser_get_state", json!({})))
+        .await?;
+    assert!(text_content(&state).contains("Archive"), "{state:?}");
+    Ok(())
+}

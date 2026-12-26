@@ -379,3 +379,70 @@ async fn the_url_policy_judges_an_error_page_by_the_address_that_failed() -> any
     assert!(text_content(&refused).contains(why), "{refused:?}");
     Ok(())
 }
+
+/// A page that a click asked for is not in the history until it arrives.
+#[tokio::test]
+async fn going_back_while_the_next_page_is_on_its_way_does_not_skip_one() -> anyhow::Result<()> {
+    let base = serve(&[
+        ("/list", "", "200 OK", "<title>list</title>"),
+        (
+            "/form",
+            "",
+            "200 OK",
+            "<title>form</title><a href=/slow>Help</a>",
+        ),
+        ("/slow", "", "200 OK", "<title>help</title>"),
+    ])
+    .await?;
+    let server = with_browser().await?;
+    for path in ["/list", "/form"] {
+        let url = format!("{base}{path}");
+        at_once(&server, "browser_navigate", json!({ "url": url })).await?;
+    }
+    at_once(&server, "browser_get_state", json!({})).await?;
+    at_once(&server, "browser_click", json!({"index": 0})).await?;
+    at_once(&server, "browser_go_back", json!({})).await?;
+    assert_eq!(title(&server).await?, "form");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tab_whose_server_is_silent_does_not_hold_up_the_others() -> anyhow::Result<()> {
+    let base = serve(&[
+        (
+            "/",
+            "",
+            "200 OK",
+            "<title>start</title><a href=/silent target=_blank>Open</a>",
+        ),
+        ("/silent", "", "", ""),
+    ])
+    .await?;
+    let server = with_browser().await?;
+    at_once(&server, "browser_navigate", json!({ "url": base })).await?;
+    at_once(&server, "browser_get_state", json!({})).await?;
+    at_once(&server, "browser_click", json!({"index": 0})).await?;
+    assert_eq!(title(&server).await?, "start");
+    let tabs = at_once(&server, "browser_list_tabs", json!({})).await?;
+    let tabs: Vec<Value> = serde_json::from_str(text_content(&tabs))?;
+    assert_eq!(tabs.len(), 2, "{tabs:?}");
+    Ok(())
+}
+
+/// The page stays, complete, but its `load` event never comes.
+#[tokio::test]
+async fn a_page_whose_script_goes_somewhere_forbidden_has_loaded() -> anyhow::Result<()> {
+    let leave = "<title>stays</title>\
+        <script>location.href = location.href.replace('127.0.0.1', 'localhost') + 'x'</script>";
+    let routes = Box::leak(Box::new([("/", "", "200 OK", leave)]));
+    let base = serve(routes).await?;
+    let server = with_browser().await?;
+    server.actor().set_policy(loopback_only()).await?;
+    let opened = at_once(&server, "browser_navigate", json!({ "url": base })).await?;
+    assert_ne!(opened.is_error, Some(true), "{opened:?}");
+    let told = super::page_events::all_text(&opened);
+    assert!(!told.contains("did not finish"), "{told}");
+    assert!(told.contains("[blocked: localhost is not in"), "{told}");
+    assert_eq!(title(&server).await?, "stays");
+    Ok(())
+}

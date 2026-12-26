@@ -86,6 +86,9 @@ const MAX_LISTENER_PROBE_NODES: usize = 500;
 /// not race menus and SPA updates mounted by the click handler.
 const POST_CLICK_SETTLE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How long the list of tabs waits for the title of one.
+const TAB_PATIENCE: std::time::Duration = std::time::Duration::from_secs(1);
+
 mod devtools;
 use devtools::{devtools_websocket_url, refused};
 
@@ -95,8 +98,8 @@ use discovery::{
 };
 use dom::{
     apply_bounding_box_containment_filter, apply_paint_order_occlusion_filter,
-    collect_enhanced_dom_nodes, collect_interactive_elements, frame_ids, is_click_like_event,
-    merge_snapshot, visible_backend_node_ids, REQUIRED_COMPUTED_STYLES,
+    clip_to_scroll_boxes, collect_enhanced_dom_nodes, collect_interactive_elements, frame_ids,
+    is_click_like_event, merge_snapshot, visible_backend_node_ids, REQUIRED_COMPUTED_STYLES,
 };
 
 /// Browser launch options used by the thin CDP session wrapper.
@@ -607,7 +610,8 @@ impl BrowserSession {
             Some(dialog) => bail!(
                 "this tab waits for an answer: a JavaScript {dialog}. The user opened the tab and \
                  no browser_* tool raised the dialog, so it was left alone; answer it in the \
-                 browser, or in browser_exec with cdp(\"Page.handleJavaScriptDialog\", accept=...)"
+                 browser, or with cdp(\"Page.handleJavaScriptDialog\", accept=...) if there is a \
+                 browser_exec tool"
             ),
             None => Ok(()),
         }
@@ -667,23 +671,38 @@ impl BrowserSession {
             .context("failed to list Chromium pages")?;
         pages.sort_by_key(|page| page.target_id().inner().clone());
         let active_target_id = active_page.map(BrowserPage::target_id);
+        let targets = self.browser.read().await;
+        let targets = targets.execute(GetTargetsParams::default()).await?;
+        let shown = targets.result.target_infos.into_iter();
+        let shown: HashMap<_, _> = shown
+            .map(|target| (target.target_id.inner().clone(), target.url))
+            .collect();
 
         let mut tabs = Vec::with_capacity(pages.len());
         for page in pages {
             let browser_page = self.wrap(page);
             let target_id = browser_page.target_id();
-            let state = if self.events.their_dialog(&target_id).is_some() {
-                // Its dialog holds every script until the user answers.
-                let url = browser_page.page.url().await;
-                url.map(|url| PageState {
-                    url: url.unwrap_or_default(),
+            let state = async {
+                if self.events.their_dialog(&target_id).is_some() {
+                    // Its dialog holds every script until the user answers.
+                    let url = browser_page.page.url().await?;
+                    return Ok(PageState {
+                        url: url.unwrap_or_default(),
+                        title: String::new(),
+                        load_error: None,
+                    });
+                }
+                browser_page.state().await
+            };
+            // One that waits for its server, is busy or has crashed answers nothing meanwhile.
+            let state = tokio::time::timeout(TAB_PATIENCE, state).await;
+            let state = state.unwrap_or_else(|_| {
+                Ok(PageState {
+                    url: shown.get(&target_id).cloned().unwrap_or_default(),
                     title: String::new(),
                     load_error: None,
                 })
-                .map_err(Into::into)
-            } else {
-                browser_page.state().await
-            };
+            });
             // A page that is mid-close/detached (or chrome:// mid-nav) can fail its
             // state read with "receiver is gone"; skip it rather than failing the
             // whole listing. (Review item 2.5 — brittle tab listing.)
@@ -1187,6 +1206,7 @@ impl BrowserPage {
 
         let mut candidates = Vec::new();
         collect_interactive_elements(&dom_tree, &enhanced_nodes, &mut candidates);
+        clip_to_scroll_boxes(&dom_tree, &mut enhanced_nodes);
         apply_paint_order_occlusion_filter(&mut candidates, &enhanced_nodes);
         apply_bounding_box_containment_filter(&dom_tree, &enhanced_nodes, &mut candidates);
 

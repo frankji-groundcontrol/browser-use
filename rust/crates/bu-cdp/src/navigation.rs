@@ -30,6 +30,8 @@ use crate::{closed_tab::has_closed, BrowserPage};
 /// Upstream's budgets: for a page to arrive, and then for it to load.
 const COMMIT_BUDGET: Duration = Duration::from_secs(20);
 const READINESS_BUDGET: Duration = Duration::from_secs(8);
+/// How long the answer to a navigation may come after the page is complete.
+const LATE_LOAD: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(20);
 /// Chrome's word for a navigation that ended without a page.
 const ABORTED: &str = "net::ERR_ABORTED";
@@ -137,14 +139,26 @@ impl BrowserPage {
         tokio::pin!(loaded);
         let answer = tokio::select! {
             answer = &mut loaded => answer,
-            _ = committed => match tokio::time::timeout(READINESS_BUDGET, &mut loaded).await {
-                Ok(answer) => answer,
-                Err(_) => {
-                    self.forget_sensitive_nodes();
-                    let _ = self.page.execute(StopLoadingParams::default()).await;
-                    return Ok(Some(still_loading()));
+            _ = committed => {
+                // A page whose script goes elsewhere in vain is complete without a `load` event.
+                let complete = async {
+                    let complete = self.complete(url).await;
+                    tokio::time::sleep(LATE_LOAD).await;
+                    complete
+                };
+                tokio::select! {
+                    answer = &mut loaded => answer,
+                    complete = complete => {
+                        self.forget_sensitive_nodes();
+                        return complete.map(|()| None);
+                    }
+                    () = tokio::time::sleep(READINESS_BUDGET) => {
+                        self.forget_sensitive_nodes();
+                        let _ = self.page.execute(StopLoadingParams::default()).await;
+                        return Ok(Some(still_loading()));
+                    }
                 }
-            },
+            }
             () = tokio::time::sleep(COMMIT_BUDGET) => {
                 // Or a late answer would replace whatever the caller does next.
                 let _ = self.page.execute(StopLoadingParams::default()).await;
@@ -257,19 +271,7 @@ impl BrowserPage {
             let why = why.unwrap_or("Chrome shows an error page");
             bail!("failed to navigate to {previous}: {why}");
         }
-        // A page that is closing its tab stops loading, and then counts as complete.
-        let ready = "document.readyState === 'complete' && window.closed !== true";
-        let loaded = async {
-            loop {
-                match self.eval(ready).await {
-                    Err(error) if has_closed(&error) => {
-                        bail!("failed to navigate to {previous}: the tab has closed")
-                    }
-                    Ok(ready) if ready.value() == Some(&true.into()) => return Ok(()),
-                    _ => tokio::time::sleep(POLL).await,
-                }
-            }
-        };
+        let loaded = self.complete(previous);
         let Ok(loaded) = tokio::time::timeout(READINESS_BUDGET, loaded).await else {
             let _ = self.page.execute(StopLoadingParams::default()).await;
             return Ok(Some(still_loading()));
@@ -277,6 +279,21 @@ impl BrowserPage {
         loaded?;
         self.catch_up().await;
         Ok(None)
+    }
+
+    /// Waits until the document has loaded.
+    async fn complete(&self, url: &str) -> Result<()> {
+        // A page that is closing its tab stops loading, and then counts as complete.
+        let ready = "document.readyState === 'complete' && window.closed !== true";
+        loop {
+            match self.eval(ready).await {
+                Err(error) if has_closed(&error) => {
+                    bail!("failed to navigate to {url}: the tab has closed")
+                }
+                Ok(ready) if ready.value() == Some(&true.into()) => return Ok(()),
+                _ => tokio::time::sleep(POLL).await,
+            }
+        }
     }
 
     /// The page the tab shows and the one that going back leads to, also while a page that waits for
