@@ -231,7 +231,7 @@ fn page_text_prints_whatever_the_locale_is() {
     assert_eq!(server.exec(code).0, "日本語 \u{1F642}\né 日本\n\n");
 }
 
-/// Headless unless `BROWSER_USE_HEADLESS=false`: CI runs it both ways.
+/// Headless unless `BROWSER_USE_HEADLESS=false`: a release is tested both ways.
 #[cfg(feature = "live-chrome")]
 #[test]
 fn a_session_works_over_stdio_headless_or_in_a_window() {

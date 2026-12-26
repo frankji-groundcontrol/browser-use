@@ -64,5 +64,5 @@ Update after every green milestone. Newest first.
     e.g. `claude mcp remove browser-use -s user && claude mcp add browser-use -s user
     -e OPENAI_API_KEY='${OPENAI_API_KEY}' -e OPENAI_BASE_URL='${OPENAI_BASE_URL}' --
     <python> <wrapper>`.
-- CI lived at `rust/ci/rust.yml` until 2026-12-26 and never ran; it is
-  `.github/workflows/rust.yml` now.
+- CI lived at `rust/ci/rust.yml` and never ran from there. It was removed on 2026-12-26: this
+  fork [does not use GitHub Actions](../../practices/deploy-browser-use-rs.md#no-github-actions).

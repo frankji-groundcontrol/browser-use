@@ -29,32 +29,22 @@ codesign -f -s - ~/.local/bin/browser-use-rs
 
 See [issues/2026-08-02-macos-sigkill-on-inplace-binary-overwrite.md](../issues/2026-08-02-macos-sigkill-on-inplace-binary-overwrite.md).
 
-## What CI covers
+## No GitHub Actions
 
-[`rust.yml`](../../.github/workflows/rust.yml) runs the same gates on Linux and macOS,
-with Playwright's newest Chromium, on every push to `franky-rust` that touches `rust/`
-and on pull requests:
+The owner decided on 2026-12-26 that this fork does not use GitHub Actions. Every gate runs
+on our own machines: the steps above on a Mac, the next section for Linux. A push to
+`franky-rust` starts nothing. Keep it that way when upstream's workflows change in a merge.
 
-- formatting, and clippy for the default build, `live-chrome` and all features;
-- every test of the `live-chrome` build, not those of the `bedrock` feature;
-- one session over stdio in a visible window (`BROWSER_USE_HEADLESS=false`, under
-  `xvfb-run` on Linux).
+Before a release also run these, which the steps above leave out:
 
 ```bash
-gh workflow run rust.yml --ref <branch>   # start it by hand, then `gh run watch`
-gh run rerun <run-id> --failed            # a macOS job that got no runner within 15 min
-# the window session, on a desktop where a browser window may open:
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+# one session in a visible window, on a desktop where a browser window may open:
 BROWSER_USE_HEADLESS=false cargo test -p bu-core --features live-chrome --test browser_exec a_session_works
 ```
 
-Every push of a branch with a pull request starts all of this, and macOS minutes are the
-scarce part. On 2026-12-26 GitHub cancelled the running jobs and blocked Actions for this
-repository after about 51 runs in 9 hours. Test on a Mac first and push once.
-
-CI builds no release binary, installs nothing and calls no model, so the steps above and
-below still apply.
-
-## Linux without GitHub
+## Linux
 
 Any Linux container with 5 CPUs and 10 GB runs the suite in about 10 minutes after setup. With
 Apple's `container` on a Mac:

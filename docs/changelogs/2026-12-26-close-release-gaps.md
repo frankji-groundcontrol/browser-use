@@ -87,12 +87,12 @@ Merged up to `9eee74e3a`. The
 [map](../plans/2026-12-25-close-release-gaps/upstream-map.md) says for each of its 32
 commits whether it applies to the Rust server.
 
-## Tests on GitHub
+## Decided by the owner
 
-`.github/workflows/rust.yml` runs the lints, the whole suite and one session in a visible
-window on Linux and macOS for every push that changes `rust/`. The Python workflows run on
-`franky-rust` as well. See
-[what CI covers](../practices/deploy-browser-use-rs.md#what-ci-covers).
+- This fork does not use GitHub Actions. The Rust workflow and the `franky-rust` triggers of
+  the Python workflows, added during this work, are removed again. See
+  [where the tests run](../practices/deploy-browser-use-rs.md#no-github-actions).
+- `browser_exec` stays on by default.
 
 ## How it was checked
 
@@ -107,9 +107,7 @@ window on Linux and macOS for every push that changes `rust/`. The Python workfl
   fails seven of these checks.
 - Three reviewers used the candidate as a client would: everyday pages, an attached browser,
   and the code. None found a reason not to release; what they found is fixed or below.
-- The Linux run was made in a local container. GitHub blocked Actions for this repository on
-  2026-12-26, after about 51 runs in 9 hours, and a push started nothing after that. The first
-  local run failed at once, because no browser was found: the arm64 folder name above.
+- The Linux run was made in a local container. Its first attempt failed at once, because no browser was found: the arm64 folder name above.
 
 ## Left open
 

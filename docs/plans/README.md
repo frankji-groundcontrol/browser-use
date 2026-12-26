@@ -14,8 +14,8 @@ growing this table.
 
 | Task | Status | Owner | Depends on / blocker | Next action | Updated | Plan |
 | --- | --- | --- | --- | --- | --- | --- |
-| Close the gaps left by the 1.0 release | complete | Claude | GitHub blocks Actions for the repository | Owner contacts GitHub; Linux passed in a local container | 2026-12-26 | [plan](2026-12-25-close-release-gaps/2026-12-25-close-release-gaps.md) |
-| Upstream 1.0 sync and Rust feature alignment | complete | Claude | None | Owner decides whether `browser_exec` stays on by default | 2026-12-25 | [plan](2026-12-25-upstream-1-0-sync/2026-12-25-upstream-1-0-sync.md) |
+| Close the gaps left by the 1.0 release | complete | Claude | None | None | 2026-12-26 | [plan](2026-12-25-close-release-gaps/2026-12-25-close-release-gaps.md) |
+| Upstream 1.0 sync and Rust feature alignment | complete | Claude | None | None; `browser_exec` stays on by default | 2026-12-25 | [plan](2026-12-25-upstream-1-0-sync/2026-12-25-upstream-1-0-sync.md) |
 | Local installation and remote sync | complete | Codex | Existing Codex client needs reload | Restart Codex to load the verified 21-tool registration; build cache remains clean | 2026-10-25 | [plan](2026-10-25-local-install-sync/2026-10-25-local-install-sync.md) |
 | Close the review gaps (skill-sync drift, sticky redaction, stale execution context, live Flutter check) | complete locally | Claude | Installed locally 2026-10-25; other hosts separate | Deploy remaining hosts per the practice | 2026-10-25 | [changelog](../changelogs/2026-10-15-close-review-gaps.md) |
 | Flutter `browser_type` by index drops text; Flutter scrolling; context-free script evaluation | complete locally | Claude | Installed locally 2026-10-25; Flutter evidence remains one version, headless only | Deploy remaining hosts per the practice | 2026-10-25 | [changelog](../changelogs/2026-10-16-page-focus-and-flutter-gaps.md) |

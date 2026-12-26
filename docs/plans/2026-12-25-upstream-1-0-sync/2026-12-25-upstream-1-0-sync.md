@@ -64,7 +64,7 @@ Left open: [app links swallow clicks](../../issues/2026-12-25-app-links-swallow-
 - [x] Empty clipboard reads on MBP-local, delivered by this release:
       [issue](../../issues/2026-12-25-headless-shell-chosen-over-full-chromium.md).
 
-## Open question for the owner
+## Decided by the owner
 
-Whether `browser_exec` stays on by default. It runs Python as the user, so a client that
+`browser_exec` stays on by default (2026-12-26). It runs Python as the user, so a client that
 auto-approves every browser-use tool approves it too.

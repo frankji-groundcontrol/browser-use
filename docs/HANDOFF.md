@@ -10,12 +10,11 @@
 - **Read first:** [what changed and what is still open](changelogs/2026-12-26-close-release-gaps.md),
   above all "Read before upgrading". The release before it is described in
   [upstream 1.0 sync](changelogs/2026-12-25-upstream-1-0-sync/index.md).
-- **GitHub Actions is blocked for this repository** since 2026-12-26 00:16 UTC. Only the
-  owner can clear that with GitHub. Until then use the
-  [Linux container](practices/deploy-browser-use-rs.md#linux-without-github), where this
-  release passed.
-- **Owner's decision:** whether `browser_exec`, which runs Python as the user, stays on
-  by default. `BROWSER_USE_DISABLE_EXEC=true` turns it and the agent off.
+- **Decided by the owner on 2026-12-26:** this fork
+  [does not use GitHub Actions](practices/deploy-browser-use-rs.md#no-github-actions); Linux is
+  tested in a [local container](practices/deploy-browser-use-rs.md#linux), where this release
+  passed. `browser_exec`, which runs Python as the user, stays on by default;
+  `BROWSER_USE_DISABLE_EXEC=true` turns it and the agent off.
 - **Open:** the [vendored `chromiumoxide`](issues/2026-12-25-vendored-chromiumoxide.md) and
   the changelog's [left-open list](changelogs/2026-12-26-close-release-gaps.md#left-open).
 

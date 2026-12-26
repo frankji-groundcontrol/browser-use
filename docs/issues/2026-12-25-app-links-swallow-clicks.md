@@ -29,7 +29,7 @@ it works.
 - Where nothing may be stopped, a click or key that the prompt would swallow is an error
   that says how to go on, also in the new tab of a link that opened one. When it is not
   certain that Chrome drops the input, it is sent.
-- `a_mail_link_starts_no_mail_app` runs in CI on Linux only. Do not test with `mailto:` on a
+- `a_mail_link_starts_no_mail_app` runs on Linux only. Do not test with `mailto:` on a
   machine in use.
 
 ## What is left

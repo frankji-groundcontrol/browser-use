@@ -48,10 +48,11 @@ and what is left open. Two things differ from the plan:
 
 - There were three rounds of review instead of one, because each found defects in the fixes
   of the round before.
-- CI ran for the parts only: GitHub blocked Actions for this repository during the last run.
-  The final merge was tested on a Mac and in a local Linux container instead.
+- The CI slice was built and then removed: GitHub blocked Actions for this repository after
+  about 51 runs, and the owner decided not to use it. The final merge was tested on a Mac and
+  in a local Linux container.
 
 ## Not in this plan
 
-Whether `browser_exec` stays on by default is the owner's decision. Browser Use Cloud,
+`browser_exec` stays on by default, as the owner decided on 2026-12-26. Browser Use Cloud,
 captcha solving, web search and telemetry stay out.
