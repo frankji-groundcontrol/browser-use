@@ -249,13 +249,14 @@ All seven agents launch a local/stdio MCP server; point each at
 needs no `env` at all, and that is how the three Macs are set up. The examples below that pass
 `BROWSER_USE_LLM_*` are for a client that should use another model.
 
-Registered and connecting on 2026-12-26 (Hermes is installed on none of them):
+Checked on 2026-12-26, "yes" means that the client connected (Codex only lists its servers as
+enabled; Hermes is installed on none of the three):
 
 | | Claude Code | Codex | OpenCode | Grok | Qoder | Kimi Code |
 | --- | --- | --- | --- | --- | --- | --- |
-| main MacBook | yes | yes | yes | yes | yes | yes |
-| MBP-local | yes | yes | yes | yes | yes | yes |
-| `franks-mac-mini` | yes | yes | yes | not installed | yes | registered, needs a sign-in |
+| main MacBook | yes | enabled | yes | yes | registered; its quota was used up and it started no server | yes |
+| MBP-local | yes | enabled | yes | yes | yes | yes |
+| `franks-mac-mini` | yes | enabled | yes | not installed | yes, needs a sign-in | registered, needs a sign-in |
 
 | Agent | Config file | Has an `mcp add` CLI |
 | --- | --- | --- |
@@ -387,8 +388,8 @@ the prefix).
 
 Verify: `claude mcp get browser-use` (expect ✔ Connected; run it in a folder Claude Code
 trusts), `opencode mcp list` (twice: the first call in a folder says that there are no
-servers), `codex mcp get browser-use`, `hermes gateway restart && hermes gateway status`, `qoder mcp list`,
-and `grok mcp doctor browser-use` (naming the server matters — a bare `grok mcp
+servers), `codex mcp get browser-use`, `hermes gateway restart && hermes gateway status`, `qoder mcp list`
+(to a file: through a pipe its end can be missing), and `grok mcp doctor browser-use` (naming the server matters — a bare `grok mcp
 doctor` probes *every* configured server and stalls on any unreachable one). A
 quick manual smoke test — pipe `initialize` then `tools/list` into
 `browser-use-rs --mcp` and expect 23 tools.
