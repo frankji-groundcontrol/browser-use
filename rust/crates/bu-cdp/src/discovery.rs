@@ -132,31 +132,29 @@ fn chromium_candidates(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Platform-specific Playwright Chromium binaries under one install folder.
+/// Platform-specific Playwright Chromium binaries under one install folder. The names without an
+/// architecture are those of older releases.
 fn chromium_binaries_for_install(install: &Path) -> Vec<PathBuf> {
     let mac_app = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
-    vec![
-        // Linux full + headless shell
-        install.join("chrome-linux64").join("chrome"),
-        install
-            .join("chrome-headless-shell-linux64")
-            .join("chrome-headless-shell"),
-        // macOS arm64 / x64
-        install.join("chrome-mac-arm64").join(mac_app),
-        install.join("chrome-mac").join(mac_app),
-        install
-            .join("chrome-headless-shell-mac-arm64")
-            .join("chrome-headless-shell"),
-        install
-            .join("chrome-headless-shell-mac")
-            .join("chrome-headless-shell"),
-        // Windows
-        install.join("chrome-win64").join("chrome.exe"),
-        install.join("chrome-win").join("chrome.exe"),
-        install
-            .join("chrome-headless-shell-win64")
-            .join("chrome-headless-shell.exe"),
-    ]
+    let platforms = [
+        ("linux64", "chrome", ""),
+        ("linux-arm64", "chrome", ""),
+        ("mac-arm64", mac_app, ""),
+        ("mac-x64", mac_app, ""),
+        ("mac", mac_app, ""),
+        ("win64", "chrome.exe", ".exe"),
+        ("win", "chrome.exe", ".exe"),
+    ];
+    platforms
+        .iter()
+        .flat_map(|(platform, chrome, exe)| {
+            let shell = install.join(format!("chrome-headless-shell-{platform}"));
+            [
+                install.join(format!("chrome-{platform}")).join(chrome),
+                shell.join(format!("chrome-headless-shell{exe}")),
+            ]
+        })
+        .collect()
 }
 
 const SCRATCH_PREFIX: &str = "browser-use-rs-chromium-";
@@ -401,15 +399,25 @@ mod tests {
         );
     }
 
+    /// The folders are those of Playwright's own registry, build 1260.
     #[test]
-    fn playwright_candidates_include_macos_and_linux_layouts() {
-        let install = PathBuf::from("/tmp/ms-playwright/chromium-1228");
-        let bins = chromium_binaries_for_install(&install);
-        assert!(bins.iter().any(|p| p.ends_with("chrome-linux64/chrome")));
-        assert!(bins.iter().any(|p| {
-            p.to_string_lossy()
-                .contains("chrome-mac-arm64/Google Chrome for Testing.app")
-        }));
+    fn playwright_candidates_include_every_platforms_layout() {
+        let bins = chromium_binaries_for_install(Path::new("/install"));
+        let app = "Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
+        for (platform, chrome) in [
+            ("linux64", "chrome"),
+            ("linux-arm64", "chrome"),
+            ("mac-arm64", app),
+            ("mac-x64", app),
+            ("win64", "chrome.exe"),
+        ] {
+            let exe = if platform == "win64" { ".exe" } else { "" };
+            let shell = format!("chrome-headless-shell-{platform}/chrome-headless-shell{exe}");
+            for binary in [format!("chrome-{platform}/{chrome}"), shell] {
+                let binary = Path::new("/install").join(binary);
+                assert!(bins.contains(&binary), "{binary:?}");
+            }
+        }
     }
 
     #[test]
