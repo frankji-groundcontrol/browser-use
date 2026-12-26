@@ -2,6 +2,7 @@
 
 use std::{
     future::{self, Future},
+    io::Cursor,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,12 +21,14 @@ use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
 };
 use serde_json::{json, Map, Value};
+use tokio::io::{AsyncReadExt, BufReader};
 
 const SESSION_ID: &str = "default";
 const NOTICE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 mod agent;
 mod exec;
+mod handshake;
 mod tools;
 mod upload;
 use agent::Progress;
@@ -1090,7 +1093,11 @@ pub async fn run_stdio_server() -> anyhow::Result<()> {
     }
 
     let result = async {
-        let service = server.serve(stdio()).await?;
+        let (input, mut output) = stdio();
+        let mut input = BufReader::new(input);
+        let first = handshake::until_initialize(&mut input, &mut output).await?;
+        let input = Cursor::new(first).chain(input);
+        let service = server.serve((input, output)).await?;
         service.waiting().await?;
         anyhow::Ok(())
     }

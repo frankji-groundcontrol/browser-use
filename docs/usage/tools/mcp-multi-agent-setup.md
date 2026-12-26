@@ -102,8 +102,16 @@ Chromium is **not bundled**. The binary uses the first set of
 `PLAYWRIGHT_BROWSERS_PATH` if that is set, then `~/.cache/ms-playwright`, then `~/Library/Caches/ms-playwright` (Playwright's folder on
 macOS); else an installed Chrome. A `chromium_headless_shell-*` is
 used only when that directory has no full build, because the shell's clipboard reads
-come back empty. Provision one with playwright or the Python package's
-`browser-use install`.
+come back empty. Install or update it with:
+
+```bash
+PLAYWRIGHT_SKIP_BROWSER_GC=1 npx -y playwright@latest install --no-shell chromium
+```
+
+The variable keeps the older builds, which other tools on the machine may still use; without
+it Playwright deletes those it thinks nobody needs. A running server keeps its browser and
+takes the new build at its next start. macOS checks a new build once when it first starts, so
+start it once by hand: three test runs that started it at the same moment failed after 9 s.
 
 Chromium's sandbox stays on. If a launch fails for any reason, the server retries
 once with `--no-sandbox` and logs a warning; Ubuntu 23.10+/24.04 needs that
@@ -237,13 +245,23 @@ fingerprint accept it directly. (This is why the Python wrapper existed — see 
 ## 4. Register with each agent
 
 All seven agents launch a local/stdio MCP server; point each at
-`browser-use-rs --mcp`.
+`browser-use-rs --mcp`. With the model settings in `~/.config/browser-use/.env` (§3) an entry
+needs no `env` at all, and that is how the three Macs are set up. The examples below that pass
+`BROWSER_USE_LLM_*` are for a client that should use another model.
+
+Registered and connecting on 2026-12-26 (Hermes is installed on none of them):
+
+| | Claude Code | Codex | OpenCode | Grok | Qoder | Kimi Code |
+| --- | --- | --- | --- | --- | --- | --- |
+| main MacBook | yes | yes | yes | yes | yes | yes |
+| MBP-local | yes | yes | yes | yes | yes | yes |
+| `franks-mac-mini` | yes | yes | yes | not installed | yes | registered, needs a sign-in |
 
 | Agent | Config file | Has an `mcp add` CLI |
 | --- | --- | --- |
 | Claude Code | `~/.claude.json` | yes |
 | Codex CLI | `~/.codex/config.toml` | yes |
-| OpenCode | `~/.config/opencode/opencode.json` | no |
+| OpenCode | `~/.config/opencode/opencode.jsonc` | yes |
 | Hermes | `~/.hermes/config.yaml` | no |
 | Grok | `~/.grok/config.toml` | yes |
 | Qoder | `~/.qoder/settings.json` | yes |
@@ -279,7 +297,7 @@ enabled = true
 BROWSER_USE_HEADLESS = "true"
 ```
 
-The 19 low-level browser tools need no LLM credential; the two model-backed
+21 of the 23 tools need no LLM credential; the two model-backed
 tools use the separate settings described in §3. Keep credentials out of this
 entry. Verify that Codex lists the registration as enabled, then launch its
 read-back command for sequential initialization, tool discovery and a local
@@ -293,19 +311,20 @@ after the edit. This repair appended only the new TOML entry to the original
 file, preserving its existing bytes. Never print a raw config or MCP env dump
 when it may contain credentials.
 
-**OpenCode** — top-level `mcp` object in `opencode.json`:
+**OpenCode** 2 — where the config has `mcp.servers`, or no server yet:
+
+```bash
+opencode mcp add --global browser-use -- ~/.local/bin/browser-use-rs --mcp
+```
+
+Where the servers stand directly under `mcp`, as in version 1, that command would mix the two
+layouts in one file. Add the entry by hand in the old one, which version 2 still reads:
 
 ```json
 "browser-use": {
   "type": "local",
-  "command": ["browser-use-rs", "--mcp"],
-  "enabled": true,
-  "environment": {
-    "BROWSER_USE_LLM_API_KEY": "{env:BROWSER_USE_LLM_API_KEY}",
-    "BROWSER_USE_LLM_BASE_URL": "{env:BROWSER_USE_LLM_BASE_URL}",
-    "BROWSER_USE_LLM_API": "openai-responses",
-    "BROWSER_USE_LLM_MODEL": "gpt-5.6-sol"
-  }
+  "command": ["/Users/me/.local/bin/browser-use-rs", "--mcp"],
+  "enabled": true
 }
 ```
 
@@ -362,12 +381,13 @@ jq '.mcpServers["browser-use"] = {
 
 `kimi doctor` validates `config.toml`/`tui.toml` but **not** `mcp.json`, so check
 the server actually loaded with a one-shot prompt instead:
-`kimi -p "List only the names of your available browser_* tools."` — expect 18
-`browser_*` names (the 19th tool, `retry_with_browser_use_agent`, does not carry
+`kimi -p "List only the names of your available browser_* tools."` — expect 22
+`browser_*` names (the 23rd tool, `retry_with_browser_use_agent`, does not carry
 the prefix).
 
-Verify: `claude mcp get browser-use` (expect ✔ Connected), `codex mcp get
-browser-use`, `hermes gateway restart && hermes gateway status`, `qoder mcp list`,
+Verify: `claude mcp get browser-use` (expect ✔ Connected; run it in a folder Claude Code
+trusts), `opencode mcp list` (twice: the first call in a folder says that there are no
+servers), `codex mcp get browser-use`, `hermes gateway restart && hermes gateway status`, `qoder mcp list`,
 and `grok mcp doctor browser-use` (naming the server matters — a bare `grok mcp
 doctor` probes *every* configured server and stalls on any unreachable one). A
 quick manual smoke test — pipe `initialize` then `tools/list` into

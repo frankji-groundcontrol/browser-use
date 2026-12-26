@@ -22,6 +22,12 @@ struct Server {
 
 impl Server {
     fn start(environment: &[(&str, &str)]) -> Self {
+        let mut server = Self::spawn(environment);
+        server.initialize();
+        server
+    }
+
+    fn spawn(environment: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_browser-use-rs"))
             .arg("--cli-mcp")
             .env("BROWSER_USE_ENV_FILE", "/nonexistent/browser-use-mcp-proof")
@@ -40,18 +46,17 @@ impl Server {
                 let _ = tx.send(serde_json::from_str(&line).unwrap_or(Value::String(line)));
             }
         });
-        let mut server = Self {
+        Self {
             stdin: child.stdin.take(),
             child,
             replies,
-        };
-        server.send(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}));
-        assert_eq!(
-            server.reply()["result"]["serverInfo"]["name"],
-            "browser-use"
-        );
-        server.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        server
+        }
+    }
+
+    fn initialize(&mut self) {
+        self.send(json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}));
+        assert_eq!(self.reply()["result"]["serverInfo"]["name"], "browser-use");
+        self.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     }
 
     fn send(&mut self, message: Value) {
@@ -105,6 +110,27 @@ impl Drop for Server {
 
 fn scratch(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("bu-core-{name}-{}", std::process::id()))
+}
+
+/// As clients of protocol 2026-07-28 do, to find out whether a server is older.
+#[test]
+fn a_question_before_initialize_gets_an_error_and_the_server_stays() {
+    let mut server = Server::spawn(&[]);
+    server.send(json!({"jsonrpc": "2.0", "id": "probe-1", "method": "server/discover", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}}));
+    let refused = server.reply();
+    assert_eq!(
+        (&refused["id"], &refused["error"]["code"]),
+        (&json!("probe-1"), &json!(-32601))
+    );
+    // The client gave up on the question, and asks whether the server is alive.
+    server.send(json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "probe-1"}}));
+    server.send(json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}));
+    assert_eq!(
+        server.reply(),
+        json!({"jsonrpc": "2.0", "id": 7, "result": {}})
+    );
+    server.initialize();
+    assert_eq!(server.exec("print(6 * 7)").0, "42\n");
 }
 
 #[test]
