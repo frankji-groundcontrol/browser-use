@@ -16,6 +16,7 @@ and `franks-mac-mini`.
       on each Mac.
 - [x] Update Chromium on all three, as the owner asked during the work.
 - [x] Write, test and install a skill for the Rust version, as the owner asked afterwards.
+- [x] Remove the Python commands from the main MacBook, as the owner agreed.
 - [x] Install the fixed build on all three and ask the clients again.
 
 Left to the owner: signing in to Kimi Code, Qoder and `agy` on the mini. Not registered, because the guide does

@@ -11,8 +11,7 @@ tools.
 > Python `browser-use --mcp`: its `tools/list` is a superset of Python's, with
 > 15 of Python's 16 tools byte-identical (see [the tool surface](#the-tool-surface)). See
 > [architecture/12-rust-implementation.md](../../architecture/12-rust-implementation.md)
-> for the design. The original Python setup is kept at the end as a rollback
-> path. Secrets and private endpoints are shown as placeholders.
+> for the design. Secrets and private endpoints are shown as placeholders.
 
 ## The tool surface
 
@@ -427,20 +426,15 @@ The skills under `skills/` in this repository are upstream's. They teach the Pyt
 `browser-use`, which attaches to the user's running Chrome, so do not install both under the
 same name.
 
-## 6. Rollback to the Python server
+## 6. Rollback
 
-The Python install is retained for rollback. Repoint an agent's `browser-use`
-command back to the Python wrapper, which patches the OpenAI SDK's User-Agent,
-optionally appends `/v1` (`BROWSER_USE_MCP_FORCE_V1=1`), and defaults to
-headless:
+Go back to an earlier Rust build: each deploy keeps the one before as
+`~/.local/bin/browser-use-rs.prev-<date>`.
 
-```bash
-claude mcp remove browser-use -s user
-claude mcp add browser-use -s user \
-  -e OPENAI_API_KEY='${OPENAI_API_KEY}' -e OPENAI_BASE_URL='${OPENAI_BASE_URL}' \
-  -- ~/.local/share/uv/tools/browser-use/bin/python ~/.config/browseruse/mcp-launch.py
-```
+The Python version is no longer installed on any of the three Macs (removed on 2026-12-26;
+nothing used it). Its commands `browser-use`, `browseruse`, `browser` and `bu` attach to the
+user's running Chrome, and agents could take them for this server. To get them back for a test,
+run `uv tool install --editable .` in this repository.
 
-Background on the three gateway obstacles the wrapper fixes (`/v1` path, model
-family, User-Agent WAF):
+The wrapper that the Python server needed for our gateway, and why, is described in
 [learning/2026-07-05-openai-gateway-sdk-fingerprint-block.md](../../learning/2026-07-05-openai-gateway-sdk-fingerprint-block.md).

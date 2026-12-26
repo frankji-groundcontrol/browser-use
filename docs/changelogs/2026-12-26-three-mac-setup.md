@@ -37,4 +37,8 @@ and was not done; no client in use needs it yet.
   is logged in, it searched the user's processes and ports in 3 of 3 runs; now it stopped at the
   sign-in page in 5 of 5.
 
+- The Python commands `browser-use`, `browseruse`, `browser`, `browser-use-tui` and `bu` are
+  removed from the main MacBook, the only one that had them, so all three run the Rust version
+  only.
+
 The [setup guide](../usage/tools/mcp-multi-agent-setup.md) names what each client needs.
