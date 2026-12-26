@@ -1,6 +1,7 @@
 //! The current tab goes away without a command that closes it, as sign-in windows do.
 
 use super::{
+    navigation::with_browser,
     page_events::{all_text, quick, serve},
     text_content, BrowserUseMcpServer,
 };
@@ -23,7 +24,7 @@ async fn home() -> anyhow::Result<(String, BrowserUseMcpServer)> {
         ("/code", "", "200 OK", "<title>Code</title><input type=password oninput='value.length < 6 || window.close()' style='position:fixed;left:0;top:0;width:200px;height:50px'>"),
     ])
     .await?;
-    let server = BrowserUseMcpServer::new();
+    let server = with_browser().await?;
     let other = format!("{base}/other");
     quick(&server, "browser_navigate", json!({ "url": other })).await?;
     let new_tab = json!({ "url": base, "new_tab": true });

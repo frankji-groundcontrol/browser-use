@@ -22,6 +22,13 @@ async fn at_once(
         .map_err(|_| anyhow::anyhow!("{shown} took over 4 s"))??)
 }
 
+/// A server whose browser is up already: a loaded machine starts one slower than the calls timed here.
+pub(super) async fn with_browser() -> anyhow::Result<BrowserUseMcpServer> {
+    let server = BrowserUseMcpServer::new();
+    server.actor().debug_target(true).await?;
+    Ok(server)
+}
+
 async fn two_pages() -> anyhow::Result<(String, BrowserUseMcpServer)> {
     let base = serve(&[
         ("/1", "", "200 OK", "<title>1</title><h1>Page 1</h1>"),
@@ -29,7 +36,7 @@ async fn two_pages() -> anyhow::Result<(String, BrowserUseMcpServer)> {
         ("/empty", "", "204 No Content", ""),
     ])
     .await?;
-    let server = BrowserUseMcpServer::new();
+    let server = with_browser().await?;
     server
         .call_browser_tool(call(
             "browser_navigate",
@@ -75,7 +82,7 @@ async fn a_navigation_that_opens_no_page_fails_at_once_and_spares_the_next() -> 
 #[tokio::test]
 async fn clicks_still_land_after_a_link_to_another_app_was_refused() -> anyhow::Result<()> {
     let page = "data:text/html,<button onclick=\"this.textContent='hit'\">Go</button>";
-    let server = BrowserUseMcpServer::new();
+    let server = with_browser().await?;
     at_once(&server, "browser_navigate", json!({ "url": page })).await?;
     let code = json!({"code": "for f in (goto_url, new_tab):\n    try: f('ftp://x/')\n    except RuntimeError as e: print(e)"});
     for (tool, arguments) in [
@@ -176,7 +183,7 @@ async fn moved_on_from(path: &str) -> anyhow::Result<(String, BrowserUseMcpServe
         ),
     ])
     .await?;
-    let server = BrowserUseMcpServer::new();
+    let server = with_browser().await?;
     let first = format!("{base}/first");
     at_once(&server, "browser_navigate", json!({ "url": first })).await?;
     // A page with a popup is not kept in the back/forward cache.
@@ -204,7 +211,7 @@ async fn a_back_that_opens_no_page_is_an_error_at_once() -> anyhow::Result<()> {
     }
 
     // Nor is there one before the first page of a tab.
-    let server = BrowserUseMcpServer::new();
+    let server = with_browser().await?;
     let back = at_once(&server, "browser_go_back", json!({})).await?;
     assert_eq!(back.is_error, Some(true), "{back:?}");
     assert!(text_content(&back).contains("no earlier page"), "{back:?}");
@@ -298,7 +305,7 @@ async fn going_back_works_while_a_link_waits_for_a_silent_server() -> anyhow::Re
     ])
     .await?;
     for policy in [BrowserUrlPolicy::default(), loopback_only()] {
-        let server = BrowserUseMcpServer::new();
+        let server = with_browser().await?;
         server.actor().set_policy(policy).await?;
         for path in ["/", "/link"] {
             let url = format!("{base}{path}");
@@ -329,7 +336,7 @@ async fn the_url_policy_judges_an_error_page_by_the_address_that_failed() -> any
     drop(gone);
     let forbidden = allowed.replace("127.0.0.1", "localhost");
     let base = serve(&[("/", "", "200 OK", "<title>start</title>")]).await?;
-    let server = BrowserUseMcpServer::new();
+    let server = with_browser().await?;
     // The policy comes after the page: it keeps a tab from asking for a forbidden one.
     let state_at = |url: &str, new_tab: bool| {
         let (server, arguments) = (&server, json!({ "url": url, "new_tab": new_tab }));
