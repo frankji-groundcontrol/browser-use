@@ -15,6 +15,7 @@ and `franks-mac-mini`.
 - [x] Copy the model settings to the mini, with the owner's consent, and run a real CLI task
       on each Mac.
 - [x] Update Chromium on all three, as the owner asked during the work.
+- [x] Write, test and install a skill for the Rust version, as the owner asked afterwards.
 - [x] Install the fixed build on all three and ask the clients again.
 
 Left to the owner: signing in to Kimi Code, Qoder and `agy` on the mini. Not registered, because the guide does

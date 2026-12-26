@@ -30,4 +30,11 @@ and was not done; no client in use needs it yet.
   day. It was 151 on the main MacBook, 158 on MBP-local and 145 on the mini. The older builds
   are still there.
 
+- A `browser-use` skill for the Rust version, `rust/skills/browser-use`, is installed on all
+  three. It replaces upstream's Python skill of August on the main MacBook; the old copy is in
+  `~/.agents/replaced-skills`. Claude Code was tested with and without it. With only a shell it
+  never found the program before and gave up; now it runs it. Asked about a site where the user
+  is logged in, it searched the user's processes and ports in 3 of 3 runs; now it stopped at the
+  sign-in page in 5 of 5.
+
 The [setup guide](../usage/tools/mcp-multi-agent-setup.md) names what each client needs.

@@ -240,7 +240,7 @@ Browser-side settings are unchanged:
 
 **No User-Agent workaround is needed.** The Rust client uses `reqwest`'s default
 UA, which does not contain `OpenAI`, so gateways that WAF-block the official SDK's
-fingerprint accept it directly. (This is why the Python wrapper existed — see §5.)
+fingerprint accept it directly. (This is why the Python wrapper existed — see §6.)
 
 ## 4. Register with each agent
 
@@ -410,7 +410,24 @@ env, **restart the agent session** (or its gateway, e.g. `hermes gateway
 restart`) so it respawns the new binary — a long-lived subprocess keeps the old
 one until then.
 
-## 5. Rollback to the Python server
+## 5. Install the skill
+
+[`rust/skills/browser-use/SKILL.md`](../../../rust/skills/browser-use/SKILL.md) tells an agent
+what it cannot know from the tools: that `browser-use-rs` exists when it has only a shell, and
+what to do when a site wants the user's login. Copy it to `~/.agents/skills`, which most
+clients read, and link it for those that read only their own folder:
+
+```bash
+mkdir -p ~/.agents/skills/browser-use ~/.claude/skills ~/.qoder/skills
+cp rust/skills/browser-use/SKILL.md ~/.agents/skills/browser-use/
+for d in ~/.claude/skills ~/.qoder/skills; do ln -sfn ../../.agents/skills/browser-use $d/browser-use; done
+```
+
+The skills under `skills/` in this repository are upstream's. They teach the Python command
+`browser-use`, which attaches to the user's running Chrome, so do not install both under the
+same name.
+
+## 6. Rollback to the Python server
 
 The Python install is retained for rollback. Repoint an agent's `browser-use`
 command back to the Python wrapper, which patches the OpenAI SDK's User-Agent,
