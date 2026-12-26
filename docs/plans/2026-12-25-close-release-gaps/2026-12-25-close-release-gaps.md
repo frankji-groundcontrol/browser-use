@@ -42,14 +42,14 @@ All on Playwright Chromium build 1254, headless, with `ftp:` links.
 
 ## Result
 
-Released as `a7a6693e3` and installed on both Macs. See the
+Released as `e309f1556` and installed on both Macs. See the
 [changelog](../../changelogs/2026-12-26-close-release-gaps.md) for the changes, the checks
 and what is left open. Two things differ from the plan:
 
 - There were three rounds of review instead of one, because each found defects in the fixes
   of the round before.
-- CI ran for the parts, but the final merge was tested on a Mac only: GitHub blocked Actions
-  for this repository during the last run.
+- CI ran for the parts only: GitHub blocked Actions for this repository during the last run.
+  The final merge was tested on a Mac and in a local Linux container instead.
 
 ## Not in this plan
 

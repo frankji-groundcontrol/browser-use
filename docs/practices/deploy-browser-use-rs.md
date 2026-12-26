@@ -54,6 +54,27 @@ repository after about 51 runs in 9 hours. Test on a Mac first and push once.
 CI builds no release binary, installs nothing and calls no model, so the steps above and
 below still apply.
 
+## Linux without GitHub
+
+Any Linux container with 5 CPUs and 10 GB runs the suite in about 10 minutes after setup. With
+Apple's `container` on a Mac:
+
+```bash
+container run -d --name bu-linux --cpus 5 --memory 10G --volume "$PWD/rust:/src:ro" ubuntu:24.04 sleep 14400
+container exec -it bu-linux bash
+# inside, as root:
+apt-get update && apt-get install -y build-essential ca-certificates curl git libssl-dev pkg-config procps python3 rsync sudo xauth xvfb
+useradd -m ci && echo 'ci ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ci && su - ci   # Chrome refuses root
+# inside, as ci: install rustup and uv, then
+rsync -a --exclude target /src/ ~/rust/ && cd ~/rust
+uvx playwright install --with-deps --no-shell chromium
+cargo test --locked --workspace --features live-chrome --no-fail-fast -- --test-threads=1
+BROWSER_USE_HEADLESS=false xvfb-run -a cargo test --locked -p bu-core --features live-chrome --test browser_exec -- a_session_works_over_stdio
+```
+
+Remove it with `container rm -f bu-linux`. The first `cargo` command downloads the pinned
+toolchain without saying so; do not stop it.
+
 ## Second host: check the deployed copy, not git
 
 Where `~/.local/bin/browser-use-rs` is a *copy* rather than a symlink into

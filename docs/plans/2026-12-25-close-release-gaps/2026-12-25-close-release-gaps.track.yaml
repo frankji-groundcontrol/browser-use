@@ -6,7 +6,7 @@ main:
   outcome: App links, navigation guard, upstream catch-up and CI released to both Macs
   owner: Claude
   status: completed
-  next_evidence: A CI run on Linux once GitHub lifts its block
+  next_evidence: A CI run once GitHub lifts its block; Linux passed in a local container
 side_tracks: []
 updated_at: '2026-12-26T02:39:27Z'
 plan:

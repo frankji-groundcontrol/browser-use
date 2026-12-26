@@ -14,6 +14,8 @@ Plan: [close the gaps](../plans/2026-12-25-close-release-gaps/2026-12-25-close-r
 - **On a Mac, a Chromium that Playwright installed in `~/Library/Caches/ms-playwright` is
   found now** and wins over the installed Google Chrome, unless `CHROME` or a similar
   variable names one.
+- **On arm64 Linux and Intel Macs a Chromium that Playwright installed is found again.** Its
+  folders are named `chrome-linux-arm64` and `chrome-mac-x64` now.
 - **`cdp('Target.createTarget', url=...)` opens the tab blank first** and, with domain
   rules in force, raises when the page is refused.
 - **In your own Chrome (`BROWSER_USE_CDP_URL`) `browser_navigate` opens a new tab.** It took
@@ -94,18 +96,20 @@ window on Linux and macOS for every push that changes `rust/`. The Python workfl
 
 ## How it was checked
 
-- 529 Rust tests on a Mac, formatting, and clippy in three configurations. The seven
+- 529 Rust tests on a Mac (Chromium 158) and on arm64 Linux (Chromium 161), one session in a
+  visible window on Linux, formatting, and clippy in three configurations. The seven
   problems from the last review each have a test that failed before the fix.
 - 2,550 clicks compared with the release before: 2,276 right in both, 131 only now, 56 only
   before. 53 of those 56 are errors that say what happened, on two pages that redraw or
   remove the button.
-- Installed on both Macs from `a7a6693e3`: a session of 15 checks over stdio passed there,
-  with one real extraction (under 3 s) and one real agent run (7 to 9 s). The release before
+- Installed on both Macs from `e309f1556`: a session of 15 checks over stdio passed there,
+  with one real extraction (3 s) and one real agent run (7 to 11 s). The release before
   fails seven of these checks.
 - Three reviewers used the candidate as a client would: everyday pages, an attached browser,
   and the code. None found a reason not to release; what they found is fixed or below.
-- On Linux the parts passed on their own. **The final merge was not run on Linux**: GitHub
-  blocked Actions for this repository on 2026-12-26, after about 51 runs in 9 hours.
+- The Linux run was made in a local container. GitHub blocked Actions for this repository on
+  2026-12-26, after about 51 runs in 9 hours, and a push started nothing after that. The first
+  local run failed at once, because no browser was found: the arm64 folder name above.
 
 ## Left open
 
