@@ -14,7 +14,7 @@ growing this table.
 
 | Task | Status | Owner | Depends on / blocker | Next action | Updated | Plan |
 | --- | --- | --- | --- | --- | --- | --- |
-| MCP server and CLI on three Macs | complete | Claude | None | Owner signs in to Kimi Code and Qoder on the mini | 2026-12-26 | [plan](2026-12-26-three-mac-setup.md) |
+| MCP server and CLI on three Macs | complete | Claude | None | Owner signs in to Kimi Code, Qoder and `agy` on the mini | 2026-12-26 | [plan](2026-12-26-three-mac-setup.md) |
 | Close the gaps left by the 1.0 release | complete | Claude | None | None | 2026-12-26 | [plan](2026-12-25-close-release-gaps/2026-12-25-close-release-gaps.md) |
 | Upstream 1.0 sync and Rust feature alignment | complete | Claude | None | None; `browser_exec` stays on by default | 2026-12-25 | [plan](2026-12-25-upstream-1-0-sync/2026-12-25-upstream-1-0-sync.md) |
 | Local installation and remote sync | complete | Codex | Existing Codex client needs reload | Restart Codex to load the verified 21-tool registration; build cache remains clean | 2026-10-25 | [plan](2026-10-25-local-install-sync/2026-10-25-local-install-sync.md) |

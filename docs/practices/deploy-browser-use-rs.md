@@ -1,7 +1,7 @@
 # Deploying `browser-use-rs` (build → install → verify)
 
-The Rust MCP server all seven coding agents run (Claude Code, Codex CLI,
-OpenCode, Hermes, Grok, Qoder, Kimi Code — see
+The Rust MCP server all eight coding agents run (Claude Code, Codex CLI,
+OpenCode, Hermes, Grok, Qoder, Kimi Code, Antigravity CLI — see
 [usage/tools/mcp-multi-agent-setup.md](../usage/tools/mcp-multi-agent-setup.md)).
 Deploys must survive macOS code-signing and be *verified*, not assumed — the
 ladder below caught a SIGKILLed install and a request-ordering race on first use.

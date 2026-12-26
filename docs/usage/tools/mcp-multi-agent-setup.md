@@ -2,7 +2,7 @@
 
 How to install browser-use as an MCP **server** and register it with several
 coding agents at once (Claude Code, OpenAI Codex CLI, OpenCode, Hermes, Kimi
-Code, Qoder, Grok), so each agent can drive a real browser through the same
+Code, Qoder, Grok, Antigravity CLI), so each agent can drive a real browser through the same
 tools.
 
 > **What's deployed here.** The server in production on this host is the Rust
@@ -244,7 +244,7 @@ fingerprint accept it directly. (This is why the Python wrapper existed — see 
 
 ## 4. Register with each agent
 
-All seven agents launch a local/stdio MCP server; point each at
+All eight agents launch a local/stdio MCP server; point each at
 `browser-use-rs --mcp`. With the model settings in `~/.config/browser-use/.env` (§3) an entry
 needs no `env` at all, and that is how the three Macs are set up. The examples below that pass
 `BROWSER_USE_LLM_*` are for a client that should use another model.
@@ -252,11 +252,11 @@ needs no `env` at all, and that is how the three Macs are set up. The examples b
 Checked on 2026-12-26, "yes" means that the client connected (Codex only lists its servers as
 enabled; Hermes is installed on none of the three):
 
-| | Claude Code | Codex | OpenCode | Grok | Qoder | Kimi Code |
-| --- | --- | --- | --- | --- | --- | --- |
-| main MacBook | yes | enabled | yes | yes | registered; its quota was used up and it started no server | yes |
-| MBP-local | yes | enabled | yes | yes | yes | yes |
-| `franks-mac-mini` | yes | enabled | yes | not installed | yes, needs a sign-in | registered, needs a sign-in |
+| | Claude Code | Codex | OpenCode | Grok | Qoder | Kimi Code | Antigravity (`agy`) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| main MacBook | yes | enabled | yes | yes | registered; its quota was used up and it started no server | yes | yes |
+| MBP-local | yes | enabled | yes | yes | yes | yes | yes |
+| `franks-mac-mini` | yes | enabled | yes | not installed | yes, needs a sign-in | registered, needs a sign-in | registered, needs a sign-in |
 
 | Agent | Config file | Has an `mcp add` CLI |
 | --- | --- | --- |
@@ -267,6 +267,7 @@ enabled; Hermes is installed on none of the three):
 | Grok | `~/.grok/config.toml` | yes |
 | Qoder | `~/.qoder/settings.json` | yes |
 | Kimi Code | `~/.kimi-code/mcp.json` | **no — edit the file** |
+| Antigravity CLI | `~/.gemini/config/mcp_config.json` | yes |
 
 **Claude Code** (env values passed by `${VAR}` reference, expanded at spawn):
 
@@ -363,6 +364,13 @@ qoder mcp add browser-use -s user -t stdio \
   -e BROWSER_USE_LLM_BASE_URL="$BROWSER_USE_LLM_BASE_URL" \
   -e BROWSER_USE_LLM_API='openai-responses' -e BROWSER_USE_LLM_MODEL='gpt-5.6-sol' \
   -- ~/.local/bin/browser-use-rs --mcp
+```
+
+**Antigravity CLI** — the Antigravity app reads the same file where
+`~/.gemini/antigravity/mcp_config.json` is a link to it; "Antigravity IDE" has its own:
+
+```bash
+agy mcp add browser-use -- ~/.local/bin/browser-use-rs --mcp
 ```
 
 **Kimi Code** — no `mcp` subcommand, so merge into `~/.kimi-code/mcp.json`

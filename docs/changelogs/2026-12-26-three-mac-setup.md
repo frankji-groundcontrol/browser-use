@@ -20,7 +20,8 @@ and was not done; no client in use needs it yet.
 
 - `franks-mac-mini` has the server, the CLI and the model settings for the first time.
 - OpenCode and Grok are registered on both MacBooks, where they had no entry, and Claude Code,
-  Codex, OpenCode, Qoder and Kimi Code on the mini. Every config has a private backup next to
+  Codex, OpenCode, Qoder and Kimi Code on the mini. The Antigravity CLI (`agy`) was missed at
+  first and is registered on all three. Every config has a private backup next to
   it, `*.bak-browseruse-20261226`, and nothing else in it changed.
 - Kimi Code on the main MacBook attached to a Chrome on a port where nothing listened, so none
   of its browser tools worked. It starts its own browser now, like the other clients.

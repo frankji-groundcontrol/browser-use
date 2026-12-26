@@ -17,5 +17,5 @@ and `franks-mac-mini`.
 - [x] Update Chromium on all three, as the owner asked during the work.
 - [x] Install the fixed build on all three and ask the clients again.
 
-Left to the owner: signing in to Kimi Code and Qoder on the mini. Not registered, because the guide does
+Left to the owner: signing in to Kimi Code, Qoder and `agy` on the mini. Not registered, because the guide does
 not cover them: Cursor, Gemini CLI, Claude Desktop and WorkBuddy.
